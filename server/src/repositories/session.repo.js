@@ -62,15 +62,12 @@ export async function revokeAllUserSessions(userId, db = prisma) {
  * Atomically revokes old session and creates a new session (refresh token rotation)
  */
 export async function rotateSession(oldSessionId, newSessionData) {
-  return prisma.$transaction(async (tx) => {
-    // Revoke old session
-    await tx.session.update({
+  const [, createdSession] = await prisma.$transaction([
+    prisma.session.update({
       where: { id: oldSessionId },
       data: { revokedAt: new Date() },
-    });
-
-    // Create new session
-    return tx.session.create({
+    }),
+    prisma.session.create({
       data: {
         userId: newSessionData.userId,
         tokenHash: newSessionData.tokenHash,
@@ -78,8 +75,9 @@ export async function rotateSession(oldSessionId, newSessionData) {
         ip: newSessionData.ip || null,
         expiresAt: newSessionData.expiresAt,
       },
-    });
-  });
+    }),
+  ]);
+  return createdSession;
 }
 
 /**
