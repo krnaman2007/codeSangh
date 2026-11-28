@@ -22,10 +22,24 @@ export const validate = (schema) => async (req, res, next) => {
       cookies: req.cookies,
     });
 
-    // Replace request fields with cleaned/parsed fields (e.g. trimmed, lower-cased)
+    // Replace request fields with cleaned/parsed fields (Express 5 makes req.query a prototype getter)
     if (parsed.body) req.body = parsed.body;
-    if (parsed.query) req.query = parsed.query;
-    if (parsed.params) req.params = parsed.params;
+    if (parsed.query) {
+      Object.defineProperty(req, 'query', {
+        value: parsed.query,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    if (parsed.params) {
+      Object.defineProperty(req, 'params', {
+        value: parsed.params,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
 
     next();
   } catch (err) {

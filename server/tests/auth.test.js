@@ -272,5 +272,20 @@ describe('Auth & Health System Tests', () => {
       assert.strictEqual(jsonOutput.error.code, 'VALIDATION_ERROR');
       assert.ok(Array.isArray(jsonOutput.error.details) && jsonOutput.error.details.length > 0);
     });
+
+    it('should replace req.query without throwing on Express 5 getter-only req.query', async () => {
+      const express = (await import('express')).default;
+      const request = (await import('supertest')).default;
+      const { getProjectsSchema } = await import('../src/validators/project.schema.js');
+
+      const testApp = express();
+      testApp.get('/test-projects', validate(getProjectsSchema), (req, res) => {
+        res.json({ ok: true, query: req.query });
+      });
+
+      const response = await request(testApp).get('/test-projects?search=%20hello%20');
+      assert.strictEqual(response.status, 200);
+      assert.deepStrictEqual(response.body, { ok: true, query: { search: 'hello' } });
+    });
   });
 });
