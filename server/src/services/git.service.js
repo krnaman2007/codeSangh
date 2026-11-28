@@ -3,12 +3,42 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import git from 'isomorphic-git';
 import http from 'isomorphic-git/http/node';
+import env from '../config/env.js';
 import ApiError from '../utils/ApiError.js';
 import { getLanguageByExt } from '../constants/languages.js';
+import {
+  getGitRepoRecord,
+  upsertGitRepoRecord,
+  updateGitRepoState,
+  upsertGitCredentialRecord,
+  hasGitCredentialRecord,
+  getDecryptedGitCredentialRecord,
+  recordGitCommit,
+  recordGitCommitsBatch,
+} from '../repositories/git.repo.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const GIT_BASE_DIR = path.resolve(__dirname, '../../storage/git');
+const GIT_BASE_DIR = path.isAbsolute(env.GIT_DATA_DIR || '')
+  ? env.GIT_DATA_DIR
+  : path.resolve(__dirname, '../..', env.GIT_DATA_DIR || 'storage/git');
+
+const defaultGitRepo = {
+  getRepo: getGitRepoRecord,
+  upsertRepo: upsertGitRepoRecord,
+  updateRepoState: updateGitRepoState,
+  upsertCredential: upsertGitCredentialRecord,
+  hasCredential: hasGitCredentialRecord,
+  getDecryptedCredential: getDecryptedGitCredentialRecord,
+  recordCommit: recordGitCommit,
+  recordCommitsBatch: recordGitCommitsBatch,
+};
+
+let activeGitRepo = defaultGitRepo;
+
+export function setGitRepository(repo) {
+  activeGitRepo = repo || defaultGitRepo;
+}
 
 /**
  * Gets path to project git working directory
@@ -67,10 +97,16 @@ export async function getGitRepositoryInfo(projectId) {
       // No remotes configured
     }
 
+    const repoMeta = await activeGitRepo.getRepo(projectId);
+    const hasToken = await activeGitRepo.hasCredential(projectId);
+
     return {
       initialized: true,
-      branch: currentBranch || 'main',
-      remote,
+      branch: currentBranch || repoMeta?.currentBranch || 'main',
+      remote: remote || repoMeta?.remoteUrl || null,
+      hasToken,
+      skippedPaths: repoMeta?.skippedPaths || [],
+      lastFetchAt: repoMeta?.lastFetchAt || null,
       headCommit,
     };
   } catch (err) {
@@ -140,6 +176,29 @@ export async function initGitRepository({
       };
     }
 
+    await activeGitRepo.upsertRepo({
+      projectId,
+      defaultBranch,
+      currentBranch: defaultBranch,
+      remoteName: 'origin',
+      remoteUrl: null,
+      createdById: user?.id || null,
+    });
+
+    if (headCommit) {
+      await activeGitRepo.recordCommit({
+        projectId,
+        sha: headCommit.hash,
+        branch: defaultBranch,
+        message: headCommit.message,
+        parents: [],
+        authorUserId: user?.id || null,
+        authorName: user?.name || 'DevSync Developer',
+        authorEmail: user?.email || 'dev@devsync.io',
+        committedAt: new Date(headCommit.timestamp),
+      });
+    }
+
     return {
       initialized: true,
       branch: defaultBranch,
@@ -156,7 +215,14 @@ export async function initGitRepository({
 /**
  * Sets remote URL and credentials for project repository (Endpoint #40 - Mastermind M2)
  */
-export async function setGitRemote({ projectId, url, token, name = 'origin' }) {
+export async function setGitRemote({
+  projectId,
+  url,
+  token,
+  name = 'origin',
+  username = 'x-access-token',
+  userId = null,
+}) {
   const dir = getProjectGitDir(projectId);
 
   if (!isGitInitialized(projectId)) {
@@ -164,14 +230,12 @@ export async function setGitRemote({ projectId, url, token, name = 'origin' }) {
   }
 
   try {
-    // Remove existing remote if already configured
     try {
       await git.deleteRemote({ fs, dir, remote: name });
     } catch {
       // Remote didn't exist yet, ignore
     }
 
-    // Add new remote
     await git.addRemote({
       fs,
       dir,
@@ -179,16 +243,36 @@ export async function setGitRemote({ projectId, url, token, name = 'origin' }) {
       url,
     });
 
-    // Save auth token in secure project git config if provided
+    // Persist remote metadata and encrypted credentials in PostgreSQL (never plaintext JSON on disk)
+    const currentBranch = (await git.currentBranch({ fs, dir })) || 'main';
+    await activeGitRepo.updateRepoState(projectId, {
+      remoteName: name,
+      remoteUrl: url,
+      currentBranch,
+      createdById: userId,
+    });
+
     if (token) {
-      const authFile = path.join(dir, '.git', 'devsync-auth.json');
-      await fs.promises.writeFile(authFile, JSON.stringify({ token }), 'utf8');
+      await activeGitRepo.upsertCredential({
+        projectId,
+        username,
+        token,
+        createdById: userId,
+      });
     }
+
+    // Remove any legacy plaintext credential file if it exists on disk
+    const legacyAuthFile = path.join(dir, '.git', 'devsync-auth.json');
+    if (fs.existsSync(legacyAuthFile)) {
+      await fs.promises.unlink(legacyAuthFile).catch(() => {});
+    }
+
+    const hasToken = token ? true : await activeGitRepo.hasCredential(projectId);
 
     return {
       name,
       url,
-      hasToken: Boolean(token),
+      hasToken,
     };
   } catch (err) {
     if (err instanceof ApiError) throw err;
@@ -199,7 +283,14 @@ export async function setGitRemote({ projectId, url, token, name = 'origin' }) {
 /**
  * Connects and clones an existing remote repository (Endpoint #41 - Mastermind M2)
  */
-export async function cloneGitRepository({ projectId, url, token, branch = 'main' }) {
+export async function cloneGitRepository({
+  projectId,
+  url,
+  token,
+  branch = 'main',
+  username = 'x-access-token',
+  userId = null,
+}) {
   const dir = getProjectGitDir(projectId);
 
   if (isGitInitialized(projectId)) {
@@ -209,7 +300,6 @@ export async function cloneGitRepository({ projectId, url, token, branch = 'main
   try {
     await fs.promises.mkdir(dir, { recursive: true });
 
-    // Perform actual Git clone
     await git.clone({
       fs,
       http,
@@ -221,10 +311,41 @@ export async function cloneGitRepository({ projectId, url, token, branch = 'main
       onAuth: () => (token ? { username: token } : undefined),
     });
 
-    // Save token if private repo credentials were used
+    await activeGitRepo.upsertRepo({
+      projectId,
+      defaultBranch: branch,
+      currentBranch: branch,
+      remoteName: 'origin',
+      remoteUrl: url,
+      lastFetchAt: new Date(),
+      createdById: userId,
+    });
+
     if (token) {
-      const authFile = path.join(dir, '.git', 'devsync-auth.json');
-      await fs.promises.writeFile(authFile, JSON.stringify({ token }), 'utf8');
+      await activeGitRepo.upsertCredential({
+        projectId,
+        username,
+        token,
+        createdById: userId,
+      });
+    }
+
+    try {
+      const clonedCommits = await git.log({ fs, dir, ref: branch, depth: 10 });
+      await activeGitRepo.recordCommitsBatch(
+        projectId,
+        clonedCommits.map((c) => ({
+          sha: c.oid,
+          branch,
+          message: c.commit.message.trim(),
+          parents: c.commit.parent || [],
+          authorName: c.commit.author.name,
+          authorEmail: c.commit.author.email,
+          committedAt: new Date(c.commit.author.timestamp * 1000),
+        }))
+      );
+    } catch {
+      // Empty remote repository
     }
 
     return {
@@ -504,11 +625,34 @@ export async function commitStagedChanges({ projectId, message, user }) {
         email: user?.email || 'dev@devsync.io',
       };
 
+      const currentBranch = (await git.currentBranch({ fs, dir })) || 'main';
+      let parents = [];
+      try {
+        const parentOid = await git.resolveRef({ fs, dir, ref: currentBranch });
+        if (parentOid) parents = [parentOid];
+      } catch {
+        // First commit on branch
+      }
+
       const sha = await git.commit({
         fs,
         dir,
         message,
         author,
+      });
+
+      const committedAt = new Date();
+
+      await activeGitRepo.recordCommit({
+        projectId,
+        sha,
+        branch: currentBranch,
+        message,
+        parents,
+        authorUserId: user?.id || null,
+        authorName: author.name,
+        authorEmail: author.email,
+        committedAt,
       });
 
       return {
@@ -520,7 +664,7 @@ export async function commitStagedChanges({ projectId, message, user }) {
             name: author.name,
             email: author.email,
           },
-          committedAt: new Date().toISOString(),
+          committedAt: committedAt.toISOString(),
         },
       };
     } catch (err) {
@@ -798,6 +942,7 @@ export async function createGitBranch({ projectId, name, from, checkout = false 
 
       if (checkout) {
         await git.checkout({ fs, dir, ref: name, force: true });
+        await activeGitRepo.updateRepoState(projectId, { currentBranch: name });
       }
 
       return {
@@ -838,6 +983,7 @@ export async function checkoutGitBranch({ projectId, branch, force = false }) {
 
     try {
       await git.checkout({ fs, dir, ref: branch, force: Boolean(force) });
+      await activeGitRepo.updateRepoState(projectId, { currentBranch: branch });
 
       return {
         branch,
@@ -905,17 +1051,8 @@ export async function pullGitRepository({ projectId, branch, user }) {
     }
 
     const currentBranch = branch || (await git.currentBranch({ fs, dir })) || 'main';
-
-    let token = null;
-    try {
-      const authFile = path.join(dir, '.git', 'devsync-auth.json');
-      if (fs.existsSync(authFile)) {
-        const raw = JSON.parse(await fs.promises.readFile(authFile, 'utf8'));
-        token = raw.token;
-      }
-    } catch {
-      // Ignore
-    }
+    const credential = await activeGitRepo.getDecryptedCredential(projectId);
+    const token = credential?.token || null;
 
     try {
       const pullResult = await git.pull({
@@ -930,6 +1067,29 @@ export async function pullGitRepository({ projectId, branch, user }) {
         },
         onAuth: () => (token ? { username: token } : undefined),
       });
+
+      await activeGitRepo.updateRepoState(projectId, {
+        currentBranch,
+        lastFetchAt: new Date(),
+      });
+
+      try {
+        const recentCommits = await git.log({ fs, dir, ref: currentBranch, depth: 20 });
+        await activeGitRepo.recordCommitsBatch(
+          projectId,
+          recentCommits.map((c) => ({
+            sha: c.oid,
+            branch: currentBranch,
+            message: c.commit.message.trim(),
+            parents: c.commit.parent || [],
+            authorName: c.commit.author.name,
+            authorEmail: c.commit.author.email,
+            committedAt: new Date(c.commit.author.timestamp * 1000),
+          }))
+        );
+      } catch {
+        // Non-fatal cache sync error
+      }
 
       return {
         result: pullResult || 'up-to-date',
@@ -962,17 +1122,8 @@ export async function pushGitRepository({ projectId, branch }) {
     }
 
     const currentBranch = branch || (await git.currentBranch({ fs, dir })) || 'main';
-
-    let token = null;
-    try {
-      const authFile = path.join(dir, '.git', 'devsync-auth.json');
-      if (fs.existsSync(authFile)) {
-        const raw = JSON.parse(await fs.promises.readFile(authFile, 'utf8'));
-        token = raw.token;
-      }
-    } catch {
-      // Ignore
-    }
+    const credential = await activeGitRepo.getDecryptedCredential(projectId);
+    const token = credential?.token || null;
 
     try {
       const pushResult = await git.push({

@@ -161,7 +161,7 @@ export const replaceBreakpoints = asyncHandler(async (req, res) => {
     }
   }
 
-  const updatedFile = await updateFileBreakpoints(fileId, projectId, uniqueBreakpoints);
+  const updatedFile = await updateFileBreakpoints(fileId, projectId, uniqueBreakpoints, req.user.id);
 
   // If there's an active debug session for this project and file, update its breakpoints live
   const activeSession = await getActiveDebugSession(projectId);

@@ -7,6 +7,9 @@ import {
   deleteProject as deleteProjectRepo,
 } from '../repositories/project.repo.js';
 import { LIMITS } from '../constants/limits.js';
+import prisma from '../db/prisma.js';
+import { getProjectEnvironmentRecord } from '../repositories/environment.repo.js';
+import { cleanupProjectResources } from '../services/cleanup.service.js';
 import { getProjectSettings } from '../services/settings.service.js';
 import { sendSuccess } from '../utils/respond.js';
 import ApiError from '../utils/ApiError.js';
@@ -105,10 +108,20 @@ export const renameProject = asyncHandler(async (req, res) => {
 export const deleteProject = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
 
+  const [fileRows, envRecord] = await Promise.all([
+    prisma.fileNode.findMany({
+      where: { projectId, type: 'file' },
+      select: { id: true },
+    }),
+    getProjectEnvironmentRecord(projectId),
+  ]);
+
   await deleteProjectRepo(projectId);
-  if (global.io) {
-    global.io.to(`project:${projectId}`).emit('project:deleted', { projectId });
-  }
+
+  await cleanupProjectResources(projectId, {
+    fileIds: fileRows.map((f) => f.id),
+    imageTag: envRecord?.imageTag || null,
+  });
 
   return res.status(204).send();
 });

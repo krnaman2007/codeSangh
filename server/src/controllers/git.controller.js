@@ -226,6 +226,7 @@ export const setRemote = asyncHandler(async (req, res) => {
     url,
     token,
     name: name || 'origin',
+    userId: req.user.id,
   });
 
   return sendSuccess(res, { remote }, 200);
@@ -245,6 +246,7 @@ export const cloneRepo = asyncHandler(async (req, res) => {
     url,
     token,
     branch: branch || 'main',
+    userId: req.user.id,
   });
 
   // Sync cloned files from disk into FileNode database

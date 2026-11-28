@@ -1,26 +1,33 @@
 // server/src/services/environment.service.js
-// DevSync Shared Development Environments Service (Endpoints #56, #57 - Mastermind M3)
+// DevSync Shared Development Environments Service (Endpoints #56-#60 - Mastermind M3)
 
-import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import { RUNTIMES, isValidRuntimeKey, isValidRuntimeVersion } from '../constants/runtimes.js';
 import { docker, isDockerRunning } from '../config/docker.js';
+import {
+  getProjectEnvironmentRecord,
+  upsertProjectEnvironmentRecord,
+  updateEnvironmentBuildState,
+  appendEnvironmentBuildLog,
+  deleteProjectEnvironmentRecord,
+} from '../repositories/environment.repo.js';
 import ApiError from '../utils/ApiError.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const ENV_STORAGE_DIR = path.resolve(__dirname, '../../storage/environments');
+const MAX_BUILD_LOG_BYTES = 200 * 1024;
 
-// Ensure storage directory exists
-if (!fs.existsSync(ENV_STORAGE_DIR)) {
-  fs.mkdirSync(ENV_STORAGE_DIR, { recursive: true });
-}
+const defaultRepo = {
+  get: getProjectEnvironmentRecord,
+  upsert: upsertProjectEnvironmentRecord,
+  updateBuildState: updateEnvironmentBuildState,
+  appendBuildLog: appendEnvironmentBuildLog,
+  delete: deleteProjectEnvironmentRecord,
+};
 
-function getEnvFilePath(projectId) {
-  return path.join(ENV_STORAGE_DIR, `${projectId}.json`);
+let activeRepo = defaultRepo;
+
+export function setEnvironmentRepository(repo) {
+  activeRepo = repo || defaultRepo;
 }
 
 /**
@@ -55,7 +62,6 @@ function createSingleFileTar(fileName, content) {
  * Asynchronously performs real Docker build pipeline (Blueprint Section 9.4)
  */
 async function executeDockerBuild({ projectId, imageTag, dockerfile, configHash }) {
-  const filePath = getEnvFilePath(projectId);
   const emitStatus = (payload) => {
     if (global.io) {
       global.io.to(`project:${projectId}`).emit('environment:status', { projectId, ...payload });
@@ -65,14 +71,16 @@ async function executeDockerBuild({ projectId, imageTag, dockerfile, configHash 
   try {
     const dockerAvailable = await isDockerRunning();
     if (!dockerAvailable) {
-      const current = await getProjectEnvironment(projectId);
+      const current = await activeRepo.get(projectId);
       if (current.configured && current.configHash === configHash) {
-        current.status = 'failed';
-        current.builtAt = null;
-        current.buildLog =
+        const nextLog =
           (current.buildLog || '') +
           '\n[Build failed] DOCKER_UNAVAILABLE: Docker daemon is unavailable or unreachable.\n';
-        await fs.promises.writeFile(filePath, JSON.stringify(current, null, 2), 'utf8');
+        await activeRepo.updateBuildState(projectId, {
+          status: 'failed',
+          builtAt: null,
+          buildLog: nextLog,
+        });
         emitStatus({ status: 'failed', logTail: 'DOCKER_UNAVAILABLE: Docker daemon is unavailable.' });
       }
       return;
@@ -92,36 +100,36 @@ async function executeDockerBuild({ projectId, imageTag, dockerfile, configHash 
         async (event) => {
           if (event && event.stream) {
             try {
-              const current = await getProjectEnvironment(projectId);
-              if (current.configured) {
-                current.buildLog = (current.buildLog || '') + event.stream;
-                if (current.buildLog.length > 200 * 1024) {
-                  current.buildLog = current.buildLog.slice(current.buildLog.length - 200 * 1024);
-                }
-                await fs.promises.writeFile(filePath, JSON.stringify(current, null, 2), 'utf8');
-                emitStatus({ status: 'building', logTail: event.stream });
-              }
-            } catch {}
+              await activeRepo.appendBuildLog(projectId, event.stream);
+              emitStatus({ status: 'building', logTail: event.stream });
+            } catch {
+              // Ignore non-fatal log chunk failure
+            }
           }
         }
       );
     });
 
-    const current = await getProjectEnvironment(projectId);
+    const current = await activeRepo.get(projectId);
     if (current.configured && current.configHash === configHash) {
-      current.status = 'ready';
-      current.builtAt = new Date().toISOString();
-      current.buildLog = (current.buildLog || '') + `\n[Build finished] Status: ready. Tagged: ${imageTag}\n`;
-      await fs.promises.writeFile(filePath, JSON.stringify(current, null, 2), 'utf8');
+      const nextLog =
+        (current.buildLog || '') + `\n[Build finished] Status: ready. Tagged: ${imageTag}\n`;
+      await activeRepo.updateBuildState(projectId, {
+        status: 'ready',
+        builtAt: new Date(),
+        buildLog: nextLog,
+      });
       emitStatus({ status: 'ready', imageTag });
     }
   } catch (err) {
-    const current = await getProjectEnvironment(projectId);
+    const current = await activeRepo.get(projectId);
     if (current && current.configured) {
-      current.status = 'failed';
-      current.builtAt = null;
-      current.buildLog = (current.buildLog || '') + `\n[Build error] ${err.message}\n`;
-      await fs.promises.writeFile(filePath, JSON.stringify(current, null, 2), 'utf8');
+      const nextLog = (current.buildLog || '') + `\n[Build error] ${err.message}\n`;
+      await activeRepo.updateBuildState(projectId, {
+        status: 'failed',
+        builtAt: null,
+        buildLog: nextLog,
+      });
       emitStatus({ status: 'failed', logTail: err.message });
     }
   }
@@ -199,34 +207,21 @@ export function dockerfileFor(spec) {
 /**
  * Retrieves environment configuration and status for a project (Endpoint #56 - Mastermind M3)
  */
-export async function getProjectEnvironment(projectId, retries = 2) {
-  const filePath = getEnvFilePath(projectId);
-
-  if (!fs.existsSync(filePath)) {
+export async function getProjectEnvironment(projectId) {
+  const data = await activeRepo.get(projectId);
+  if (!data || !data.configured) {
     return { configured: false };
   }
-
-  try {
-    const raw = await fs.promises.readFile(filePath, 'utf8');
-    const data = JSON.parse(raw);
-    return {
-      configured: true,
-      ...data,
-    };
-  } catch (err) {
-    if (retries > 0) {
-      await new Promise((r) => setTimeout(r, 60));
-      return getProjectEnvironment(projectId, retries - 1);
-    }
-    throw new ApiError(500, 'ENV_READ_FAILED', `Failed to read project environment: ${err.message}`);
-  }
+  return {
+    ...data,
+    dockerfile: dockerfileFor(data),
+  };
 }
 
 /**
  * Saves and triggers build for project environment (Endpoint #57 - Mastermind M3)
  */
 export async function saveProjectEnvironment({ projectId, spec, user }) {
-  // 1. Validate runtime from catalogue
   if (!isValidRuntimeKey(spec.runtime)) {
     throw new ApiError(400, 'RUNTIME_NOT_SUPPORTED', `Runtime '${spec.runtime}' is not supported in the catalogue`);
   }
@@ -239,7 +234,6 @@ export async function saveProjectEnvironment({ projectId, spec, user }) {
     );
   }
 
-  // 2. Validate package managers against chosen runtime
   const allowedManagers = RUNTIMES[spec.runtime]?.managers || [];
   for (const dep of spec.dependencies || []) {
     if (!allowedManagers.includes(dep.manager)) {
@@ -251,29 +245,28 @@ export async function saveProjectEnvironment({ projectId, spec, user }) {
     }
   }
 
-  // 3. Check existing environment status
-  const existing = await getProjectEnvironment(projectId);
+  const existing = await activeRepo.get(projectId);
   if (existing.configured && existing.status === 'building') {
     throw new ApiError(409, 'ENVIRONMENT_BUILDING', 'An environment build is already in progress for this project');
   }
 
-  // 4. Compute config hash and image tag
   const configHash = computeConfigHash(spec);
   const projShortId = projectId.replace(/-/g, '').slice(0, 8);
   const hashShort = configHash.slice(0, 12);
   const imageTag = `devsync/proj-${projShortId}:${hashShort}`;
 
-  // If configuration is identical and already ready, skip rebuild
   if (existing.configured && existing.configHash === configHash && existing.status === 'ready') {
-    return existing;
+    return {
+      ...existing,
+      dockerfile: dockerfileFor(existing),
+    };
   }
 
-  // 5. Generate Dockerfile
   const dockerfile = dockerfileFor(spec);
+  const buildLog = `[Build started] Generating environment image ${imageTag}...\n`;
 
-  const envData = {
+  const saved = await activeRepo.upsert({
     projectId,
-    configured: true,
     runtime: spec.runtime,
     runtimeVersion: spec.runtimeVersion,
     dependencies: spec.dependencies || [],
@@ -284,39 +277,26 @@ export async function saveProjectEnvironment({ projectId, spec, user }) {
     configHash,
     imageTag,
     status: 'building',
-    dockerfile,
-    buildLog: `[Build started] Generating environment image ${imageTag}...\n`,
+    buildLog,
     builtAt: null,
-    updatedBy: {
-      id: user?.id,
-      name: user?.name || 'DevSync Developer',
-    },
-    updatedAt: new Date().toISOString(),
-  };
+    updatedById: user?.id || null,
+    updatedByName: user?.name || 'DevSync Developer',
+  });
 
-  const filePath = getEnvFilePath(projectId);
-  await fs.promises.writeFile(filePath, JSON.stringify(envData, null, 2), 'utf8');
-
-  // 6. Asynchronous real Docker build worker
   executeDockerBuild({ projectId, imageTag, dockerfile, configHash }).catch(() => {});
 
-  return envData;
+  return {
+    ...saved,
+    dockerfile,
+  };
 }
 
 /**
  * Force rebuild with the stored configuration (Endpoint #58 - Mastermind M3)
- * Access: Owner
- * Blueprint Section 7.10 & Page 33
  */
 export async function rebuildProjectEnvironment({ projectId, user, skipDockerCheck = false }) {
-  const filePath = getEnvFilePath(projectId);
-
-  if (!fs.existsSync(filePath)) {
-    throw new ApiError(404, 'NOT_FOUND', 'Environment is not configured for this project');
-  }
-
-  const current = await getProjectEnvironment(projectId);
-  if (!current.configured) {
+  const current = await activeRepo.get(projectId);
+  if (!current || !current.configured) {
     throw new ApiError(404, 'NOT_FOUND', 'Environment is not configured for this project');
   }
 
@@ -324,7 +304,6 @@ export async function rebuildProjectEnvironment({ projectId, user, skipDockerChe
     throw new ApiError(409, 'ENVIRONMENT_BUILDING', 'An environment build is already in progress for this project');
   }
 
-  // Check if Docker is available
   if (!skipDockerCheck) {
     const dockerAvailable = await isDockerRunning();
     if (!dockerAvailable) {
@@ -332,22 +311,21 @@ export async function rebuildProjectEnvironment({ projectId, user, skipDockerChe
     }
   }
 
-  current.status = 'building';
-  current.builtAt = null;
-  current.buildLog = `[Force rebuild started] Rebuilding environment image ${current.imageTag}...\n`;
-  current.updatedBy = {
-    id: user?.id,
-    name: user?.name || 'DevSync Developer',
-  };
-  current.updatedAt = new Date().toISOString();
+  const dockerfile = dockerfileFor(current);
+  const buildLog = `[Force rebuild started] Rebuilding environment image ${current.imageTag}...\n`;
 
-  await fs.promises.writeFile(filePath, JSON.stringify(current, null, 2), 'utf8');
+  await activeRepo.updateBuildState(projectId, {
+    status: 'building',
+    builtAt: null,
+    buildLog,
+    updatedById: user?.id || null,
+    updatedByName: user?.name || 'DevSync Developer',
+  });
 
-  // Asynchronous real Docker rebuild worker
   executeDockerBuild({
     projectId,
     imageTag: current.imageTag,
-    dockerfile: current.dockerfile,
+    dockerfile,
     configHash: current.configHash,
   }).catch(() => {});
 
@@ -356,13 +334,11 @@ export async function rebuildProjectEnvironment({ projectId, user, skipDockerChe
 
 /**
  * Retrieves the last build output for the build-log drawer (Endpoint #59 - Mastermind M3)
- * Access: Viewer+
- * Blueprint Section 7.10 & Page 33
  */
 export async function getProjectBuildLog(projectId) {
-  const env = await getProjectEnvironment(projectId);
+  const env = await activeRepo.get(projectId);
 
-  if (!env.configured) {
+  if (!env || !env.configured) {
     return {
       status: 'none',
       builtAt: null,
@@ -370,10 +346,11 @@ export async function getProjectBuildLog(projectId) {
     };
   }
 
-  // Cap build log to 200 KB as specified in Blueprint Section 7.10
-  const maxBytes = 200 * 1024;
   const logContent = env.buildLog || '';
-  const cappedLog = logContent.length > maxBytes ? logContent.slice(logContent.length - maxBytes) : logContent;
+  const cappedLog =
+    logContent.length > MAX_BUILD_LOG_BYTES
+      ? logContent.slice(logContent.length - MAX_BUILD_LOG_BYTES)
+      : logContent;
 
   return {
     status: env.status || 'none',
@@ -384,46 +361,32 @@ export async function getProjectBuildLog(projectId) {
 
 /**
  * Resets project environment to default Judge0 mode (Endpoint #60 - Mastermind M3)
- * Stop and remove project container and image, delete configuration.
- * Access: Owner
- * Blueprint Section 7.10 & Page 34
  */
 export async function resetProjectEnvironment({ projectId }) {
-  const filePath = getEnvFilePath(projectId);
+  const current = await activeRepo.get(projectId);
 
-  if (fs.existsSync(filePath)) {
-    try {
-      const current = await getProjectEnvironment(projectId);
+  if (current && current.configured) {
+    const dockerAvailable = await isDockerRunning();
+    if (dockerAvailable) {
+      try {
+        const container = docker.getContainer(`devsync-${projectId}`);
+        await container.stop().catch(() => {});
+        await container.remove({ force: true }).catch(() => {});
+      } catch {
+        // Ignore container cleanup errors
+      }
 
-      // Stop and remove docker container and image if Docker is running
-      const dockerAvailable = await isDockerRunning();
-      if (dockerAvailable) {
+      if (current.imageTag) {
         try {
-          const container = docker.getContainer(`devsync-${projectId}`);
-          await container.stop().catch(() => {});
-          await container.remove({ force: true }).catch(() => {});
+          const img = docker.getImage(current.imageTag);
+          await img.remove({ force: true }).catch(() => {});
         } catch {
-          // Ignore container cleanup errors
-        }
-
-        if (current.imageTag) {
-          try {
-            const img = docker.getImage(current.imageTag);
-            await img.remove({ force: true }).catch(() => {});
-          } catch {
-            // Ignore image cleanup errors
-          }
+          // Ignore image cleanup errors
         }
       }
-    } catch {
-      // Continue with file removal
     }
 
-    try {
-      await fs.promises.unlink(filePath);
-    } catch {
-      // Already removed
-    }
+    await activeRepo.delete(projectId);
   }
 
   if (global.io) {

@@ -2,10 +2,6 @@ import path from 'path';
 import {
   getProjectTree,
   findNodeById,
-  findNodeByName,
-  countProjectNodes,
-  calculateNodeDepth,
-  calculateSubtreeHeight,
   createFolder as createFolderRepo,
   createFile as createFileRepo,
   updateFileContent as updateFileContentRepo,
@@ -18,7 +14,8 @@ import { LIMITS } from '../constants/limits.js';
 import { getLanguageByKey, isValidLanguageKey } from '../constants/languages.js';
 import { emitTreeEvent } from '../sockets/index.js';
 import { yjsManager } from '../sockets/yjsManager.js';
-import { computeNodePath, isDescendant } from '../utils/treeUtils.js';
+import { cleanupDeletedNodes } from '../services/cleanup.service.js';
+import { computeNodePath } from '../utils/treeUtils.js';
 import { sendSuccess } from '../utils/respond.js';
 import ApiError from '../utils/ApiError.js';
 import asyncHandler from '../utils/asyncHandler.js';
@@ -44,46 +41,7 @@ export const createFolder = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
   const { name, parentId } = req.body;
 
-  // 1. Enforce 500-node limit per project (Blueprint Section 4.3 & 7.5)
-  const totalNodes = await countProjectNodes(projectId);
-  if (totalNodes >= LIMITS.NODES_PER_PROJECT) {
-    throw new ApiError(
-      409,
-      'LIMIT_EXCEEDED',
-      `Project node limit reached (maximum ${LIMITS.NODES_PER_PROJECT} files and folders)`
-    );
-  }
-
-  // 2. Validate parent folder if specified
-  if (parentId) {
-    const parent = await findNodeById(parentId);
-
-    if (!parent || parent.projectId !== projectId || parent.type !== 'folder') {
-      throw new ApiError(400, 'INVALID_PARENT', 'Parent folder does not exist or is not a folder');
-    }
-
-    // 3. Enforce folder nesting depth limit of 8 (Blueprint Section 4.3 & 7.5)
-    const parentDepth = await calculateNodeDepth(parentId);
-    if (parentDepth >= LIMITS.FOLDER_NESTING_DEPTH) {
-      throw new ApiError(
-        409,
-        'LIMIT_EXCEEDED',
-        `Maximum folder nesting depth of ${LIMITS.FOLDER_NESTING_DEPTH} exceeded`
-      );
-    }
-  }
-
-  // 4. Case-insensitive name uniqueness within the same parent folder (Blueprint Section 7.5)
-  const existing = await findNodeByName(projectId, parentId, name.toLowerCase());
-  if (existing) {
-    throw new ApiError(
-      409,
-      'NAME_CONFLICT',
-      'A file or folder with this name already exists in this folder'
-    );
-  }
-
-  // 5. Create folder node
+  // Transaction-locked creation enforces 500-node limit, depth limit, and name uniqueness atomically
   const node = await createFolderRepo({
     projectId,
     parentId,
@@ -119,35 +77,7 @@ export const createFile = asyncHandler(async (req, res) => {
     name = `${name}${langConfig.ext}`;
   }
 
-  // 3. Enforce 500-node limit
-  const totalNodes = await countProjectNodes(projectId);
-  if (totalNodes >= LIMITS.NODES_PER_PROJECT) {
-    throw new ApiError(
-      409,
-      'LIMIT_EXCEEDED',
-      `Project node limit reached (maximum ${LIMITS.NODES_PER_PROJECT} files and folders)`
-    );
-  }
-
-  // 4. Validate parent folder
-  if (parentId) {
-    const parent = await findNodeById(parentId);
-    if (!parent || parent.projectId !== projectId || parent.type !== 'folder') {
-      throw new ApiError(400, 'INVALID_PARENT', 'Parent folder does not exist or is not a folder');
-    }
-  }
-
-  // 5. Check name conflict in parent folder
-  const existing = await findNodeByName(projectId, parentId, name.toLowerCase());
-  if (existing) {
-    throw new ApiError(
-      409,
-      'NAME_CONFLICT',
-      'A file or folder with this name already exists in this folder'
-    );
-  }
-
-  // 6. Create file node
+  // 3. Transaction-locked file creation enforces 500-node limit, parent validation, and uniqueness
   const node = await createFileRepo({
     projectId,
     parentId,
@@ -235,21 +165,6 @@ export const renameNode = asyncHandler(async (req, res) => {
   const { projectId, nodeId } = req.params;
   const { name } = req.body;
 
-  const node = await findNodeById(nodeId);
-  if (!node || node.projectId !== projectId) {
-    throw new ApiError(404, 'NOT_FOUND', 'Node not found');
-  }
-
-  // Check name conflict in existing parent
-  const existing = await findNodeByName(projectId, node.parentId, name.toLowerCase());
-  if (existing && existing.id !== nodeId) {
-    throw new ApiError(
-      409,
-      'NAME_CONFLICT',
-      'A file or folder with this name already exists in this folder'
-    );
-  }
-
   const updatedNode = await renameNodeRepo(nodeId, projectId, name);
   emitTreeEvent(projectId, 'node:renamed', nodeId, req.user.id);
 
@@ -264,53 +179,6 @@ export const renameNode = asyncHandler(async (req, res) => {
 export const moveNode = asyncHandler(async (req, res) => {
   const { projectId, nodeId } = req.params;
   const { parentId } = req.body;
-
-  const node = await findNodeById(nodeId);
-  if (!node || node.projectId !== projectId) {
-    throw new ApiError(404, 'NOT_FOUND', 'Node not found');
-  }
-
-  // If moving into itself
-  if (parentId === nodeId) {
-    throw new ApiError(400, 'INVALID_MOVE', 'Cannot move node into itself');
-  }
-
-  // If moving a folder into its own descendant
-  if (node.type === 'folder' && parentId) {
-    const isInsideDescendant = await isDescendant(parentId, nodeId, findNodeById);
-    if (isInsideDescendant) {
-      throw new ApiError(400, 'INVALID_MOVE', 'Cannot move folder into its own descendant');
-    }
-  }
-
-  // If target parent is specified
-  if (parentId) {
-    const targetParent = await findNodeById(parentId);
-    if (!targetParent || targetParent.projectId !== projectId || targetParent.type !== 'folder') {
-      throw new ApiError(400, 'INVALID_PARENT', 'Target parent folder does not exist or is not a folder');
-    }
-
-    // Depth check
-    const targetDepth = await calculateNodeDepth(parentId);
-    const nodeHeight = node.type === 'folder' ? await calculateSubtreeHeight(nodeId) : 1;
-    if (targetDepth + nodeHeight > LIMITS.FOLDER_NESTING_DEPTH) {
-      throw new ApiError(
-        409,
-        'LIMIT_EXCEEDED',
-        `Maximum folder nesting depth of ${LIMITS.FOLDER_NESTING_DEPTH} exceeded`
-      );
-    }
-  }
-
-  // Name uniqueness in target folder
-  const existing = await findNodeByName(projectId, parentId, node.nameLower);
-  if (existing && existing.id !== nodeId) {
-    throw new ApiError(
-      409,
-      'NAME_CONFLICT',
-      'A file or folder with this name already exists in the target folder'
-    );
-  }
 
   const movedNode = await moveNodeRepo(nodeId, projectId, parentId);
   emitTreeEvent(projectId, 'node:moved', nodeId, req.user.id);
@@ -356,9 +224,7 @@ export const deleteNode = asyncHandler(async (req, res) => {
   }
 
   const deletedIds = await deleteNodeRepo(nodeId, projectId);
-  for (const id of deletedIds) {
-    yjsManager.destroyFile(id);
-  }
+  await cleanupDeletedNodes(projectId, deletedIds);
   emitTreeEvent(projectId, 'node:deleted', nodeId, req.user.id);
 
   return sendSuccess(res, { deletedIds }, 200);

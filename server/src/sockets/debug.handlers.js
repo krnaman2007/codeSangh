@@ -78,7 +78,7 @@ export function registerDebugHandlers(io, socket, resolveSocketRole) {
     }
 
     const session = await findDebugSessionById(sessionId, projectId);
-    if (!session || session.status !== 'active') {
+    if (!session || !['starting', 'running', 'paused'].includes(session.status)) {
       return ack?.({ ok: false, code: 'NOT_FOUND', message: 'No active debug session found' });
     }
 

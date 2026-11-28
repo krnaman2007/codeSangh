@@ -21,7 +21,8 @@ export interface ApiDebugSession {
   startedById: string;
   language: string;
   debugAdapter: string;
-  status: 'active' | 'stopped';
+  adapter?: string;
+  status: 'starting' | 'running' | 'paused' | 'ended' | 'failed' | 'active' | 'stopped';
   breakpoints: DebugBreakpoint[];
   currentLine: number;
   variables: Record<string, unknown>;

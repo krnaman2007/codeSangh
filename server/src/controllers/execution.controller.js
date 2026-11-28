@@ -9,6 +9,7 @@ import { getLanguageByKey } from '../constants/languages.js';
 import { executeCode } from '../services/judge0.service.js';
 import { emitExecutionEvent } from '../sockets/index.js';
 import { yjsManager } from '../sockets/yjsManager.js';
+import { computeNodePath } from '../utils/treeUtils.js';
 import { enforceRunRateLimit } from '../utils/rateLimiter.js';
 import { sendSuccess } from '../utils/respond.js';
 import ApiError from '../utils/ApiError.js';
@@ -53,24 +54,43 @@ export const runFile = asyncHandler(async (req, res) => {
   });
 
   // 5. Execute code via Judge0 / engine
+  const filePath = await computeNodePath(file, findNodeById);
+  const startMs = Date.now();
   const execResult = await executeCode({
     sourceCode,
     judge0Id: langConfig.judge0Id,
     stdin: stdin || '',
   });
+  const durationMs =
+    execResult.durationMs !== undefined
+      ? execResult.durationMs
+      : execResult.time !== null && execResult.time !== undefined
+        ? Math.round(Number(execResult.time) * 1000)
+        : Date.now() - startMs;
 
-  // 6. Record execution in database
+  // 6. Record immutable execution snapshot in database
   const execution = await createExecution({
     projectId,
     fileId,
     userId: req.user.id,
+    fileName: file.name,
+    filePath,
     language: file.language,
+    languageId: langConfig.judge0Id || null,
+    backend: 'judge0',
+    sourceCode,
+    stdin: stdin || '',
     status: execResult.status,
+    statusId: execResult.statusId ?? null,
+    statusDescription: execResult.statusDescription || execResult.status,
     stdout: execResult.stdout,
     stderr: execResult.stderr,
     compileOutput: execResult.compileOutput,
+    exitCode: execResult.exitCode ?? (execResult.status === 'success' ? 0 : 1),
     time: execResult.time,
     memory: execResult.memory,
+    durationMs,
+    judge0Token: execResult.token || null,
   });
 
   emitExecutionEvent(projectId, 'execution:finished', { execution });
