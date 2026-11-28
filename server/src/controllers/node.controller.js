@@ -49,7 +49,7 @@ export const createFolder = asyncHandler(async (req, res) => {
     createdById: req.user.id,
   });
 
-  emitTreeEvent(projectId, 'node:created', node.id, req.user.id);
+  emitTreeEvent(projectId, 'node:created', { nodeId: node.id, node }, req.user.id);
 
   return sendSuccess(res, { node }, 201);
 });
@@ -87,7 +87,7 @@ export const createFile = asyncHandler(async (req, res) => {
     createdById: req.user.id,
   });
 
-  emitTreeEvent(projectId, 'node:created', node.id, req.user.id);
+  emitTreeEvent(projectId, 'node:created', { nodeId: node.id, node }, req.user.id);
 
   return sendSuccess(res, { node }, 201);
 });
@@ -166,7 +166,7 @@ export const renameNode = asyncHandler(async (req, res) => {
   const { name } = req.body;
 
   const updatedNode = await renameNodeRepo(nodeId, projectId, name);
-  emitTreeEvent(projectId, 'node:renamed', nodeId, req.user.id);
+  emitTreeEvent(projectId, 'node:renamed', { nodeId, node: updatedNode }, req.user.id);
 
   return sendSuccess(res, { node: updatedNode }, 200);
 });
@@ -181,7 +181,7 @@ export const moveNode = asyncHandler(async (req, res) => {
   const { parentId } = req.body;
 
   const movedNode = await moveNodeRepo(nodeId, projectId, parentId);
-  emitTreeEvent(projectId, 'node:moved', nodeId, req.user.id);
+  emitTreeEvent(projectId, 'node:moved', { nodeId, node: movedNode }, req.user.id);
 
   return sendSuccess(res, { node: movedNode }, 200);
 });
@@ -205,7 +205,7 @@ export const changeFileLanguage = asyncHandler(async (req, res) => {
   }
 
   const updatedNode = await changeFileLanguageRepo(fileId, projectId, language);
-  emitTreeEvent(projectId, 'file:language', fileId, req.user.id);
+  emitTreeEvent(projectId, 'file:language', { nodeId: fileId, node: updatedNode }, req.user.id);
 
   return sendSuccess(res, { node: updatedNode }, 200);
 });
@@ -225,7 +225,7 @@ export const deleteNode = asyncHandler(async (req, res) => {
 
   const deletedIds = await deleteNodeRepo(nodeId, projectId);
   await cleanupDeletedNodes(projectId, deletedIds);
-  emitTreeEvent(projectId, 'node:deleted', nodeId, req.user.id);
+  emitTreeEvent(projectId, 'node:deleted', { nodeId, deletedIds }, req.user.id);
 
   return sendSuccess(res, { deletedIds }, 200);
 });

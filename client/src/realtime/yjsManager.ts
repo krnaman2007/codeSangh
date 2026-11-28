@@ -113,6 +113,10 @@ export class YjsWorkspaceManager {
     return Y.encodeStateAsUpdate(entry.doc);
   }
 
+  getDocIfLoaded(fileId: string): YjsDocumentEntry | undefined {
+    return this.entries.get(fileId);
+  }
+
   attachMonaco(
     fileId: string,
     editor: monaco.editor.IStandaloneCodeEditor,

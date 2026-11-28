@@ -8,6 +8,12 @@ import { getProjectEnvironment } from '../services/environment.service.js';
 import { computeNodePath } from '../utils/treeUtils.js';
 import { findNodeById } from '../repositories/node.repo.js';
 import { LIMITS } from '../constants/limits.js';
+import {
+  SOCKET_EVENTS,
+  SOCKET_SCHEMAS,
+  createSocketThrottle,
+  validateSocketPayload,
+} from './contracts.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,6 +21,7 @@ const WORKSPACE_BASE_DIR = path.resolve(__dirname, '../../', env.WORKSPACE_DIR |
 
 /** @type {Map<string, { projectId: string, exec: any, stream: any }>} */
 const ptySessions = new Map();
+const terminalInputThrottle = createSocketThrottle(100, 1000);
 
 async function syncProjectWorkspaceToDisk(projectId) {
   const workspaceDir = path.join(WORKSPACE_BASE_DIR, projectId);
@@ -75,9 +82,11 @@ async function ensureProjectContainer(projectId, imageTag, workspaceDir) {
   }
 }
 
-export function closeTerminalSessionForSocket(socketId) {
+export function closeTerminalSessionForSocket(socketId, filterProjectId = null) {
   const session = ptySessions.get(socketId);
-  if (!session) return;
+  if (!session) return null;
+  if (filterProjectId && session.projectId !== filterProjectId) return null;
+
   try {
     session.stream?.end?.();
     session.stream?.destroy?.();
@@ -85,16 +94,30 @@ export function closeTerminalSessionForSocket(socketId) {
     // Ignore close errors
   }
   ptySessions.delete(socketId);
+  return session;
+}
+
+export function clearTerminalThrottle(socketId) {
+  terminalInputThrottle.clear(socketId);
+}
+
+export function hasActiveTerminalSession(socketId, projectId = null) {
+  const session = ptySessions.get(socketId);
+  if (!session) return false;
+  return projectId ? session.projectId === projectId : true;
 }
 
 export function registerTerminalHandlers(socket, resolveSocketRole) {
-  socket.on('terminal:open', async ({ projectId, cols = 80, rows = 24 } = {}, ack) => {
-    if (!projectId) {
-      return ack?.({ ok: false, code: 'VALIDATION_ERROR', message: 'projectId is required' });
-    }
+  socket.on(SOCKET_EVENTS.TERMINAL_OPEN, async (payload = {}, ack) => {
+    const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.TERMINAL_OPEN], payload);
+    if (!validated.ok) return ack?.(validated);
 
+    const { projectId, cols, rows } = validated.data;
     const role = await resolveSocketRole(socket, projectId);
-    if (!role || !['owner', 'editor'].includes(role)) {
+    if (!role) {
+      return ack?.({ ok: false, code: 'NOT_FOUND', message: 'Project not found' });
+    }
+    if (!['owner', 'editor'].includes(role)) {
       return ack?.({
         ok: false,
         code: 'FORBIDDEN',
@@ -141,15 +164,15 @@ export function registerTerminalHandlers(socket, resolveSocketRole) {
       ptySessions.set(socket.id, { projectId, exec, stream });
 
       stream.on('data', (chunk) => {
-        socket.emit('terminal:output', { projectId, data: chunk.toString('utf8') });
+        socket.emit(SOCKET_EVENTS.TERMINAL_OUTPUT, { projectId, data: chunk.toString('utf8') });
       });
 
       stream.on('end', () => {
         ptySessions.delete(socket.id);
-        socket.emit('terminal:closed', { projectId, code: 0 });
+        socket.emit(SOCKET_EVENTS.TERMINAL_CLOSED, { projectId, code: 0 });
       });
 
-      socket.emit('terminal:ready', { projectId, mode: 'container' });
+      socket.emit(SOCKET_EVENTS.TERMINAL_READY, { projectId, mode: 'container' });
       return ack?.({ ok: true, mode: 'container' });
     } catch (err) {
       return ack?.({
@@ -160,26 +183,53 @@ export function registerTerminalHandlers(socket, resolveSocketRole) {
     }
   });
 
-  socket.on('terminal:input', ({ data } = {}, ack) => {
+  socket.on(SOCKET_EVENTS.TERMINAL_INPUT, async (payload = {}, ack) => {
+    const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.TERMINAL_INPUT], payload);
+    if (!validated.ok) return ack?.(validated);
+
+    if (!terminalInputThrottle.allow(socket.id)) {
+      return ack?.({
+        ok: false,
+        code: 'RATE_LIMITED',
+        message: 'Terminal input rate limit exceeded.',
+      });
+    }
+
     const session = ptySessions.get(socket.id);
-    if (!session || typeof data !== 'string') {
+    if (!session) {
       return ack?.({ ok: false, code: 'NOT_FOUND', message: 'No active container terminal session' });
     }
-    session.stream.write(data);
+
+    const role = socket.data.roles?.[session.projectId] ?? (await resolveSocketRole(socket, session.projectId));
+    if (!role || !['owner', 'editor'].includes(role)) {
+      closeTerminalSessionForSocket(socket.id);
+      socket.emit(SOCKET_EVENTS.TERMINAL_CLOSED, { projectId: session.projectId, code: 0, reason: 'FORBIDDEN' });
+      return ack?.({
+        ok: false,
+        code: 'FORBIDDEN',
+        message: 'Terminal input requires Editor or Owner access.',
+      });
+    }
+
+    session.stream.write(validated.data.data);
     return ack?.({ ok: true });
   });
 
-  socket.on('terminal:resize', async ({ cols = 80, rows = 24 } = {}) => {
+  socket.on(SOCKET_EVENTS.TERMINAL_RESIZE, async (payload = {}, ack) => {
+    const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.TERMINAL_RESIZE], payload);
+    if (!validated.ok) return ack?.(validated);
+
     const session = ptySessions.get(socket.id);
-    if (!session) return;
-    await session.exec.resize({ h: rows, w: cols }).catch(() => {});
+    if (!session) return ack?.({ ok: true });
+    await session.exec.resize({ h: validated.data.rows, w: validated.data.cols }).catch(() => {});
+    return ack?.({ ok: true });
   });
 
-  socket.on('terminal:close', () => {
-    const existing = ptySessions.get(socket.id);
-    closeTerminalSessionForSocket(socket.id);
+  socket.on(SOCKET_EVENTS.TERMINAL_CLOSE, (_payload = {}, ack) => {
+    const existing = closeTerminalSessionForSocket(socket.id);
     if (existing) {
-      socket.emit('terminal:closed', { projectId: existing.projectId, code: 0 });
+      socket.emit(SOCKET_EVENTS.TERMINAL_CLOSED, { projectId: existing.projectId, code: 0 });
     }
+    return ack?.({ ok: true });
   });
 }

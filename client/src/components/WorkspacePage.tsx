@@ -192,6 +192,33 @@ export function WorkspacePage() {
     onAccessRevoked: () => {
       setAccessRevoked(true);
     },
+    onFileDeleted: (deletedFileId) => {
+      setOpenTabIds((prev) => {
+        const next = prev.filter((id) => id !== deletedFileId);
+        if (activeFileId === deletedFileId) {
+          setActiveFileId(next[0] ?? null);
+        }
+        return next;
+      });
+      pushToast('An open file was deleted', 'info');
+    },
+    onProjectRenamed: (nextName) => {
+      pushToast(`Project renamed to "${nextName}"`, 'info');
+    },
+    onProjectDeleted: () => {
+      pushToast('This project was deleted', 'info');
+      navigate('/dashboard', { replace: true });
+    },
+    onExecutionStarted: (payload) => {
+      if (payload.userId !== user?.id) {
+        pushToast(`${payload.userName || 'Collaborator'} is running ${payload.fileName || 'a file'}…`, 'info');
+      }
+    },
+    onExecutionFinished: (payload) => {
+      if (payload?.execution) {
+        setLatestExecution(payload.execution);
+      }
+    },
   });
 
   const yjsManagedFileIds = useMemo(() => {
@@ -214,7 +241,7 @@ export function WorkspacePage() {
           socket?.emit('yjs:update', { projectId, fileId: fid, update });
         },
         (fid, awarenessUpdate) => {
-          socket?.emit('yjs:awareness', { projectId, fileId: fid, update: awarenessUpdate });
+          socket?.emit('awareness:update', { projectId, fileId: fid, update: awarenessUpdate });
         }
       );
       const initial = draftsRef.current[fileId] ?? loadedContents[fileId] ?? model.getValue();

@@ -49,6 +49,7 @@ export const runFile = asyncHandler(async (req, res) => {
 
   emitExecutionEvent(projectId, 'execution:started', {
     fileId,
+    fileName: file.name,
     userId: req.user.id,
     userName: req.user.name,
   });

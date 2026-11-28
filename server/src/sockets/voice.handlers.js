@@ -6,9 +6,16 @@ import {
   removeVoiceParticipant,
   setVoiceParticipantMute,
 } from '../services/voice.service.js';
+import {
+  SOCKET_EVENTS,
+  SOCKET_SCHEMAS,
+  createSocketThrottle,
+  validateSocketPayload,
+} from './contracts.js';
 
 const MAX_SDP_BYTES = 16 * 1024;
 const MAX_CANDIDATE_BYTES = 2 * 1024;
+const speakingThrottle = createSocketThrottle(4, 1000); // max 4/s (Blueprint Section 8.2)
 
 function getRoomSocketPeers(projectId, excludeSocketId) {
   const room = voiceRooms.get(projectId);
@@ -33,16 +40,22 @@ function areBothInVoiceRoom(projectId, socketA, socketB) {
   return Boolean(room && room.has(socketA) && room.has(socketB));
 }
 
-export function leaveAllVoiceRoomsForSocket(io, socket) {
+export function clearVoiceThrottle(socketId) {
+  speakingThrottle.clear(socketId);
+}
+
+export function leaveAllVoiceRoomsForSocket(io, socket, filterProjectId = null) {
   for (const [projectId, room] of voiceRooms.entries()) {
+    if (filterProjectId && projectId !== filterProjectId) continue;
     if (!room.has(socket.id)) continue;
+
     const session = removeVoiceParticipant(projectId, socket.id);
     socket.leave(`voice:${projectId}`);
-    io.to(`voice:${projectId}`).emit('voice:user-left', {
+    io.to(`voice:${projectId}`).emit(SOCKET_EVENTS.VOICE_USER_LEFT, {
       socketId: socket.id,
       userId: socket.data.user.id,
     });
-    io.to(`voice:${projectId}`).emit('voice:participants', {
+    io.to(`voice:${projectId}`).emit(SOCKET_EVENTS.VOICE_PARTICIPANTS, {
       projectId,
       participants: session.participants,
     });
@@ -50,9 +63,11 @@ export function leaveAllVoiceRoomsForSocket(io, socket) {
 }
 
 export function registerVoiceHandlers(io, socket, resolveSocketRole) {
-  socket.on('voice:join', async ({ projectId, muted = false, listenOnly = false } = {}, ack) => {
-    if (!projectId) return ack?.({ ok: false, code: 'VALIDATION_ERROR', message: 'projectId is required' });
+  socket.on(SOCKET_EVENTS.VOICE_JOIN, async (payload = {}, ack) => {
+    const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.VOICE_JOIN], payload);
+    if (!validated.ok) return ack?.(validated);
 
+    const { projectId, muted, listenOnly } = validated.data;
     const role = await resolveSocketRole(socket, projectId);
     if (!role) return ack?.({ ok: false, code: 'NOT_FOUND', message: 'Project not found' });
 
@@ -78,7 +93,7 @@ export function registerVoiceHandlers(io, socket, resolveSocketRole) {
     await socket.join(`voice:${projectId}`);
     const peers = getRoomSocketPeers(projectId, socket.id);
 
-    socket.to(`voice:${projectId}`).emit('voice:user-joined', {
+    socket.to(`voice:${projectId}`).emit(SOCKET_EVENTS.VOICE_USER_JOINED, {
       socketId: socket.id,
       userId: user.id,
       name: user.name,
@@ -86,7 +101,7 @@ export function registerVoiceHandlers(io, socket, resolveSocketRole) {
       muted: effectiveMuted,
     });
 
-    io.to(`voice:${projectId}`).emit('voice:participants', {
+    io.to(`voice:${projectId}`).emit(SOCKET_EVENTS.VOICE_PARTICIPANTS, {
       projectId,
       participants: session.participants,
     });
@@ -99,8 +114,16 @@ export function registerVoiceHandlers(io, socket, resolveSocketRole) {
     });
   });
 
-  socket.on('voice:leave', ({ projectId } = {}, ack) => {
-    if (!projectId) return ack?.({ ok: true });
+  socket.on(SOCKET_EVENTS.VOICE_LEAVE, (payload = {}, ack) => {
+    const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.VOICE_LEAVE], payload);
+    if (!validated.ok) return ack?.(validated);
+
+    const { projectId } = validated.data;
+    if (!projectId) {
+      leaveAllVoiceRoomsForSocket(io, socket);
+      return ack?.({ ok: true });
+    }
+
     const room = voiceRooms.get(projectId);
     if (!room || !room.has(socket.id)) {
       return ack?.({ ok: true });
@@ -109,11 +132,11 @@ export function registerVoiceHandlers(io, socket, resolveSocketRole) {
     const session = removeVoiceParticipant(projectId, socket.id);
     socket.leave(`voice:${projectId}`);
 
-    socket.to(`voice:${projectId}`).emit('voice:user-left', {
+    socket.to(`voice:${projectId}`).emit(SOCKET_EVENTS.VOICE_USER_LEFT, {
       socketId: socket.id,
       userId: socket.data.user.id,
     });
-    io.to(`voice:${projectId}`).emit('voice:participants', {
+    io.to(`voice:${projectId}`).emit(SOCKET_EVENTS.VOICE_PARTICIPANTS, {
       projectId,
       participants: session.participants,
     });
@@ -121,20 +144,23 @@ export function registerVoiceHandlers(io, socket, resolveSocketRole) {
     return ack?.({ ok: true });
   });
 
-  socket.on('voice:mute', ({ projectId, muted } = {}, ack) => {
-    if (!projectId) return ack?.({ ok: false, code: 'VALIDATION_ERROR' });
+  socket.on(SOCKET_EVENTS.VOICE_MUTE, (payload = {}, ack) => {
+    const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.VOICE_MUTE], payload);
+    if (!validated.ok) return ack?.(validated);
+
+    const { projectId, muted } = validated.data;
     const room = voiceRooms.get(projectId);
     if (!room || !room.has(socket.id)) {
       return ack?.({ ok: false, code: 'NOT_FOUND', message: 'Not in voice session' });
     }
 
     const session = setVoiceParticipantMute(projectId, socket.id, Boolean(muted));
-    socket.to(`voice:${projectId}`).emit('voice:muted', {
+    socket.to(`voice:${projectId}`).emit(SOCKET_EVENTS.VOICE_MUTED, {
       socketId: socket.id,
       userId: socket.data.user.id,
       muted: Boolean(muted),
     });
-    io.to(`voice:${projectId}`).emit('voice:participants', {
+    io.to(`voice:${projectId}`).emit(SOCKET_EVENTS.VOICE_PARTICIPANTS, {
       projectId,
       participants: session.participants,
     });
@@ -142,50 +168,70 @@ export function registerVoiceHandlers(io, socket, resolveSocketRole) {
     return ack?.({ ok: true });
   });
 
-  socket.on('voice:speaking', ({ projectId, speaking } = {}) => {
-    if (!projectId) return;
+  socket.on(SOCKET_EVENTS.VOICE_SPEAKING, (payload = {}, ack) => {
+    const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.VOICE_SPEAKING], payload);
+    if (!validated.ok) return ack?.(validated);
+
+    const { projectId, speaking } = validated.data;
     const room = voiceRooms.get(projectId);
-    if (!room || !room.has(socket.id)) return;
-    socket.to(`voice:${projectId}`).emit('voice:speaking', {
+    if (!room || !room.has(socket.id)) {
+      return ack?.({ ok: false, code: 'NOT_FOUND', message: 'Not in voice session' });
+    }
+
+    if (!speakingThrottle.allow(socket.id)) {
+      return ack?.({ ok: false, code: 'RATE_LIMITED', message: 'Speaking updates throttled' });
+    }
+
+    socket.to(`voice:${projectId}`).emit(SOCKET_EVENTS.VOICE_SPEAKING, {
       socketId: socket.id,
       userId: socket.data.user.id,
       speaking: Boolean(speaking),
     });
+    return ack?.({ ok: true });
   });
 
-  socket.on('voice:offer', ({ projectId, to, sdp } = {}, ack) => {
-    if (!projectId || !to || !sdp) return ack?.({ ok: false, code: 'VALIDATION_ERROR' });
+  socket.on(SOCKET_EVENTS.VOICE_OFFER, (payload = {}, ack) => {
+    const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.VOICE_OFFER], payload);
+    if (!validated.ok) return ack?.(validated);
+
+    const { projectId, to, sdp } = validated.data;
     if (!areBothInVoiceRoom(projectId, socket.id, to)) {
       return ack?.({ ok: false, code: 'FORBIDDEN', message: 'Peers must belong to the same voice room' });
     }
     if (Buffer.byteLength(JSON.stringify(sdp), 'utf8') > MAX_SDP_BYTES) {
       return ack?.({ ok: false, code: 'FILE_TOO_LARGE', message: 'SDP payload exceeds limit' });
     }
-    io.to(to).emit('voice:offer', { projectId, from: socket.id, sdp });
+    io.to(to).emit(SOCKET_EVENTS.VOICE_OFFER, { projectId, from: socket.id, sdp });
     return ack?.({ ok: true });
   });
 
-  socket.on('voice:answer', ({ projectId, to, sdp } = {}, ack) => {
-    if (!projectId || !to || !sdp) return ack?.({ ok: false, code: 'VALIDATION_ERROR' });
+  socket.on(SOCKET_EVENTS.VOICE_ANSWER, (payload = {}, ack) => {
+    const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.VOICE_ANSWER], payload);
+    if (!validated.ok) return ack?.(validated);
+
+    const { projectId, to, sdp } = validated.data;
     if (!areBothInVoiceRoom(projectId, socket.id, to)) {
       return ack?.({ ok: false, code: 'FORBIDDEN', message: 'Peers must belong to the same voice room' });
     }
     if (Buffer.byteLength(JSON.stringify(sdp), 'utf8') > MAX_SDP_BYTES) {
       return ack?.({ ok: false, code: 'FILE_TOO_LARGE', message: 'SDP payload exceeds limit' });
     }
-    io.to(to).emit('voice:answer', { projectId, from: socket.id, sdp });
+    io.to(to).emit(SOCKET_EVENTS.VOICE_ANSWER, { projectId, from: socket.id, sdp });
     return ack?.({ ok: true });
   });
 
-  socket.on('voice:ice-candidate', ({ projectId, to, candidate } = {}, ack) => {
-    if (!projectId || !to || !candidate) return ack?.({ ok: false, code: 'VALIDATION_ERROR' });
+  socket.on(SOCKET_EVENTS.VOICE_ICE_CANDIDATE, (payload = {}, ack) => {
+    const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.VOICE_ICE_CANDIDATE], payload);
+    if (!validated.ok) return ack?.(validated);
+
+    const { projectId, to, candidate } = validated.data;
     if (!areBothInVoiceRoom(projectId, socket.id, to)) {
       return ack?.({ ok: false, code: 'FORBIDDEN', message: 'Peers must belong to the same voice room' });
     }
     if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') > MAX_CANDIDATE_BYTES) {
       return ack?.({ ok: false, code: 'FILE_TOO_LARGE', message: 'ICE candidate exceeds limit' });
     }
-    io.to(to).emit('voice:ice-candidate', { projectId, from: socket.id, candidate });
+    io.to(to).emit(SOCKET_EVENTS.VOICE_ICE_CANDIDATE, { projectId, from: socket.id, candidate });
     return ack?.({ ok: true });
   });
 }

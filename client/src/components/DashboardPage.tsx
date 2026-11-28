@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ApiClientError } from '../api/errors';
+import { useDashboardRealtime } from '../hooks/useDashboardRealtime';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import {
   useCreateProjectMutation,
@@ -21,6 +22,8 @@ export function DashboardPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
   const debouncedSearch = useDebouncedValue(searchQuery, 250);
+
+  useDashboardRealtime(Boolean(user?.id));
 
   const projectsQuery = useProjectsQuery(debouncedSearch);
   const createMutation = useCreateProjectMutation();

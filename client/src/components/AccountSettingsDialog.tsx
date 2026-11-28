@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { Check, Eye, EyeOff, KeyRound, LogOut, Sliders, User } from 'lucide-react';
 import { ApiClientError } from '../api/errors';
 import { usersApi } from '../api/users.api';
@@ -72,25 +72,36 @@ export function AccountSettingsDialog({
   const prefsHeadingId = useId();
   const passwordHeadingId = useId();
 
+  const wasOpenRef = useRef(false);
+
   useEffect(() => {
-    if (!open || !user) return;
-    setActiveTab(initialTab);
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (!user) return;
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+
+    if (justOpened) {
+      setActiveTab(initialTab);
+      setProfileError(null);
+      setProfileStatus(null);
+      setPrefsError(null);
+      setPrefsStatus(null);
+      setCurrentPassword('');
+      setNewPassword('');
+      setPasswordError(null);
+      setPasswordStatus(null);
+      setShowCurrentPw(false);
+      setShowNewPw(false);
+    }
+
     setName(user.name || '');
     setAvatarColor(user.avatarColor || '#6366F1');
     const prefs = normalizeUserPreferences(user.preferences);
     setAiSuggestions(prefs.aiSuggestions);
     setSuggestionDelayMs(prefs.suggestionDelayMs);
-
-    setProfileError(null);
-    setProfileStatus(null);
-    setPrefsError(null);
-    setPrefsStatus(null);
-    setCurrentPassword('');
-    setNewPassword('');
-    setPasswordError(null);
-    setPasswordStatus(null);
-    setShowCurrentPw(false);
-    setShowNewPw(false);
   }, [open, user, initialTab]);
 
   const handleSaveProfile = async (e: FormEvent) => {
