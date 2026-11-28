@@ -34,10 +34,10 @@ const NAV_ITEMS: {
   label: string;
   icon: typeof FolderKanban;
 }[] = [
-  { id: 'all', label: 'All Projects', icon: FolderKanban },
-  { id: 'owned', label: 'My Projects', icon: UserCheck },
-  { id: 'shared', label: 'Shared with me', icon: Users },
-];
+    { id: 'all', label: 'All Projects', icon: FolderKanban },
+    { id: 'owned', label: 'My Projects', icon: UserCheck },
+    { id: 'shared', label: 'Shared with me', icon: Users },
+  ];
 
 const UPCOMING_ITEMS = [
   { id: 'git', label: 'Git Version Control', icon: GitBranch },
@@ -61,9 +61,8 @@ export function Sidebar({
   return (
     <aside
       aria-label="Dashboard navigation"
-      className={`shrink-0 bg-[var(--surface-base)] border-r border-[var(--border-hairline)] flex flex-col justify-between transition-mechanical ${
-        collapsed ? 'w-[68px]' : 'w-[256px]'
-      }`}
+      className={`shrink-0 bg-[var(--surface-base)] border-r border-[var(--border-hairline)] flex flex-col justify-between transition-mechanical ${collapsed ? 'w-[68px]' : 'w-[256px]'
+        }`}
     >
       <div className="p-3.5 flex flex-col gap-4">
         {/* Brand Row */}
@@ -147,17 +146,15 @@ export function Sidebar({
                 onClick={() => onSelectFilter(item.id)}
                 title={collapsed ? item.label : undefined}
                 aria-current={isActive ? 'page' : undefined}
-                className={`w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium transition-mechanical cursor-pointer ${
-                  isActive
-                    ? 'sidebar-active-item text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]/60 border border-transparent'
-                }`}
+                className={`w-full flex items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium transition-mechanical cursor-pointer ${isActive
+                  ? 'sidebar-active-item text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]/60 border border-transparent'
+                  }`}
               >
                 <span className="flex items-center gap-2.5 min-w-0">
                   <Icon
-                    className={`w-4 h-4 shrink-0 ${
-                      isActive ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
-                    }`}
+                    className={`w-4 h-4 shrink-0 ${isActive ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'
+                      }`}
                     strokeWidth={1.5}
                   />
                   {!collapsed && <span className="truncate">{item.label}</span>}
@@ -205,9 +202,8 @@ export function Sidebar({
       {/* Bottom User Profile Card */}
       <div className="p-3.5 border-t border-[var(--border-hairline)]">
         <div
-          className={`rounded-lg glass-surface p-2 flex items-center ${
-            collapsed ? 'justify-center' : 'justify-between gap-2'
-          }`}
+          className={`rounded-lg glass-surface p-2 flex items-center ${collapsed ? 'justify-center' : 'justify-between gap-2'
+            }`}
         >
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-8 h-8 rounded-full bg-[var(--surface-hover)] border border-white/[0.1] flex items-center justify-center text-[11px] font-mono font-medium text-[var(--text-primary)] shrink-0">
