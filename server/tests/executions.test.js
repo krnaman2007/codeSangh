@@ -70,14 +70,17 @@ test('Executions Module Validation & Business Rules (Endpoints 29-32)', async (t
     assert.equal(defaultList.data.query.limit, 50);
     assert.equal(defaultList.data.query.offset, 0);
 
-    // Custom pagination
+    // Custom pagination & server-side filters
     const customList = listExecutionsSchema.safeParse({
       params: { projectId: validProjectId },
-      query: { limit: '20', offset: '40' },
+      query: { limit: '20', offset: '40', fileId: validFileId, status: 'errors', range: '7d' },
     });
     assert.equal(customList.success, true);
     assert.equal(customList.data.query.limit, 20);
     assert.equal(customList.data.query.offset, 40);
+    assert.equal(customList.data.query.fileId, validFileId);
+    assert.equal(customList.data.query.status, 'errors');
+    assert.equal(customList.data.query.range, '7d');
   });
 
   await t.test('Rate Limiter: Enforces 10 runs per minute per user (Blueprint 4.3)', async () => {
@@ -124,49 +127,34 @@ test('Executions Module Validation & Business Rules (Endpoints 29-32)', async (t
     }
   });
 
-  await t.test('Judge0 Execution Engine & Real Error Reporting without API key', async () => {
-    // 1. Successful execution captures real stdout
-    const successResult = await executeCode({
-      sourceCode: 'console.log("Hello DevSync");',
-      judge0Id: 63, // JavaScript
-      stdin: '',
-    });
-    assert.equal(successResult.status, 'success');
-    assert.ok(successResult.stdout.includes('Hello DevSync'));
-    assert.equal(successResult.stderr, null);
+  await t.test('No Host Execution: all runnable languages explicitly return 503 JUDGE0_UNAVAILABLE when Judge0 is unconfigured', async () => {
+    const prevUrl = process.env.JUDGE0_API_URL;
+    const prevKey = process.env.JUDGE0_API_KEY;
+    process.env.JUDGE0_API_URL = 'https://judge0-ce.p.rapidapi.com';
+    process.env.JUDGE0_API_KEY = '';
 
-    // 2. Real Runtime Error is caught and reported
-    const runtimeErrorResult = await executeCode({
-      sourceCode: 'const x = null; x.someFunction();',
-      judge0Id: 63, // JavaScript
-      stdin: '',
-    });
-    assert.equal(runtimeErrorResult.status, 'error');
-    assert.ok(runtimeErrorResult.stderr.includes('TypeError') || runtimeErrorResult.stderr.includes('null'));
-
-    // 3. Real Syntax Error is caught and reported
-    const syntaxErrorResult = await executeCode({
-      sourceCode: 'let a = ;',
-      judge0Id: 63, // JavaScript
-      stdin: '',
-    });
-    assert.equal(syntaxErrorResult.status, 'error');
-    assert.ok(syntaxErrorResult.stderr.includes('SyntaxError') || syntaxErrorResult.compileOutput !== null);
-
-    // 4. Languages without configured Judge0 or local runtime must explicitly reject with 503 JUDGE0_UNAVAILABLE
-    await assert.rejects(
-      async () => {
-        await executeCode({
-          sourceCode: '#include <iostream>\nint main() { return 0; }',
-          judge0Id: 54, // C++
-          stdin: '',
-        });
-      },
-      (err) => {
-        assert.equal(err.statusCode, 503);
-        assert.equal(err.code, 'JUDGE0_UNAVAILABLE');
-        return true;
+    try {
+      for (const judge0Id of [63, 71, 62, 54]) {
+        await assert.rejects(
+          async () => {
+            await executeCode({
+              sourceCode: 'console.log("never run on host");',
+              judge0Id,
+              stdin: '',
+            });
+          },
+          (err) => {
+            assert.equal(err.statusCode, 503);
+            assert.equal(err.code, 'JUDGE0_UNAVAILABLE');
+            return true;
+          }
+        );
       }
-    );
+    } finally {
+      if (prevUrl === undefined) delete process.env.JUDGE0_API_URL;
+      else process.env.JUDGE0_API_URL = prevUrl;
+      if (prevKey === undefined) delete process.env.JUDGE0_API_KEY;
+      else process.env.JUDGE0_API_KEY = prevKey;
+    }
   });
 });

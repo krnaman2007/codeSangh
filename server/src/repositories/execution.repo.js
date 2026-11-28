@@ -2,7 +2,7 @@ import prisma from '../db/prisma.js';
 import { LIMITS } from '../constants/limits.js';
 
 const MAX_OUTPUT_BYTES = 100 * 1024; // 100 KB per output stream (Blueprint 5.6)
-const MAX_SOURCE_CHARS = 200000;     // CHECK (char_length(source_code) <= 200000)
+const MAX_SOURCE_CHARS = 200000; // CHECK (char_length(source_code) <= 200000)
 
 function truncateUtf8(text, maxBytes) {
   if (text === null || text === undefined) return null;
@@ -94,6 +94,8 @@ export async function createExecution({
         language: true,
         languageId: true,
         backend: true,
+        sourceCode: true,
+        stdin: true,
         status: true,
         statusId: true,
         statusDescription: true,
@@ -125,15 +127,60 @@ export async function createExecution({
   return formatExecutionSummary(execution);
 }
 
+function buildExecutionWhere(projectId, { fileId, status, range, from, to } = {}) {
+  const where = { projectId };
+
+  if (fileId) {
+    where.fileId = fileId;
+  }
+
+  if (status && status !== 'all') {
+    if (status === 'errors') {
+      where.status = { not: 'success' };
+    } else {
+      where.status = status;
+    }
+  }
+
+  const createdAtFilter = {};
+  if (range && range !== 'all') {
+    const now = Date.now();
+    const hours =
+      range === 'today' || range === '24h'
+        ? 24
+        : range === '7d'
+          ? 7 * 24
+          : range === '30d'
+            ? 30 * 24
+            : null;
+    if (hours) {
+      createdAtFilter.gte = new Date(now - hours * 60 * 60 * 1000);
+    }
+  }
+  if (from) createdAtFilter.gte = new Date(from);
+  if (to) createdAtFilter.lte = new Date(to);
+
+  if (Object.keys(createdAtFilter).length > 0) {
+    where.createdAt = createdAtFilter;
+  }
+
+  return where;
+}
+
 /**
- * Lists execution snapshots for a project (latest first).
+ * Lists execution snapshots for a project with server-side filters and pagination (latest first).
  * Works cleanly even when the original FileNode has been deleted.
  */
-export async function listProjectExecutions(projectId, { limit = 50, offset = 0 } = {}) {
+export async function listProjectExecutions(
+  projectId,
+  { limit = 50, offset = 0, fileId, status, range, from, to } = {}
+) {
+  const where = buildExecutionWhere(projectId, { fileId, status, range, from, to });
+
   const [total, rows] = await Promise.all([
-    prisma.execution.count({ where: { projectId } }),
+    prisma.execution.count({ where }),
     prisma.execution.findMany({
-      where: { projectId },
+      where,
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       skip: offset,
       take: Math.min(limit, 100),

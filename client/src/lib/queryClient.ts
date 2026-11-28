@@ -30,8 +30,22 @@ export const queryKeys = {
   tree: (projectId: string) => ['project', projectId, 'tree'] as const,
   file: (projectId: string, fileId: string) => ['project', projectId, 'file', fileId] as const,
   collaborators: (projectId: string) => ['project', projectId, 'collaborators'] as const,
-  executions: (projectId: string, offset = 0, limit = 50) =>
-    ['project', projectId, 'executions', offset, limit] as const,
+  executions: (
+    projectId: string,
+    offset = 0,
+    limit = 50,
+    filters?: { fileId?: string; status?: string; range?: string }
+  ) =>
+    [
+      'project',
+      projectId,
+      'executions',
+      offset,
+      limit,
+      filters?.fileId ?? '',
+      filters?.status ?? '',
+      filters?.range ?? '',
+    ] as const,
   execution: (projectId: string, executionId: string) =>
     ['project', projectId, 'execution', executionId] as const,
   debugActive: (projectId: string) => ['project', projectId, 'debug', 'active'] as const,

@@ -6,7 +6,9 @@ import {
   clearProjectExecutions,
 } from '../repositories/execution.repo.js';
 import { getLanguageByKey } from '../constants/languages.js';
-import { executeCode } from '../services/judge0.service.js';
+import { executeCode, isJudge0Configured } from '../services/judge0.service.js';
+import { runInProjectContainer } from '../services/containerRunner.service.js';
+import { getProjectEnvironment } from '../services/environment.service.js';
 import { emitExecutionEvent } from '../sockets/index.js';
 import { yjsManager } from '../sockets/yjsManager.js';
 import { computeNodePath } from '../utils/treeUtils.js';
@@ -17,8 +19,10 @@ import asyncHandler from '../utils/asyncHandler.js';
 
 /**
  * POST /api/v1/projects/:projectId/files/:fileId/run (Endpoint #29)
- * Executes file via Judge0 with rate limiting and stores execution record.
- * Access: Editor+ (Blueprint Section 7.6)
+ * Executes runnable files via the project container (when ready & executionMode === 'environment',
+ * falling back to Judge0 when Docker is unavailable) or directly via Judge0.
+ * Never executes arbitrary user code on the host OS.
+ * Access: Editor+ (Blueprint Section 7.6 & 9.1)
  */
 export const runFile = asyncHandler(async (req, res) => {
   const { projectId, fileId } = req.params;
@@ -43,9 +47,12 @@ export const runFile = asyncHandler(async (req, res) => {
     );
   }
 
-  // 4. Determine code to execute (draft body > live Yjs doc > saved DB file content)
+  // 4. Determine code to execute (explicit draft > live Yjs doc > saved DB file content)
   const liveContent = yjsManager.getLiveContent(fileId);
-  const sourceCode = content !== undefined ? content : liveContent !== null ? liveContent : file.content;
+  const sourceCode =
+    content !== undefined ? content : liveContent !== null ? liveContent : file.content;
+
+  const filePath = await computeNodePath(file, findNodeById);
 
   emitExecutionEvent(projectId, 'execution:started', {
     fileId,
@@ -54,20 +61,68 @@ export const runFile = asyncHandler(async (req, res) => {
     userName: req.user.name,
   });
 
-  // 5. Execute code via Judge0 / engine
-  const filePath = await computeNodePath(file, findNodeById);
-  const startMs = Date.now();
-  const execResult = await executeCode({
-    sourceCode,
-    judge0Id: langConfig.judge0Id,
-    stdin: stdin || '',
-  });
+  // 5. Choose execution backend per Blueprint Section 9.1 & 9.4
+  const projectEnv = await getProjectEnvironment(projectId);
+  const preferEnvironment = Boolean(
+    projectEnv?.configured &&
+      projectEnv.status === 'ready' &&
+      projectEnv.executionMode === 'environment'
+  );
+
+  let backend = preferEnvironment ? 'environment' : 'judge0';
+  let fallback = null;
+  let execResult;
+
+  if (preferEnvironment) {
+    try {
+      execResult = await runInProjectContainer({
+        projectId,
+        file,
+        filePath,
+        projectEnv,
+        sourceCode,
+        stdin: stdin || '',
+      });
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'DOCKER_UNAVAILABLE') {
+        if (isJudge0Configured()) {
+          backend = 'judge0';
+          fallback = {
+            from: 'environment',
+            to: 'judge0',
+            reason: 'DOCKER_UNAVAILABLE',
+            message: 'Project container runtime unavailable; fell back to Judge0 sandbox.',
+          };
+          execResult = await executeCode({
+            sourceCode,
+            judge0Id: langConfig.judge0Id,
+            stdin: stdin || '',
+          });
+        } else {
+          throw new ApiError(
+            503,
+            'DOCKER_UNAVAILABLE',
+            'Project container runtime (Docker) is unavailable and Judge0 fallback is not configured.'
+          );
+        }
+      } else {
+        throw err;
+      }
+    }
+  } else {
+    execResult = await executeCode({
+      sourceCode,
+      judge0Id: langConfig.judge0Id,
+      stdin: stdin || '',
+    });
+  }
+
   const durationMs =
     execResult.durationMs !== undefined
       ? execResult.durationMs
       : execResult.time !== null && execResult.time !== undefined
         ? Math.round(Number(execResult.time) * 1000)
-        : Date.now() - startMs;
+        : null;
 
   // 6. Record immutable execution snapshot in database
   const execution = await createExecution({
@@ -78,7 +133,7 @@ export const runFile = asyncHandler(async (req, res) => {
     filePath,
     language: file.language,
     languageId: langConfig.judge0Id || null,
-    backend: 'judge0',
+    backend,
     sourceCode,
     stdin: stdin || '',
     status: execResult.status,
@@ -94,23 +149,28 @@ export const runFile = asyncHandler(async (req, res) => {
     judge0Token: execResult.token || null,
   });
 
-  emitExecutionEvent(projectId, 'execution:finished', { execution });
+  emitExecutionEvent(projectId, 'execution:finished', { execution, ...(fallback ? { fallback } : {}) });
 
-  return sendSuccess(res, { execution }, 200);
+  return sendSuccess(res, { execution, ...(fallback ? { fallback } : {}) }, 200);
 });
 
 /**
  * GET /api/v1/projects/:projectId/executions (Endpoint #30)
- * Lists execution history for project.
+ * Lists execution history for project with server-side filters & pagination.
  * Access: Viewer+ (Blueprint Section 7.6)
  */
 export const getExecutions = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
-  const { limit, offset } = req.query;
+  const { limit, offset, fileId, status, range, from, to } = req.query;
 
   const data = await listProjectExecutions(projectId, {
     limit: limit ? parseInt(limit, 10) : 50,
     offset: offset ? parseInt(offset, 10) : 0,
+    fileId,
+    status,
+    range,
+    from,
+    to,
   });
 
   return sendSuccess(res, data, 200);

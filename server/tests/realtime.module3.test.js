@@ -51,6 +51,33 @@ test('Module 3: Real Socket.IO Clients, Event Contracts, Broadcasts, Throttling 
   process.env.DIRECT_URL = testDbUrl;
   process.env.GIT_CRED_KEY = crypto.randomBytes(32).toString('base64');
   process.env.BCRYPT_ROUNDS = '4';
+  process.env.JUDGE0_POLL_INTERVAL_MS = '10';
+
+  const judge0Server = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url?.startsWith('/submissions')) {
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ token: 'tok-mod3' }));
+      return;
+    }
+    if (req.method === 'GET' && req.url?.startsWith('/submissions/tok-mod3')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          status: { id: 3, description: 'Accepted' },
+          stdout: Buffer.from('1\n').toString('base64'),
+          stderr: null,
+          compile_output: null,
+          time: '0.012',
+          memory: 4096,
+          exit_code: 0,
+        })
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => judge0Server.listen(0, '127.0.0.1', resolve));
+  process.env.JUDGE0_API_URL = `http://127.0.0.1:${judge0Server.address().port}`;
 
   execFileSync('createdb', ['-h', 'localhost', testDbName], { stdio: 'pipe' });
   execFileSync('npx', ['prisma', 'migrate', 'deploy'], {
@@ -100,6 +127,7 @@ test('Module 3: Real Socket.IO Clients, Event Contracts, Broadcasts, Throttling 
     await new Promise((resolve) => io.close(() => resolve()));
     httpServer.closeAllConnections?.();
     await new Promise((resolve) => httpServer.close(resolve));
+    await new Promise((resolve) => judge0Server.close(resolve));
     await prisma.$disconnect();
     execFileSync('dropdb', ['-h', 'localhost', '--if-exists', testDbName], { stdio: 'pipe' });
   });

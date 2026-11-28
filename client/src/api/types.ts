@@ -117,18 +117,35 @@ export interface ApiCollaborator {
   updatedAt?: string;
 }
 
+export interface ApiExecutionFallback {
+  from: 'environment';
+  to: 'judge0';
+  reason: string;
+  message: string;
+}
+
 export interface ApiExecutionRecord {
   id: string;
   projectId: string;
   fileId: string | null;
   userId: string;
+  fileName?: string | null;
+  filePath?: string | null;
   language: string;
+  languageId?: number | null;
+  backend?: 'judge0' | 'environment' | string;
   status: string;
+  statusId?: number | null;
+  statusDescription?: string | null;
+  sourceCode?: string | null;
+  stdin?: string | null;
   stdout?: string | null;
   stderr?: string | null;
   compileOutput?: string | null;
+  exitCode?: number | null;
   time?: string | number | null;
   memory?: number | null;
+  durationMs?: number | null;
   createdAt: string;
   user?: {
     id: string;
@@ -139,5 +156,6 @@ export interface ApiExecutionRecord {
   file?: {
     id: string;
     name: string;
+    path?: string | null;
   } | null;
 }

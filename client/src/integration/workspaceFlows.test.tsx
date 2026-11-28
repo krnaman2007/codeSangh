@@ -127,6 +127,43 @@ test('ExecutionPanel renders execution metadata and handles deleted file recover
   }) as typeof fetch;
 
   try {
+    const requestedUrls: string[] = [];
+    const customFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('/executions/exec-1')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              execution: {
+                id: 'exec-1',
+                projectId: 'p1',
+                fileId: 'deleted-file-id',
+                userId: 'u1',
+                fileName: 'old.py',
+                filePath: '/src/old.py',
+                language: 'python',
+                backend: 'judge0',
+                status: 'success',
+                sourceCode: 'print(input())',
+                stdin: 'hello-stdin',
+                stdout: '42\n',
+                stderr: null,
+                time: 0.032,
+                memory: 4096,
+                createdAt: new Date().toISOString(),
+                file: { id: 'deleted-file-id', name: 'old.py', path: '/src/old.py' },
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return customFetch(input);
+    }) as typeof fetch;
+
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: 0 } },
     });
@@ -153,9 +190,22 @@ test('ExecutionPanel renders execution metadata and handles deleted file recover
       </QueryClientProvider>
     );
 
-    const row = await screen.findByText(/Deleted file/);
+    const row = await screen.findByText(/old\.py|Deleted file/);
     fireEvent.click(row);
     assert.ok(await screen.findByText(/Original file was deleted from the tree/));
+
+    // Verify Source and stdin snapshot tabs in Execution Detail dialog
+    fireEvent.click(screen.getByRole('tab', { name: 'Source' }));
+    assert.ok(await screen.findByText(/print\(input\(\)\)/));
+
+    fireEvent.click(screen.getByRole('tab', { name: 'stdin' }));
+    assert.ok(await screen.findByText(/hello-stdin/));
+
+    // Verify changing server-side status filter sends status query param to API
+    fireEvent.change(screen.getByLabelText('Filter history by status'), {
+      target: { value: 'errors' },
+    });
+    assert.ok(requestedUrls.some((u) => u.includes('status=errors')));
   } finally {
     globalThis.fetch = originalFetch;
   }

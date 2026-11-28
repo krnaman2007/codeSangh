@@ -1,5 +1,5 @@
 import type { Role } from '../types/devsync';
-import type { ApiExecutionRecord } from '../api/types';
+import type { ApiExecutionFallback, ApiExecutionRecord } from '../api/types';
 
 export const SOCKET_EVENTS = {
   // Client -> Server
@@ -138,6 +138,7 @@ export interface ExecutionStartedPayload {
 export interface ExecutionFinishedPayload {
   projectId: string;
   execution: ApiExecutionRecord;
+  fallback?: ApiExecutionFallback;
 }
 
 export interface FileSavedPayload {

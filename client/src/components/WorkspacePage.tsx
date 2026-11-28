@@ -21,7 +21,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { ApiClientError } from '../api/errors';
-import type { ApiExecutionRecord } from '../api/types';
+import type { ApiExecutionFallback, ApiExecutionRecord } from '../api/types';
 import { featureFlags } from '../config/features';
 import { useActiveDebugSessionQuery, useBreakpointsQuery, useDebugMutations } from '../hooks/useDebugAndGit';
 import { useRunFileMutation } from '../hooks/useExecutions';
@@ -87,6 +87,8 @@ export function WorkspacePage() {
   const [yjsManagedDocIds, setYjsManagedDocIds] = useState<string[]>([]);
   const [stdin, setStdin] = useState('');
   const [latestExecution, setLatestExecution] = useState<ApiExecutionRecord | null>(null);
+  const [latestFallback, setLatestFallback] = useState<ApiExecutionFallback | null>(null);
+  const [remoteRunner, setRemoteRunner] = useState<{ userName: string; fileName: string } | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
   const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
   const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
@@ -140,6 +142,8 @@ export function WorkspacePage() {
     setSaveStates({});
     setYjsManagedDocIds([]);
     setLatestExecution(null);
+    setLatestFallback(null);
+    setRemoteRunner(null);
     setStdin('');
     setSelectedNodeId(null);
     setEditingTitle(false);
@@ -295,12 +299,17 @@ export function WorkspacePage() {
     },
     onExecutionStarted: (payload) => {
       if (payload.userId !== user?.id) {
-        pushToast(`${payload.userName || 'Collaborator'} is running ${payload.fileName || 'a file'}…`, 'info');
+        const who = payload.userName || 'Collaborator';
+        const what = payload.fileName || 'a file';
+        setRemoteRunner({ userName: who, fileName: what });
+        pushToast(`${who} is running ${what}…`, 'info');
       }
     },
     onExecutionFinished: (payload) => {
+      setRemoteRunner(null);
       if (payload?.execution) {
         setLatestExecution(payload.execution);
+        setLatestFallback(payload.fallback ?? null);
       }
     },
   });
@@ -533,7 +542,9 @@ export function WorkspacePage() {
         stdin,
         content,
       });
+      setRemoteRunner(null);
       setLatestExecution(res.execution);
+      setLatestFallback(res.fallback ?? null);
       pushToast(
         res.execution.status === 'success'
           ? `Executed ${activeNode.name}`
@@ -541,6 +552,7 @@ export function WorkspacePage() {
         res.execution.status === 'success' ? 'success' : 'error'
       );
     } catch (err) {
+      setLatestFallback(null);
       const msg = err instanceof ApiClientError ? err.userMessage : 'Execution failed.';
       pushToast('Execution failed', 'error', msg);
     }
@@ -550,6 +562,7 @@ export function WorkspacePage() {
     loadedContents,
     perms,
     pushToast,
+    realtime.yjsManager,
     runFileMutation,
     stdin,
   ]);
@@ -1346,6 +1359,8 @@ export function WorkspacePage() {
               activeTab={bottomTab}
               onTabChange={setBottomTab}
               latestExecution={latestExecution}
+              latestFallback={latestFallback}
+              remoteRunner={remoteRunner}
               isRunning={runFileMutation.isPending}
               stdin={stdin}
               onStdinChange={setStdin}

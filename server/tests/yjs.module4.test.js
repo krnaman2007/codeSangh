@@ -52,6 +52,49 @@ test('Module 4: Server-Owned Yjs Lifecycle, Offline Sync, Restart Recovery, Evic
   process.env.BCRYPT_ROUNDS = '4';
   process.env.YJS_PERSIST_DEBOUNCE_MS = '80';
   process.env.YJS_DESTROY_GRACE_MS = '80';
+  process.env.JUDGE0_POLL_INTERVAL_MS = '10';
+
+  const submittedSources = [];
+  const judge0Server = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url?.startsWith('/submissions')) {
+      let raw = '';
+      req.on('data', (chunk) => {
+        raw += chunk;
+      });
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(raw);
+          const src = Buffer.from(parsed.source_code || '', 'base64').toString('utf8');
+          submittedSources.push(src);
+        } catch {
+          // Ignore malformed test body
+        }
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ token: `tok-mod4-${submittedSources.length}` }));
+      });
+      return;
+    }
+    if (req.method === 'GET' && req.url?.startsWith('/submissions/tok-mod4-')) {
+      const latestSource = submittedSources[submittedSources.length - 1] || '';
+      const out = latestSource.includes('LIVE_M4_OUTPUT') ? 'LIVE_M4_OUTPUT\n' : '10\n';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          status: { id: 3, description: 'Accepted' },
+          stdout: Buffer.from(out).toString('base64'),
+          stderr: null,
+          compile_output: null,
+          time: '0.015',
+          memory: 4096,
+          exit_code: 0,
+        })
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve) => judge0Server.listen(0, '127.0.0.1', resolve));
+  process.env.JUDGE0_API_URL = `http://127.0.0.1:${judge0Server.address().port}`;
 
   execFileSync('createdb', ['-h', 'localhost', testDbName], { stdio: 'pipe' });
   execFileSync('npx', ['prisma', 'migrate', 'deploy'], {
@@ -116,6 +159,8 @@ test('Module 4: Server-Owned Yjs Lifecycle, Offline Sync, Restart Recovery, Evic
     await new Promise((resolve) => io.close(() => resolve()));
     httpServer.closeAllConnections?.();
     await new Promise((resolve) => httpServer.close(resolve));
+    judge0Server.closeAllConnections?.();
+    await new Promise((resolve) => judge0Server.close(resolve));
     await prisma.$disconnect();
     execFileSync('dropdb', ['-h', 'localhost', '--if-exists', testDbName], { stdio: 'pipe' });
   });
