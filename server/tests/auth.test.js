@@ -243,4 +243,34 @@ describe('Auth & Health System Tests', () => {
       assert.strictEqual(jsonOutput.error.code, 'EMAIL_TAKEN');
     });
   });
+
+  // 8. Validate Middleware Tests (Zod v4 issues -> 422 VALIDATION_ERROR)
+  describe('Validate Middleware', () => {
+    it('should return 422 VALIDATION_ERROR for Zod v4 schema failures', async () => {
+      let statusCode = null;
+      let jsonOutput = null;
+      let nextErr = null;
+      const req = { body: {}, query: {}, params: {}, cookies: {} };
+      const res = {
+        status: (code) => {
+          statusCode = code;
+          return {
+            json: (data) => {
+              jsonOutput = data;
+            },
+          };
+        },
+      };
+
+      await validate(registerSchema)(req, res, (err) => {
+        nextErr = err;
+      });
+
+      assert.strictEqual(nextErr, null);
+      assert.strictEqual(statusCode, 422);
+      assert.strictEqual(jsonOutput.success, false);
+      assert.strictEqual(jsonOutput.error.code, 'VALIDATION_ERROR');
+      assert.ok(Array.isArray(jsonOutput.error.details) && jsonOutput.error.details.length > 0);
+    });
+  });
 });

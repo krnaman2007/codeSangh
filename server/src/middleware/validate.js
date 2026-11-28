@@ -29,8 +29,9 @@ export const validate = (schema) => async (req, res, next) => {
 
     next();
   } catch (err) {
-    if (err.errors) {
-      const details = err.errors.map((e) => ({
+    const issues = err.issues || err.errors;
+    if (Array.isArray(issues)) {
+      const details = issues.map((e) => ({
         field: e.path[e.path.length - 1] || e.path.join('.'),
         message: e.message,
       }));

@@ -2,11 +2,12 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, loadEnv} from 'vite';
 
-export default defineConfig(() => {
+export default defineConfig(({mode}) => {
   const rootDir = import.meta.dirname;
-  const proxyTarget = process.env.VITE_DEV_PROXY_TARGET || 'http://localhost:5000';
+  const env = loadEnv(mode, rootDir, '');
+  const proxyTarget = env.VITE_DEV_PROXY_TARGET || process.env.VITE_DEV_PROXY_TARGET || 'http://localhost:5000';
 
   return {
     plugins: [
