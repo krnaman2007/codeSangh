@@ -15,6 +15,7 @@ import {
   type CollabChangedPayload,
   type ExecutionFinishedPayload,
   type ExecutionStartedPayload,
+  type FileSavedPayload,
   type PresenceParticipant,
   type ProjectDeletedPayload,
   type ProjectRenamedPayload,
@@ -22,15 +23,18 @@ import {
   type SocketAck,
   type TreeSocketEvent,
 } from '../realtime/socketClient';
-import { YjsWorkspaceManager } from '../realtime/yjsManager';
+import { YjsWorkspaceManager, type YjsChangeOrigin } from '../realtime/yjsManager';
 
 interface UseRealtimeWorkspaceOptions {
   projectId: string;
   activeFileId: string | null;
   enabled: boolean;
+  canEditCode?: boolean;
   onRoleChanged?: (nextRole: Role) => void;
   onAccessRevoked?: () => void;
   onFileDeleted?: (fileId: string) => void;
+  onFileSaved?: (payload: FileSavedPayload) => void;
+  onYjsContentChange?: (fileId: string, content: string, origin: YjsChangeOrigin) => void;
   onProjectRenamed?: (name: string) => void;
   onProjectDeleted?: () => void;
   onExecutionStarted?: (payload: ExecutionStartedPayload) => void;
@@ -41,9 +45,12 @@ export function useRealtimeWorkspace({
   projectId,
   activeFileId,
   enabled,
+  canEditCode = true,
   onRoleChanged,
   onAccessRevoked,
   onFileDeleted,
+  onFileSaved,
+  onYjsContentChange,
   onProjectRenamed,
   onProjectDeleted,
   onExecutionStarted,
@@ -60,11 +67,15 @@ export function useRealtimeWorkspace({
   const dedupRef = useRef<MutationEventDeduplicator>(new MutationEventDeduplicator());
   const activeFileRef = useRef<string | null>(activeFileId);
   activeFileRef.current = activeFileId;
+  const canEditRef = useRef<boolean>(canEditCode);
+  canEditRef.current = canEditCode;
 
   const callbacksRef = useRef({
     onRoleChanged,
     onAccessRevoked,
     onFileDeleted,
+    onFileSaved,
+    onYjsContentChange,
     onProjectRenamed,
     onProjectDeleted,
     onExecutionStarted,
@@ -74,6 +85,8 @@ export function useRealtimeWorkspace({
     onRoleChanged,
     onAccessRevoked,
     onFileDeleted,
+    onFileSaved,
+    onYjsContentChange,
     onProjectRenamed,
     onProjectDeleted,
     onExecutionStarted,
@@ -83,6 +96,27 @@ export function useRealtimeWorkspace({
   if (!yjsManagerRef.current) {
     yjsManagerRef.current = new YjsWorkspaceManager();
   }
+  yjsManagerRef.current.setContentListener((fileId, content, origin) => {
+    callbacksRef.current.onYjsContentChange?.(fileId, content, origin);
+  });
+
+  const joinFileOnSocket = useCallback(
+    (socket: Socket, fid: string) => {
+      socket.emit(SOCKET_EVENTS.FILE_JOIN, { projectId, fileId: fid }, (ack?: SocketAck) => {
+        if (!ack?.ok) return;
+        const existingEntry = yjsManagerRef.current?.getDocIfLoaded(fid);
+        if (existingEntry) {
+          const sv = Y.encodeStateVector(existingEntry.doc);
+          socket.emit(SOCKET_EVENTS.YJS_SYNC_STEP1, {
+            projectId,
+            fileId: fid,
+            stateVector: Array.from(sv),
+          });
+        }
+      });
+    },
+    [projectId]
+  );
 
   useEffect(() => {
     if (!enabled || !projectId || !user) return;
@@ -105,24 +139,7 @@ export function useRealtimeWorkspace({
     const socket = createWorkspaceSocket();
     socketRef.current = socket;
 
-    const joinActiveFile = (fid: string) => {
-      socket.emit(
-        SOCKET_EVENTS.FILE_JOIN,
-        { projectId, fileId: fid },
-        (ack?: SocketAck) => {
-          if (!ack?.ok) return;
-          const existingEntry = yjsManagerRef.current?.getDocIfLoaded?.(fid);
-          if (existingEntry) {
-            const sv = Y.encodeStateVector(existingEntry.doc);
-            socket.emit(SOCKET_EVENTS.YJS_SYNC_STEP1, {
-              projectId,
-              fileId: fid,
-              stateVector: Array.from(sv),
-            });
-          }
-        }
-      );
-    };
+    const joinActiveFile = (fid: string) => joinFileOnSocket(socket, fid);
 
     socket.on('connect', () => {
       authRetries = 0;
@@ -280,18 +297,48 @@ export function useRealtimeWorkspace({
       callbacksRef.current.onExecutionFinished?.(payload);
     });
 
-    const applyYjsBytes = (payload: { fileId: string; update: ArrayBuffer | number[] }) => {
+    const applyYjsBytes = (
+      payload: { fileId: string; update: ArrayBuffer | number[] },
+      origin: 'sync' | 'remote' = 'remote'
+    ) => {
       if (!payload?.fileId || !payload?.update) return;
       const bytes =
         payload.update instanceof ArrayBuffer
           ? new Uint8Array(payload.update)
           : new Uint8Array(payload.update);
-      yjsManagerRef.current?.applyRemoteUpdate(payload.fileId, bytes);
+      yjsManagerRef.current?.applyRemoteUpdate(payload.fileId, bytes, origin);
     };
 
-    socket.on(SOCKET_EVENTS.YJS_SYNC, applyYjsBytes);
-    socket.on(SOCKET_EVENTS.YJS_SYNC_STEP2, applyYjsBytes);
-    socket.on(SOCKET_EVENTS.YJS_UPDATE, applyYjsBytes);
+    socket.on(SOCKET_EVENTS.YJS_SYNC, (payload) => applyYjsBytes(payload, 'sync'));
+    socket.on(SOCKET_EVENTS.YJS_SYNC_STEP2, (payload) => applyYjsBytes(payload, 'remote'));
+    socket.on(SOCKET_EVENTS.YJS_UPDATE, (payload) => applyYjsBytes(payload, 'remote'));
+
+    socket.on(
+      SOCKET_EVENTS.YJS_SYNC_STEP1,
+      (payload: { fileId: string; stateVector?: ArrayBuffer | number[] }) => {
+        if (!payload?.fileId || !canEditRef.current) return;
+        const entry = yjsManagerRef.current?.getDocIfLoaded(payload.fileId);
+        if (!entry) return;
+        const sv = payload.stateVector
+          ? payload.stateVector instanceof ArrayBuffer
+            ? new Uint8Array(payload.stateVector)
+            : new Uint8Array(payload.stateVector)
+          : undefined;
+        const diff = Y.encodeStateAsUpdate(entry.doc, sv);
+        if (diff.length > 2) {
+          socket.emit(SOCKET_EVENTS.YJS_SYNC_STEP2, {
+            projectId,
+            fileId: payload.fileId,
+            update: Array.from(diff),
+          });
+        }
+      }
+    );
+
+    socket.on(SOCKET_EVENTS.FILE_SAVED, (payload: FileSavedPayload) => {
+      if (!payload?.fileId) return;
+      callbacksRef.current.onFileSaved?.(payload);
+    });
 
     socket.on(
       SOCKET_EVENTS.AWARENESS_UPDATE,
@@ -329,13 +376,13 @@ export function useRealtimeWorkspace({
     const socket = socketRef.current;
     if (!socket || !socket.connected || !activeFileId) return;
 
-    socket.emit(SOCKET_EVENTS.FILE_JOIN, { projectId, fileId: activeFileId });
+    joinFileOnSocket(socket, activeFileId);
     return () => {
       if (socket.connected) {
         socket.emit(SOCKET_EVENTS.FILE_LEAVE, { projectId, fileId: activeFileId });
       }
     };
-  }, [projectId, activeFileId]);
+  }, [projectId, activeFileId, joinFileOnSocket]);
 
   const markLocalTreeMutation = useCallback((type: TreeSocketEvent['type'], nodeId: string) => {
     dedupRef.current.markLocal(`${type}:${nodeId}`);

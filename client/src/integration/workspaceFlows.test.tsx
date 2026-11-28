@@ -161,29 +161,38 @@ test('ExecutionPanel renders execution metadata and handles deleted file recover
   }
 });
 
-test('Two-client YjsWorkspaceManager converges concurrent edits cleanly', () => {
+test('Two-client YjsWorkspaceManager avoids client seeding and buffers remote updates before doc creation', () => {
+  const serverDoc = new Y.Doc();
+  serverDoc.transact(() => serverDoc.getText('monaco').insert(0, 'hello'));
+  const initialSync = Y.encodeStateAsUpdate(serverDoc);
+
   const managerA = new YjsWorkspaceManager();
   const managerB = new YjsWorkspaceManager();
 
   const updatesFromA: Uint8Array[] = [];
   const updatesFromB: Uint8Array[] = [];
 
+  // Remote sync arrives BEFORE managerB creates its local Y.Doc entry
+  managerB.applyRemoteUpdate('file-1', initialSync, 'sync');
+
   const docA = managerA.getOrCreateDoc(
     'file-1',
     { id: 'u1', name: 'Om' },
     (_fid, u) => updatesFromA.push(u)
   );
+  managerA.applyRemoteUpdate('file-1', initialSync, 'sync');
+
   const docB = managerB.getOrCreateDoc(
     'file-1',
     { id: 'u2', name: 'Riya' },
     (_fid, u) => updatesFromB.push(u)
   );
 
-  managerA.seedInitialContent('file-1', 'hello');
-  for (const u of updatesFromA.splice(0)) {
-    managerB.applyRemoteUpdate('file-1', u);
-  }
+  // Buffered remote sync populated docB without echoing updates back as local edits
+  assert.equal(docA.yText.toString(), 'hello');
   assert.equal(docB.yText.toString(), 'hello');
+  assert.equal(updatesFromA.length, 0);
+  assert.equal(updatesFromB.length, 0);
 
   // Concurrent edits
   docA.doc.transact(() => docA.yText.insert(5, ' world'));
@@ -192,11 +201,11 @@ test('Two-client YjsWorkspaceManager converges concurrent edits cleanly', () => 
   for (const u of updatesFromA.splice(0)) managerB.applyRemoteUpdate('file-1', u);
   for (const u of updatesFromB.splice(0)) managerA.applyRemoteUpdate('file-1', u);
 
-  // Also verify Y.encodeStateAsUpdate state vector sync converges identically
   assert.equal(docA.yText.toString(), docB.yText.toString());
   assert.equal(docA.yText.toString(), '// hello world');
   assert.ok(Y.encodeStateAsUpdate(docA.doc).byteLength > 0);
 
+  serverDoc.destroy();
   managerA.destroyAll();
   managerB.destroyAll();
 });

@@ -95,9 +95,9 @@ interface MonacoCodeEditorProps {
   canEditCode: boolean;
   saveStates: Record<string, FileSaveState>;
   onSelectTab: (fileId: string) => void;
-  onCloseTab: (fileId: string) => void;
+  onCloseTab: (fileId: string, options?: { discard?: boolean }) => void;
   onChangeContent: (fileId: string, content: string) => void;
-  onSaveFile?: (fileId: string) => void;
+  onSaveFile?: (fileId: string) => Promise<void> | void;
   onChangeLanguage?: (fileId: string, language: string) => void;
   onModelAttached?: (ctx: MonacoModelBindingContext) => (() => void) | void;
   onGutterMouseDown?: (fileId: string, lineNumber: number) => void;
@@ -661,9 +661,10 @@ export function MonacoCodeEditor({
           {onSaveFile && confirmCloseFileId && (
             <GlassButton
               variant="primary"
-              onClick={() => {
-                onSaveFile(confirmCloseFileId);
-                onCloseTab(confirmCloseFileId);
+              onClick={async () => {
+                const targetId = confirmCloseFileId;
+                await onSaveFile(targetId);
+                onCloseTab(targetId);
                 setConfirmCloseFileId(null);
               }}
             >
@@ -673,7 +674,7 @@ export function MonacoCodeEditor({
           <GlassButton
             variant="danger"
             onClick={() => {
-              if (confirmCloseFileId) onCloseTab(confirmCloseFileId);
+              if (confirmCloseFileId) onCloseTab(confirmCloseFileId, { discard: true });
               setConfirmCloseFileId(null);
             }}
           >

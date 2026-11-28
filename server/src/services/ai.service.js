@@ -16,6 +16,7 @@ import {
 } from '../repositories/ai.repo.js';
 import ApiError from '../utils/ApiError.js';
 import { getProjectSettings } from './settings.service.js';
+import { yjsManager } from '../sockets/yjsManager.js';
 
 // LRU Cache for inline code completions (key = sha256(language + prefix + suffix), TTL = 5 min)
 export const completionCache = new LRUCache({
@@ -50,16 +51,22 @@ export async function buildAiContext({ projectId, fileId, selection, includeLast
         where: { id: fileId, projectId, type: 'file' },
       });
 
-      if (node && node.content) {
-        let content = node.content;
+      if (node) {
+        const liveContent = yjsManager.getLiveContent(fileId);
+        const rawContent = liveContent !== null ? liveContent : node.content || '';
+        let content = rawContent;
         if (content.length > 60 * 1024) {
           content = content.slice(0, 60 * 1024) + '\n...[truncated]';
         }
 
-        fileContext = `Active File: ${node.name} (${node.language || 'text'})\n<file_content>\n${content}\n</file_content>\n`;
+        if (content.length > 0) {
+          fileContext = `Active File: ${node.name} (${node.language || 'text'})\n<file_content>\n${content}\n</file_content>\n`;
+        } else {
+          fileContext = `Active File: ${node.name} (${node.language || 'text'})\n<file_content></file_content>\n`;
+        }
 
-        if (selection && selection.startLine && selection.endLine) {
-          const lines = node.content.split('\n');
+        if (selection && selection.startLine && selection.endLine && rawContent) {
+          const lines = rawContent.split('\n');
           const selectedLines = lines
             .slice(selection.startLine - 1, selection.endLine)
             .join('\n');

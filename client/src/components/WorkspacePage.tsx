@@ -29,6 +29,12 @@ import { usePermissions } from '../hooks/usePermissions';
 import { useFileDetailQuery, useLanguagesQuery, useNodeMutations, useProjectTreeQuery } from '../hooks/useProjectNodes';
 import { useLeaveProjectMutation, useProjectDetailsQuery, useProjectsQuery, useRenameProjectMutation } from '../hooks/useProjects';
 import { useRealtimeWorkspace } from '../hooks/useRealtimeWorkspace';
+import {
+  isStaleFileHydration,
+  resolveCurrentDocumentContent,
+  resolveSaveCompletion,
+  shouldAcceptSaveFailure,
+} from '../realtime/documentCoordinator';
 import { getInitials, useAuth } from '../state/authStore';
 import { useUiStore } from '../state/uiStore';
 import type { FileNode, Project, SupportedLanguage } from '../types/devsync';
@@ -78,6 +84,7 @@ export function WorkspacePage() {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [loadedContents, setLoadedContents] = useState<Record<string, string>>({});
   const [saveStates, setSaveStates] = useState<Record<string, FileSaveState>>({});
+  const [yjsManagedDocIds, setYjsManagedDocIds] = useState<string[]>([]);
   const [stdin, setStdin] = useState('');
   const [latestExecution, setLatestExecution] = useState<ApiExecutionRecord | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
@@ -107,6 +114,18 @@ export function WorkspacePage() {
   const saveTimersRef = useRef<Record<string, number>>({});
   const draftsRef = useRef(drafts);
   draftsRef.current = drafts;
+  const loadedContentsRef = useRef(loadedContents);
+  loadedContentsRef.current = loadedContents;
+  const saveStatesRef = useRef(saveStates);
+  saveStatesRef.current = saveStates;
+  const docRevRef = useRef<Record<string, number>>({});
+  const savedRevRef = useRef<Record<string, number>>({});
+  const saveSeqRef = useRef<Record<string, number>>({});
+  const clientSessionIdRef = useRef(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `sess-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  );
 
   const activeFileDetailQuery = useFileDetailQuery(projectId, activeFileId);
   const breakpointsQuery = useBreakpointsQuery(projectId, activeFileId, featureFlags.debug);
@@ -119,10 +138,14 @@ export function WorkspacePage() {
     setDrafts({});
     setLoadedContents({});
     setSaveStates({});
+    setYjsManagedDocIds([]);
     setLatestExecution(null);
     setStdin('');
     setSelectedNodeId(null);
     setEditingTitle(false);
+    docRevRef.current = {};
+    savedRevRef.current = {};
+    saveSeqRef.current = {};
     Object.values(saveTimersRef.current).forEach((id) => window.clearTimeout(id));
     saveTimersRef.current = {};
   }, [projectId]);
@@ -168,17 +191,10 @@ export function WorkspacePage() {
     });
   }, [treeQuery.data?.nodes, activeFileId]);
 
-  useEffect(() => {
-    const file = activeFileDetailQuery.data?.file;
-    if (!file) return;
-    setLoadedContents((prev) => ({
-      ...prev,
-      [file.id]: file.content,
-    }));
-  }, [activeFileDetailQuery.data?.file]);
-
   const role = projectQuery.data?.myRole ?? 'viewer';
   const perms = usePermissions(role);
+  const permsRef = useRef(perms);
+  permsRef.current = perms;
   const projectName = projectQuery.data?.project.name ?? '';
   const languages = languagesQuery.data?.languages ?? [];
 
@@ -186,6 +202,7 @@ export function WorkspacePage() {
     projectId,
     activeFileId,
     enabled: Boolean(projectQuery.data) && !accessRevoked,
+    canEditCode: perms.canEditCode,
     onRoleChanged: (nextRole) => {
       pushToast(`Workspace role updated to ${nextRole}`, 'info');
     },
@@ -193,6 +210,30 @@ export function WorkspacePage() {
       setAccessRevoked(true);
     },
     onFileDeleted: (deletedFileId) => {
+      const timer = saveTimersRef.current[deletedFileId];
+      if (timer) {
+        window.clearTimeout(timer);
+        delete saveTimersRef.current[deletedFileId];
+      }
+      setYjsManagedDocIds((prev) => prev.filter((id) => id !== deletedFileId));
+      setDrafts((prev) => {
+        if (!(deletedFileId in prev)) return prev;
+        const next = { ...prev };
+        delete next[deletedFileId];
+        return next;
+      });
+      setLoadedContents((prev) => {
+        if (!(deletedFileId in prev)) return prev;
+        const next = { ...prev };
+        delete next[deletedFileId];
+        return next;
+      });
+      setSaveStates((prev) => {
+        if (!(deletedFileId in prev)) return prev;
+        const next = { ...prev };
+        delete next[deletedFileId];
+        return next;
+      });
       setOpenTabIds((prev) => {
         const next = prev.filter((id) => id !== deletedFileId);
         if (activeFileId === deletedFileId) {
@@ -201,6 +242,49 @@ export function WorkspacePage() {
         return next;
       });
       pushToast('An open file was deleted', 'info');
+    },
+    onYjsContentChange: (fid, content, origin) => {
+      if (origin === 'sync') {
+        const currentRev = docRevRef.current[fid] ?? 0;
+        const savedRev = savedRevRef.current[fid] ?? 0;
+        if (currentRev === savedRev) {
+          setLoadedContents((prev) => ({ ...prev, [fid]: content }));
+          setDrafts((prev) => ({ ...prev, [fid]: content }));
+          setSaveStates((prev) => ({ ...prev, [fid]: 'saved' }));
+        } else {
+          docRevRef.current[fid] = currentRev + 1;
+          setDrafts((prev) => ({ ...prev, [fid]: content }));
+          setSaveStates((prev) => ({ ...prev, [fid]: 'dirty' }));
+        }
+        return;
+      }
+
+      if (origin === 'remote') {
+        docRevRef.current[fid] = (docRevRef.current[fid] ?? 0) + 1;
+        setDrafts((prev) => ({ ...prev, [fid]: content }));
+        setSaveStates((prev) => ({
+          ...prev,
+          [fid]: prev[fid] === 'error' ? 'saving' : prev[fid] ?? 'saving',
+        }));
+        return;
+      }
+
+      // Local edit (typing or AI apply) inside Y.Doc
+      docRevRef.current[fid] = (docRevRef.current[fid] ?? 0) + 1;
+      setDrafts((prev) => ({ ...prev, [fid]: content }));
+      setSaveStates((prev) => ({ ...prev, [fid]: 'dirty' }));
+      if (!navigator.onLine) {
+        realtime.recordOfflineEdit();
+      }
+    },
+    onFileSaved: ({ fileId: fid }) => {
+      const liveText = realtime.yjsManager.getContent(fid);
+      if (liveText !== null) {
+        setLoadedContents((prev) => ({ ...prev, [fid]: liveText }));
+      }
+      savedRevRef.current[fid] = docRevRef.current[fid] ?? 0;
+      setSaveStates((prev) => ({ ...prev, [fid]: 'saved' }));
+      realtime.clearOfflineEdits();
     },
     onProjectRenamed: (nextName) => {
       pushToast(`Project renamed to "${nextName}"`, 'info');
@@ -221,16 +305,33 @@ export function WorkspacePage() {
     },
   });
 
+  useEffect(() => {
+    const file = activeFileDetailQuery.data?.file;
+    if (!file) return;
+    const isStale = isStaleFileHydration({
+      hasActiveYjsDoc: Boolean(realtime.yjsManager.getDocIfLoaded(file.id)),
+      saveState: saveStatesRef.current[file.id],
+      hasLocalDraft: draftsRef.current[file.id] !== undefined,
+    });
+    if (isStale) return;
+    setLoadedContents((prev) => ({
+      ...prev,
+      [file.id]: file.content,
+    }));
+  }, [activeFileDetailQuery.data?.file, realtime.yjsManager]);
+
   const yjsManagedFileIds = useMemo(() => {
-    if (realtime.connectionState !== 'connected' || !activeFileId) {
-      return new Set<string>();
+    const set = new Set<string>(yjsManagedDocIds);
+    if (realtime.connectionState === 'connected' && activeFileId) {
+      set.add(activeFileId);
     }
-    return new Set<string>([activeFileId]);
-  }, [realtime.connectionState, activeFileId]);
+    return set;
+  }, [yjsManagedDocIds, realtime.connectionState, activeFileId]);
 
   const handleModelAttached = useCallback(
     ({ editor, model, fileId }: MonacoModelBindingContext) => {
-      if (realtime.connectionState !== 'connected' || !user) {
+      const hasDoc = Boolean(realtime.yjsManager.getDocIfLoaded(fileId));
+      if ((realtime.connectionState !== 'connected' && !hasDoc) || !user) {
         return;
       }
       const socket = realtime.socketRef.current;
@@ -238,17 +339,26 @@ export function WorkspacePage() {
         fileId,
         { id: user.id, name: user.name, color: user.avatarColor },
         (fid, update) => {
-          socket?.emit('yjs:update', { projectId, fileId: fid, update });
+          if (socket?.connected && permsRef.current.canEditCode) {
+            socket.emit('yjs:update', { projectId, fileId: fid, update: Array.from(update) });
+          } else if (!socket?.connected && permsRef.current.canEditCode) {
+            realtime.recordOfflineEdit();
+          }
         },
         (fid, awarenessUpdate) => {
-          socket?.emit('awareness:update', { projectId, fileId: fid, update: awarenessUpdate });
+          if (socket?.connected) {
+            socket.emit('awareness:update', {
+              projectId,
+              fileId: fid,
+              update: Array.from(awarenessUpdate),
+            });
+          }
         }
       );
-      const initial = draftsRef.current[fileId] ?? loadedContents[fileId] ?? model.getValue();
-      realtime.yjsManager.seedInitialContent(fileId, initial);
+      setYjsManagedDocIds((prev) => (prev.includes(fileId) ? prev : [...prev, fileId]));
       return realtime.yjsManager.attachMonaco(fileId, editor, model);
     },
-    [loadedContents, projectId, realtime.connectionState, realtime.socketRef, realtime.yjsManager, user]
+    [projectId, realtime, user]
   );
 
   const openFile = useCallback((fileId: string) => {
@@ -257,12 +367,32 @@ export function WorkspacePage() {
   }, []);
 
   const closeTab = useCallback(
-    (fileId: string) => {
+    (fileId: string, options?: { discard?: boolean }) => {
       const timer = saveTimersRef.current[fileId];
       if (timer) {
         window.clearTimeout(timer);
         delete saveTimersRef.current[fileId];
       }
+      realtime.yjsManager.destroyFile(fileId);
+      setYjsManagedDocIds((prev) => prev.filter((id) => id !== fileId));
+
+      if (options?.discard) {
+        delete docRevRef.current[fileId];
+        delete savedRevRef.current[fileId];
+        setDrafts((prev) => {
+          if (!(fileId in prev)) return prev;
+          const next = { ...prev };
+          delete next[fileId];
+          return next;
+        });
+        setSaveStates((prev) => {
+          if (!(fileId in prev)) return prev;
+          const next = { ...prev };
+          delete next[fileId];
+          return next;
+        });
+      }
+
       setOpenTabIds((prev) => {
         const idx = prev.indexOf(fileId);
         const next = prev.filter((id) => id !== fileId);
@@ -272,14 +402,18 @@ export function WorkspacePage() {
         return next;
       });
     },
-    [activeFileId]
+    [activeFileId, realtime.yjsManager]
   );
 
   const saveFileNow = useCallback(
     async (fileId: string) => {
       if (!perms.canEditCode) return;
-      const content = draftsRef.current[fileId];
-      if (content === undefined) return;
+      const content = resolveCurrentDocumentContent({
+        fileId,
+        yjsContent: realtime.yjsManager.getContent(fileId),
+        drafts: draftsRef.current,
+        loadedContents: loadedContentsRef.current,
+      });
 
       const timer = saveTimersRef.current[fileId];
       if (timer) {
@@ -287,13 +421,36 @@ export function WorkspacePage() {
         delete saveTimersRef.current[fileId];
       }
 
+      const seq = (saveSeqRef.current[fileId] ?? 0) + 1;
+      saveSeqRef.current[fileId] = seq;
+      const snapshotDocRev = docRevRef.current[fileId] ?? 0;
+
       setSaveStates((prev) => ({ ...prev, [fileId]: 'saving' }));
       try {
-        await nodeMutations.updateContent.mutateAsync({ fileId, content });
+        await nodeMutations.updateContent.mutateAsync({
+          fileId,
+          content,
+          clientSeq: seq,
+          clientSessionId: clientSessionIdRef.current,
+        });
+        const completion = resolveSaveCompletion({
+          saveSeq: seq,
+          latestSaveSeq: saveSeqRef.current[fileId] ?? seq,
+          snapshotDocRev,
+          currentDocRev: docRevRef.current[fileId] ?? snapshotDocRev,
+        });
+        if (!completion.accept) return;
+
         setLoadedContents((prev) => ({ ...prev, [fileId]: content }));
-        setSaveStates((prev) => ({ ...prev, [fileId]: 'saved' }));
-        realtime.clearOfflineEdits();
+        if (completion.nextSaveState === 'saved') {
+          savedRevRef.current[fileId] = snapshotDocRev;
+          realtime.clearOfflineEdits();
+        }
+        setSaveStates((prev) => ({ ...prev, [fileId]: completion.nextSaveState! }));
       } catch (err) {
+        if (!shouldAcceptSaveFailure({ saveSeq: seq, latestSaveSeq: saveSeqRef.current[fileId] ?? seq })) {
+          return;
+        }
         setSaveStates((prev) => ({ ...prev, [fileId]: 'error' }));
         if (!navigator.onLine) {
           realtime.recordOfflineEdit();
@@ -308,6 +465,7 @@ export function WorkspacePage() {
   const handleContentEdit = useCallback(
     (fileId: string, nextContent: string) => {
       if (!perms.canEditCode) return;
+      docRevRef.current[fileId] = (docRevRef.current[fileId] ?? 0) + 1;
       setDrafts((prev) => ({ ...prev, [fileId]: nextContent }));
       setSaveStates((prev) => ({ ...prev, [fileId]: 'dirty' }));
       if (!navigator.onLine) {
@@ -362,7 +520,12 @@ export function WorkspacePage() {
 
     setBottomPanelVisible(true);
     setBottomTab('output');
-    const content = draftsRef.current[activeNode.id] ?? loadedContents[activeNode.id];
+    const content = resolveCurrentDocumentContent({
+      fileId: activeNode.id,
+      yjsContent: realtime.yjsManager.getContent(activeNode.id),
+      drafts: draftsRef.current,
+      loadedContents,
+    });
 
     try {
       const res = await runFileMutation.mutateAsync({
@@ -558,7 +721,12 @@ export function WorkspacePage() {
         id: node.id,
         name: node.name,
         language: node.language ?? 'text',
-        content: drafts[id] ?? loadedContents[id] ?? '',
+        content: resolveCurrentDocumentContent({
+          fileId: id,
+          yjsContent: realtime.yjsManager.getContent(id),
+          drafts,
+          loadedContents,
+        }),
         isLoading: isCurrent && !hasContent && activeFileDetailQuery.isLoading,
         loadError: loadErr,
       };
@@ -1032,8 +1200,7 @@ export function WorkspacePage() {
                 const res = await nodeMutations.deleteNode.mutateAsync(nodeId);
                 realtime.markLocalTreeMutation('node:deleted', nodeId);
                 for (const deletedId of res.deletedIds) {
-                  realtime.yjsManager.destroyFile(deletedId);
-                  closeTab(deletedId);
+                  closeTab(deletedId, { discard: true });
                 }
                 pushToast('Deleted item', 'info');
               } catch (err) {
@@ -1108,7 +1275,11 @@ export function WorkspacePage() {
               inlineSuggestionsEnabled={inlineSuggestionsEnabled}
               onToggleInlineSuggestions={setInlineSuggestionsEnabled}
               onApplyCodeToActiveFile={(fileId, nextContent) => {
-                handleContentEdit(fileId, nextContent);
+                if (realtime.yjsManager.getDocIfLoaded(fileId)) {
+                  realtime.yjsManager.replaceContent(fileId, nextContent, 'ai-apply');
+                } else {
+                  handleContentEdit(fileId, nextContent);
+                }
                 void saveFileNow(fileId);
               }}
             />
@@ -1133,7 +1304,7 @@ export function WorkspacePage() {
             onSelectTab={setActiveFileId}
             onCloseTab={closeTab}
             onChangeContent={handleContentEdit}
-            onSaveFile={(fileId) => void saveFileNow(fileId)}
+            onSaveFile={(fileId) => saveFileNow(fileId)}
             onModelAttached={handleModelAttached}
             onGutterMouseDown={(fileId, line) => void handleToggleBreakpoint(fileId, line)}
             breakpoints={activeBreakpointLines}

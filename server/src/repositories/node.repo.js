@@ -313,6 +313,7 @@ export async function updateFileContent(fileId, projectId, content, modifiedById
       where: { id: fileId },
       data: {
         content,
+        yjsState: null,
         size,
         lastModifiedById: modifiedById,
       },

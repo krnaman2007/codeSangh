@@ -8,6 +8,7 @@ export {
   type CollabChangedPayload,
   type ExecutionFinishedPayload,
   type ExecutionStartedPayload,
+  type FileSavedPayload,
   type PresenceParticipant,
   type ProjectDeletedPayload,
   type ProjectRenamedPayload,

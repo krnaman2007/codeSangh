@@ -98,6 +98,7 @@ export function initSocketServer(httpServer) {
   });
 
   global.io = io;
+  const isFileRoomOccupied = (fid) => (io.sockets.adapter.rooms.get(`file:${fid}`)?.size || 0) > 0;
 
   // Authenticate every socket connection via JWT
   io.use(async (socket, next) => {
@@ -205,9 +206,8 @@ export function initSocketServer(httpServer) {
         socket.leave(`file:${fid}`);
         socket.data.joinedFiles.delete(fid);
         broadcastAwarenessRemoval(io, socket, fid);
-        const roomSize = io.sockets.adapter.rooms.get(`file:${fid}`)?.size || 0;
-        if (roomSize === 0) {
-          await yjsManager.handleRoomEmpty(fid);
+        if (!isFileRoomOccupied(fid)) {
+          await yjsManager.handleRoomEmpty(fid, isFileRoomOccupied);
         }
       }
 
@@ -250,9 +250,12 @@ export function initSocketServer(httpServer) {
       }
 
       const fullUpdate = yjsManager.encodeState(fileId);
+      const serverSV = yjsManager.encodeStateVector(fileId);
+      const serverSVArr = serverSV ? Array.from(serverSV) : [];
       socket.emit(SOCKET_EVENTS.YJS_SYNC, { fileId, update: Array.from(fullUpdate) });
+      socket.emit(SOCKET_EVENTS.YJS_SYNC_STEP1, { fileId, stateVector: serverSVArr });
 
-      return ack?.({ ok: true, role });
+      return ack?.({ ok: true, role, stateVector: serverSVArr });
     });
 
     socket.on(SOCKET_EVENTS.FILE_LEAVE, async (payload = {}, ack) => {
@@ -271,9 +274,8 @@ export function initSocketServer(httpServer) {
         broadcastPresence(io, pid);
       }
 
-      const roomSize = io.sockets.adapter.rooms.get(`file:${fileId}`)?.size || 0;
-      if (roomSize === 0) {
-        await yjsManager.handleRoomEmpty(fileId);
+      if (!isFileRoomOccupied(fileId)) {
+        await yjsManager.handleRoomEmpty(fileId, isFileRoomOccupied);
       }
       return ack?.({ ok: true });
     });
@@ -297,11 +299,14 @@ export function initSocketServer(httpServer) {
 
       const diff = yjsManager.encodeSyncStep2(fileId, stateVector);
       const diffArr = Array.from(diff);
+      const serverSV = yjsManager.encodeStateVector(fileId);
+      const serverSVArr = serverSV ? Array.from(serverSV) : [];
       socket.emit(SOCKET_EVENTS.YJS_SYNC_STEP2, { fileId, update: diffArr });
-      return ack?.({ ok: true, fileId, update: diffArr });
+      socket.emit(SOCKET_EVENTS.YJS_SYNC_STEP1, { fileId, stateVector: serverSVArr });
+      return ack?.({ ok: true, fileId, update: diffArr, serverStateVector: serverSVArr });
     });
 
-    socket.on(SOCKET_EVENTS.YJS_UPDATE, async (payload = {}, ack) => {
+    async function handleIncomingYjsMutation(payload = {}, ack) {
       const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.YJS_UPDATE], payload);
       if (!validated.ok) return ack?.(validated);
 
@@ -337,13 +342,18 @@ export function initSocketServer(httpServer) {
         return ack?.(result);
       }
 
-      socket.to(`file:${fileId}`).emit(SOCKET_EVENTS.YJS_UPDATE, {
-        fileId,
-        update: Array.isArray(update) ? update : Array.from(new Uint8Array(update)),
-      });
-      yjsManager.schedulePersist(fileId, user.id);
-      return ack?.({ ok: true });
-    });
+      if (result.changed) {
+        socket.to(`file:${fileId}`).emit(SOCKET_EVENTS.YJS_UPDATE, {
+          fileId,
+          update: Array.isArray(update) ? update : Array.from(new Uint8Array(update)),
+        });
+        yjsManager.schedulePersist(fileId, user.id);
+      }
+      return ack?.({ ok: true, changed: Boolean(result.changed) });
+    }
+
+    socket.on(SOCKET_EVENTS.YJS_UPDATE, handleIncomingYjsMutation);
+    socket.on(SOCKET_EVENTS.YJS_SYNC_STEP2, handleIncomingYjsMutation);
 
     async function handleAwarenessUpdate(payload = {}, ack) {
       const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.AWARENESS_UPDATE], payload);
@@ -392,9 +402,8 @@ export function initSocketServer(httpServer) {
 
       for (const fid of Array.from(socket.data.joinedFiles)) {
         broadcastAwarenessRemoval(io, socket, fid);
-        const roomSize = io.sockets.adapter.rooms.get(`file:${fid}`)?.size || 0;
-        if (roomSize === 0) {
-          await yjsManager.handleRoomEmpty(fid);
+        if (!isFileRoomOccupied(fid)) {
+          await yjsManager.handleRoomEmpty(fid, isFileRoomOccupied);
         }
       }
       socket.data.joinedFiles.clear();
@@ -542,9 +551,9 @@ export async function emitProjectAccessRevoked(projectId, userId, projectName = 
         s.leave(`file:${fid}`);
         s.data.joinedFiles.delete(fid);
         broadcastAwarenessRemoval(global.io, s, fid);
-        const roomSize = global.io.sockets.adapter.rooms.get(`file:${fid}`)?.size || 0;
-        if (roomSize === 0) {
-          await yjsManager.handleRoomEmpty(fid);
+        const isOccupied = (id) => (global.io.sockets.adapter.rooms.get(`file:${id}`)?.size || 0) > 0;
+        if (!isOccupied(fid)) {
+          await yjsManager.handleRoomEmpty(fid, isOccupied);
         }
       }
     }

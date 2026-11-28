@@ -39,6 +39,7 @@ export const SOCKET_EVENTS = {
   TREE_DELETED: 'tree:deleted',
   FILE_LANGUAGE: 'file:language',
   FILE_DELETED: 'file:deleted',
+  FILE_SAVED: 'file:saved',
   PROJECT_CREATED: 'project:created',
   PROJECT_RENAMED: 'project:renamed',
   PROJECT_DELETED: 'project:deleted',
@@ -100,6 +101,11 @@ export const SOCKET_SCHEMAS = {
     projectId: idString.optional(),
     fileId: idString,
     stateVector: byteArraySchema.optional(),
+  }),
+  [SOCKET_EVENTS.YJS_SYNC_STEP2]: z.object({
+    projectId: idString.optional(),
+    fileId: idString,
+    update: byteArraySchema,
   }),
   [SOCKET_EVENTS.YJS_UPDATE]: z.object({
     projectId: idString.optional(),

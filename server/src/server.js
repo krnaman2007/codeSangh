@@ -4,6 +4,7 @@ import env from './config/env.js';
 import { connectDB, disconnectDB } from './config/prisma.js';
 import { startSessionCleanupJob } from './jobs/sessionCleanup.js';
 import { initSocketServer } from './sockets/index.js';
+import { yjsManager } from './sockets/yjsManager.js';
 
 const PORT = env.PORT || 5000;
 
@@ -33,6 +34,12 @@ async function startServer() {
 async function gracefulShutdown(signal) {
   console.log(`\nReceived ${signal}. Shutting down gracefully...`);
   sessionCleanupJob.stop();
+  try {
+    await yjsManager.flushAll();
+    yjsManager.destroyAll();
+  } catch (err) {
+    console.error('Error flushing live Yjs documents during shutdown:', err);
+  }
   server.close(async () => {
     console.log('HTTP server closed.');
     try {

@@ -20,6 +20,22 @@ import { sendSuccess } from '../utils/respond.js';
 import ApiError from '../utils/ApiError.js';
 import asyncHandler from '../utils/asyncHandler.js';
 
+const restSaveSeqBySessionFile = new Map();
+
+function trackMonotonicRestSave(userId, sessionId, fileId, clientSeq) {
+  if (clientSeq === undefined || clientSeq === null) return;
+  const key = `${userId}:${sessionId || 'default'}:${fileId}`;
+  const prev = restSaveSeqBySessionFile.get(key);
+  if (prev !== undefined && clientSeq <= prev) {
+    throw new ApiError(409, 'STALE_WRITE', 'Outdated save request ignored');
+  }
+  if (restSaveSeqBySessionFile.size > 5000 && !restSaveSeqBySessionFile.has(key)) {
+    const oldestKey = restSaveSeqBySessionFile.keys().next().value;
+    if (oldestKey) restSaveSeqBySessionFile.delete(oldestKey);
+  }
+  restSaveSeqBySessionFile.set(key, clientSeq);
+}
+
 /**
  * GET /api/v1/projects/:projectId/tree (Endpoint #16)
  * Flat list of all folders and files (no content) for the explorer.
@@ -133,7 +149,7 @@ export const getFileById = asyncHandler(async (req, res) => {
  */
 export const updateFileContent = asyncHandler(async (req, res) => {
   const { projectId, fileId } = req.params;
-  const { content } = req.body;
+  const { content, clientSeq, clientSessionId, baseUpdatedAt } = req.body;
 
   const node = await findNodeById(fileId);
   if (!node || node.projectId !== projectId || node.type !== 'file') {
@@ -144,16 +160,41 @@ export const updateFileContent = asyncHandler(async (req, res) => {
     throw new ApiError(413, 'FILE_TOO_LARGE', 'File content exceeds maximum limit of 1 MB');
   }
 
-  const file = await updateFileContentRepo(fileId, projectId, content, req.user.id);
-  const diffUpdate = await yjsManager.applyExternalContent(fileId, content);
-  if (diffUpdate && global.io) {
-    global.io.to(`file:${fileId}`).emit('yjs:update', {
-      fileId,
-      update: Array.from(diffUpdate),
-    });
+  trackMonotonicRestSave(req.user.id, clientSessionId, fileId, clientSeq);
+
+  if (baseUpdatedAt && node.updatedAt) {
+    const baseMs = new Date(baseUpdatedAt).getTime();
+    const serverMs = new Date(node.updatedAt).getTime();
+    if (Number.isFinite(baseMs) && Number.isFinite(serverMs) && baseMs < serverMs) {
+      throw new ApiError(409, 'STALE_WRITE', 'File was modified more recently on the server');
+    }
   }
 
-  return sendSuccess(res, { file }, 200);
+  const liveContent = yjsManager.getLiveContent(fileId);
+  let file;
+  if (yjsManager.docs.has(fileId) && liveContent === content) {
+    await yjsManager.persistNow(fileId, req.user.id);
+    const updated = await findNodeById(fileId);
+    file = {
+      id: updated.id,
+      size: updated.size,
+      updatedAt: updated.updatedAt,
+    };
+  } else {
+    file = await updateFileContentRepo(fileId, projectId, content, req.user.id);
+    const diffUpdate = await yjsManager.applyExternalContent(fileId, content, 'rest-save');
+    if (diffUpdate) {
+      await yjsManager.persistNow(fileId, req.user.id);
+      if (global.io) {
+        global.io.to(`file:${fileId}`).emit('yjs:update', {
+          fileId,
+          update: Array.from(diffUpdate),
+        });
+      }
+    }
+  }
+
+  return sendSuccess(res, { file, ...(clientSeq !== undefined ? { clientSeq } : {}) }, 200);
 });
 
 /**

@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { languagesApi, nodesApi } from '../api/nodes.api';
 import { queryKeys } from '../lib/queryClient';
@@ -51,10 +52,34 @@ export function useNodeMutations(projectId: string) {
     onSuccess: invalidateTree,
   });
 
+  const latestUpdateSeqRef = useRef<Map<string, number>>(new Map());
+
   const updateContent = useMutation({
-    mutationFn: ({ fileId, content }: { fileId: string; content: string }) =>
-      nodesApi.updateContent(projectId, fileId, content),
-    onSuccess: (_data, { fileId, content }) => {
+    mutationFn: ({
+      fileId,
+      content,
+      clientSeq,
+      clientSessionId,
+    }: {
+      fileId: string;
+      content: string;
+      clientSeq?: number;
+      clientSessionId?: string;
+    }) => {
+      if (clientSeq !== undefined) {
+        const prev = latestUpdateSeqRef.current.get(fileId) ?? 0;
+        latestUpdateSeqRef.current.set(fileId, Math.max(prev, clientSeq));
+      }
+      return nodesApi.updateContent(projectId, fileId, content, {
+        clientSeq,
+        clientSessionId,
+      });
+    },
+    onSuccess: (data, { fileId, content, clientSeq }) => {
+      const latestSeq = latestUpdateSeqRef.current.get(fileId);
+      if (clientSeq !== undefined && latestSeq !== undefined && clientSeq < latestSeq) {
+        return;
+      }
       qc.setQueryData(queryKeys.file(projectId, fileId), (old: unknown) => {
         if (!old || typeof old !== 'object' || !('file' in old)) return old;
         const prev = old as { file: Record<string, unknown> };
@@ -62,7 +87,7 @@ export function useNodeMutations(projectId: string) {
           file: {
             ...prev.file,
             content,
-            updatedAt: new Date().toISOString(),
+            updatedAt: data?.file?.updatedAt || new Date().toISOString(),
           },
         };
       });
