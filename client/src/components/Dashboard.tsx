@@ -54,6 +54,7 @@ interface DashboardProps {
   onDeleteProject: (projectId: string) => Promise<{ error?: string }> | { error?: string };
   onLeaveProject?: (projectId: string) => Promise<{ error?: string }> | { error?: string };
   onSignOut: () => void;
+  onOpenAccountSettings?: () => void;
   onOpenCommandPalette?: () => void;
 }
 
@@ -82,6 +83,7 @@ export function Dashboard({
   onDeleteProject,
   onLeaveProject,
   onSignOut,
+  onOpenAccountSettings,
   onOpenCommandPalette,
 }: DashboardProps) {
   const [filter, setFilter] = useState<ProjectTabFilter>('all');
@@ -196,6 +198,7 @@ export function Dashboard({
           onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
           counts={counts}
           onSignOut={onSignOut}
+          onOpenAccountSettings={onOpenAccountSettings}
           onOpenCommandPalette={onOpenCommandPalette}
         />
       </div>
@@ -261,6 +264,19 @@ export function Dashboard({
                 <Plus className="w-4 h-4" strokeWidth={1.75} />
                 <span>New Project</span>
               </GlassButton>
+
+              {onOpenAccountSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenAccountSettings}
+                  aria-label="Account settings"
+                  title="Account settings"
+                  className="md:hidden w-8 h-8 rounded-full border border-white/[0.14] flex items-center justify-center text-[11px] font-mono font-medium text-white cursor-pointer"
+                  style={{ backgroundColor: user.avatarColor || 'var(--surface-hover)' }}
+                >
+                  {user.initials}
+                </button>
+              )}
 
               <button
                 type="button"

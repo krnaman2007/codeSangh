@@ -26,6 +26,7 @@ interface SidebarProps {
   onToggleCollapse: () => void;
   counts: Record<ProjectTabFilter, number>;
   onSignOut: () => void;
+  onOpenAccountSettings?: () => void;
   onOpenCommandPalette?: () => void;
 }
 
@@ -56,6 +57,7 @@ export function Sidebar({
   onToggleCollapse,
   counts,
   onSignOut,
+  onOpenAccountSettings,
   onOpenCommandPalette,
 }: SidebarProps) {
   return (
@@ -205,8 +207,19 @@ export function Sidebar({
           className={`rounded-lg glass-surface p-2 flex items-center ${collapsed ? 'justify-center' : 'justify-between gap-2'
             }`}
         >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-full bg-[var(--surface-hover)] border border-white/[0.1] flex items-center justify-center text-[11px] font-mono font-medium text-[var(--text-primary)] shrink-0">
+          <button
+            type="button"
+            onClick={onOpenAccountSettings}
+            aria-label="Account settings"
+            title="Account settings"
+            className="flex items-center gap-2.5 min-w-0 text-left rounded-md hover:bg-[var(--surface-hover)]/40 transition-mechanical cursor-pointer flex-1 p-0.5"
+          >
+            <div
+              className="w-8 h-8 rounded-full border border-white/[0.14] flex items-center justify-center text-[11px] font-mono font-medium text-white shrink-0"
+              style={{
+                backgroundColor: user.avatarColor || 'var(--surface-hover)',
+              }}
+            >
               {user.initials}
             </div>
             {!collapsed && (
@@ -217,7 +230,7 @@ export function Sidebar({
                 <p className="text-[11px] text-[var(--text-muted)] truncate">{user.email}</p>
               </div>
             )}
-          </div>
+          </button>
           {!collapsed && (
             <button
               type="button"

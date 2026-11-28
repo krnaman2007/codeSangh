@@ -16,6 +16,7 @@ export interface UserAccount {
   name: string;
   email: string;
   initials: string;
+  avatarColor?: string;
 }
 
 export interface Collaborator {

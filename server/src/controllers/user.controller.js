@@ -7,6 +7,7 @@ import {
   searchUsersForInvite,
 } from '../repositories/user.repo.js';
 import { revokeAllUserSessions } from '../repositories/session.repo.js';
+import { hashToken } from '../services/token.service.js';
 import { getRole, getProjectMemberUserIds } from '../repositories/project.repo.js';
 import { sendSuccess } from '../utils/respond.js';
 import ApiError from '../utils/ApiError.js';
@@ -52,8 +53,10 @@ export const changePassword = asyncHandler(async (req, res) => {
   // Update password in database
   await updatePassword(user.id, newPasswordHash);
 
-  // Revoke all other sessions of this user (Blueprint Section 7.4)
-  await revokeAllUserSessions(user.id);
+  // Revoke all OTHER sessions of this user while keeping the current session cookie active (Blueprint Section 7.4)
+  const currentRefreshToken = req.cookies?.refreshToken;
+  const excludeTokenHash = currentRefreshToken ? hashToken(currentRefreshToken) : null;
+  await revokeAllUserSessions(user.id, undefined, excludeTokenHash);
 
   return res.status(204).send();
 });

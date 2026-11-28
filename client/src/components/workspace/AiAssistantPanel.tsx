@@ -58,7 +58,7 @@ export function AiAssistantPanel({
   onToggleInlineSuggestions,
   onApplyCodeToActiveFile,
 }: AiAssistantPanelProps) {
-  const { user, refreshUser } = useAuth();
+  const { user, refreshUser, updateCurrentUser } = useAuth();
   const { pushToast } = useUiStore();
   const qc = useQueryClient();
 
@@ -101,10 +101,14 @@ export function AiAssistantPanel({
     onToggleInlineSuggestions(next);
     if (user) {
       try {
-        await apiClient.patch('/users/me', {
+        const res = await apiClient.patch<{ user: NonNullable<typeof user> }>('/users/me', {
           preferences: { aiSuggestions: next },
         });
-        await refreshUser();
+        if (res?.user) {
+          updateCurrentUser(res.user);
+        } else {
+          await refreshUser();
+        }
         pushToast(`Inline AI suggestions ${next ? 'enabled' : 'disabled'}`, 'info');
       } catch (err) {
         onToggleInlineSuggestions(!next);

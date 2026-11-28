@@ -35,6 +35,7 @@ import type { FileNode, Project, SupportedLanguage } from '../types/devsync';
 import { getNodeBreadcrumb, getSortedChildren } from '../utils/fileTree';
 import { detectPlatform, matchWorkspaceShortcut } from '../utils/shortcuts';
 import { BrandLogo } from './BrandMark';
+import { AccountSettingsDialog } from './AccountSettingsDialog';
 import { CollaboratorsDialog } from './CollaboratorsDialog';
 import { CommandPalette } from './CommandPalette';
 import { ExecutionPanel, type WorkspaceBottomTab } from './ExecutionPanel';
@@ -54,7 +55,7 @@ type SideRailPanel = 'explorer' | 'git' | 'debug' | 'env' | 'ai';
 export function WorkspacePage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, logout } = useAuth();
   const { pushToast, commandPaletteOpen, setCommandPaletteOpen } = useUiStore();
 
   const projectQuery = useProjectDetailsQuery(projectId);
@@ -80,11 +81,18 @@ export function WorkspacePage() {
   const [stdin, setStdin] = useState('');
   const [latestExecution, setLatestExecution] = useState<ApiExecutionRecord | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
+  const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
   const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
   const [accessRevoked, setAccessRevoked] = useState(false);
   const [inlineSuggestionsEnabled, setInlineSuggestionsEnabled] = useState(() =>
     Boolean((user?.preferences as { aiSuggestions?: boolean } | undefined)?.aiSuggestions ?? true)
   );
+
+  useEffect(() => {
+    setInlineSuggestionsEnabled(
+      Boolean((user?.preferences as { aiSuggestions?: boolean } | undefined)?.aiSuggestions ?? true)
+    );
+  }, [user?.preferences]);
 
   const [explorerFocused, setExplorerFocused] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -854,6 +862,19 @@ export function WorkspacePage() {
               <span className="hidden sm:inline">Leave</span>
             </GlassButton>
           )}
+
+          {user && (
+            <button
+              type="button"
+              onClick={() => setAccountSettingsOpen(true)}
+              aria-label="Account settings"
+              title={`Account settings (${user.name})`}
+              className="w-7 h-7 rounded-full border border-white/[0.16] flex items-center justify-center text-[10px] font-mono font-semibold text-white hover:ring-2 hover:ring-[var(--accent-primary)] transition-mechanical cursor-pointer shrink-0"
+              style={{ backgroundColor: user.avatarColor || 'var(--surface-hover)' }}
+            >
+              {getInitials(user.name)}
+            </button>
+          )}
         </div>
       </header>
 
@@ -1204,6 +1225,25 @@ export function WorkspacePage() {
         onNewFolder={() => setCreateFolderTrigger((n) => n + 1)}
         onOpenShare={perms.canShareProject ? () => setShareOpen(true) : undefined}
         onBackToDashboard={() => navigate('/dashboard')}
+      />
+
+      <AccountSettingsDialog
+        open={accountSettingsOpen}
+        onClose={() => setAccountSettingsOpen(false)}
+        onSignOut={() => {
+          void logout().then((res) => {
+            if (res.serverRevoked) {
+              pushToast('Signed out', 'info');
+            } else {
+              pushToast(
+                'Signed out locally',
+                'error',
+                res.error || 'Server session revocation failed; retry when online.'
+              );
+            }
+            navigate('/', { replace: true });
+          });
+        }}
       />
     </div>
   );

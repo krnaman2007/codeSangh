@@ -1,6 +1,25 @@
 import prisma from '../db/prisma.js';
 
 // Safe user fields (never returns passwordHash as per Blueprint Section 5.1 & 13.2)
+const DEFAULT_USER_PREFERENCES = {
+  aiSuggestions: true,
+  suggestionDelayMs: 400,
+};
+
+export function normalizeUserPreferences(preferences) {
+  const raw = typeof preferences === 'object' && preferences !== null ? preferences : {};
+  const delayNum = Number(raw.suggestionDelayMs);
+  return {
+    aiSuggestions:
+      raw.aiSuggestions !== undefined
+        ? Boolean(raw.aiSuggestions)
+        : DEFAULT_USER_PREFERENCES.aiSuggestions,
+    suggestionDelayMs: Number.isFinite(delayNum)
+      ? Math.min(2000, Math.max(200, Math.round(delayNum)))
+      : DEFAULT_USER_PREFERENCES.suggestionDelayMs,
+  };
+}
+
 const USER_SAFE_SELECT = {
   id: true,
   name: true,
@@ -103,7 +122,7 @@ export async function updateUserProfile(id, updateData) {
     data.preferences = merged;
   }
 
-  return prisma.user.update({
+  const updated = await prisma.user.update({
     where: { id },
     data,
     select: {
@@ -111,8 +130,14 @@ export async function updateUserProfile(id, updateData) {
       name: true,
       email: true,
       avatarColor: true,
+      preferences: true,
     },
   });
+
+  return {
+    ...updated,
+    preferences: normalizeUserPreferences(updated.preferences),
+  };
 }
 
 /**

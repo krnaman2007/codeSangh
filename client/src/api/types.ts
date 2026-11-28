@@ -21,12 +21,17 @@ export interface ApiErrorEnvelope {
 
 export type ApiEnvelope<T> = ApiSuccessEnvelope<T> | ApiErrorEnvelope;
 
+export interface UserPreferences {
+  aiSuggestions: boolean;
+  suggestionDelayMs: number;
+}
+
 export interface ApiUser {
   id: string;
   name: string;
   email: string;
   avatarColor?: string;
-  preferences?: Record<string, unknown> | null;
+  preferences?: UserPreferences | Record<string, unknown> | null;
 }
 
 export interface LanguageRegistryEntry {

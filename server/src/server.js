@@ -2,6 +2,7 @@ import http from 'http';
 import app from './app.js';
 import env from './config/env.js';
 import { connectDB, disconnectDB } from './config/prisma.js';
+import { startSessionCleanupJob } from './jobs/sessionCleanup.js';
 import { initSocketServer } from './sockets/index.js';
 
 const PORT = env.PORT || 5000;
@@ -9,6 +10,7 @@ const PORT = env.PORT || 5000;
 // Create HTTP server instance & attach Socket.IO
 const server = http.createServer(app);
 initSocketServer(server);
+const sessionCleanupJob = startSessionCleanupJob();
 
 // Start server and connect to database
 async function startServer() {
@@ -30,6 +32,7 @@ async function startServer() {
 // Graceful shutdown handlers
 async function gracefulShutdown(signal) {
   console.log(`\nReceived ${signal}. Shutting down gracefully...`);
+  sessionCleanupJob.stop();
   server.close(async () => {
     console.log('HTTP server closed.');
     try {

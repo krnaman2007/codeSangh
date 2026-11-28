@@ -11,6 +11,7 @@ import {
 } from '../hooks/useProjects';
 import { getInitials, useAuth } from '../state/authStore';
 import { useUiStore } from '../state/uiStore';
+import { AccountSettingsDialog } from './AccountSettingsDialog';
 import { Dashboard, type DashboardProjectItem } from './Dashboard';
 
 export function DashboardPage() {
@@ -18,6 +19,7 @@ export function DashboardPage() {
   const { user, logout } = useAuth();
   const { pushToast } = useUiStore();
   const [searchQuery, setSearchQuery] = useState('');
+  const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
   const debouncedSearch = useDebouncedValue(searchQuery, 250);
 
   const projectsQuery = useProjectsQuery(debouncedSearch);
@@ -64,71 +66,91 @@ export function DashboardPage() {
     name: user?.name ?? 'Developer',
     email: user?.email ?? '',
     initials: getInitials(user?.name ?? 'DevSync'),
+    avatarColor: user?.avatarColor,
+  };
+
+  const handleSignOut = () => {
+    void logout().then((res) => {
+      if (res.serverRevoked) {
+        pushToast('Signed out', 'info');
+      } else {
+        pushToast(
+          'Signed out locally',
+          'error',
+          res.error || 'Server session revocation failed; retry when online.'
+        );
+      }
+      navigate('/', { replace: true });
+    });
   };
 
   return (
-    <Dashboard
-      user={account}
-      projects={normalizedProjects}
-      searchQuery={searchQuery}
-      onSearchChange={setSearchQuery}
-      isLoading={projectsQuery.isLoading}
-      isFetching={projectsQuery.isFetching}
-      errorMessage={errorMessage}
-      onRetry={() => void projectsQuery.refetch()}
-      onOpenProject={(projectId) => navigate(`/project/${projectId}`)}
-      onCreateProject={async (name) => {
-        try {
-          const res = await createMutation.mutateAsync(name);
-          pushToast(`Created project "${res.project.name}"`, 'success');
-          return {};
-        } catch (err) {
-          const msg =
-            err instanceof ApiClientError ? err.userMessage : 'Could not create project.';
-          return { error: msg };
-        }
-      }}
-      onRenameProject={async (projectId, name) => {
-        try {
-          await renameMutation.mutateAsync({ projectId, name });
-          pushToast(`Renamed project to "${name}"`, 'success');
-          return {};
-        } catch (err) {
-          const msg =
-            err instanceof ApiClientError ? err.userMessage : 'Could not rename project.';
-          return { error: msg };
-        }
-      }}
-      onDeleteProject={async (projectId) => {
-        try {
-          await deleteMutation.mutateAsync(projectId);
-          pushToast('Project deleted', 'info');
-          return {};
-        } catch (err) {
-          const msg =
-            err instanceof ApiClientError ? err.userMessage : 'Could not delete project.';
-          pushToast('Delete failed', 'error', msg);
-          return { error: msg };
-        }
-      }}
-      onLeaveProject={async (projectId) => {
-        try {
-          await leaveMutation.mutateAsync(projectId);
-          pushToast('Left shared project', 'info');
-          return {};
-        } catch (err) {
-          const msg =
-            err instanceof ApiClientError ? err.userMessage : 'Could not leave project.';
-          pushToast('Leave failed', 'error', msg);
-          return { error: msg };
-        }
-      }}
-      onSignOut={() => {
-        void logout().then(() => {
-          pushToast('Signed out', 'info');
-          navigate('/', { replace: true });
-        });
-      }}
-    />
+    <>
+      <Dashboard
+        user={account}
+        projects={normalizedProjects}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
+        isLoading={projectsQuery.isLoading}
+        isFetching={projectsQuery.isFetching}
+        errorMessage={errorMessage}
+        onRetry={() => void projectsQuery.refetch()}
+        onOpenProject={(projectId) => navigate(`/project/${projectId}`)}
+        onCreateProject={async (name) => {
+          try {
+            const res = await createMutation.mutateAsync(name);
+            pushToast(`Created project "${res.project.name}"`, 'success');
+            return {};
+          } catch (err) {
+            const msg =
+              err instanceof ApiClientError ? err.userMessage : 'Could not create project.';
+            return { error: msg };
+          }
+        }}
+        onRenameProject={async (projectId, name) => {
+          try {
+            await renameMutation.mutateAsync({ projectId, name });
+            pushToast(`Renamed project to "${name}"`, 'success');
+            return {};
+          } catch (err) {
+            const msg =
+              err instanceof ApiClientError ? err.userMessage : 'Could not rename project.';
+            return { error: msg };
+          }
+        }}
+        onDeleteProject={async (projectId) => {
+          try {
+            await deleteMutation.mutateAsync(projectId);
+            pushToast('Project deleted', 'info');
+            return {};
+          } catch (err) {
+            const msg =
+              err instanceof ApiClientError ? err.userMessage : 'Could not delete project.';
+            pushToast('Delete failed', 'error', msg);
+            return { error: msg };
+          }
+        }}
+        onLeaveProject={async (projectId) => {
+          try {
+            await leaveMutation.mutateAsync(projectId);
+            pushToast('Left shared project', 'info');
+            return {};
+          } catch (err) {
+            const msg =
+              err instanceof ApiClientError ? err.userMessage : 'Could not leave project.';
+            pushToast('Leave failed', 'error', msg);
+            return { error: msg };
+          }
+        }}
+        onOpenAccountSettings={() => setAccountSettingsOpen(true)}
+        onSignOut={handleSignOut}
+      />
+
+      <AccountSettingsDialog
+        open={accountSettingsOpen}
+        onClose={() => setAccountSettingsOpen(false)}
+        onSignOut={handleSignOut}
+      />
+    </>
   );
 }

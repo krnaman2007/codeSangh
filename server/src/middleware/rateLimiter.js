@@ -1,20 +1,79 @@
 // server/src/middleware/rateLimiter.js
-// Rate limiters for DevSync API (Blueprint Section 7.13 & Page 35)
+// Rate limiters for DevSync API (Blueprint Section 7.3, 7.13 & 13.2)
 
-import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator, MemoryStore } from 'express-rate-limit';
 import ApiError from '../utils/ApiError.js';
 
+const stores = [];
+
+function createLimiter({ windowMs, max, keyGenerator, message }) {
+  const store = new MemoryStore();
+  stores.push(store);
+
+  return rateLimit({
+    windowMs,
+    max,
+    store,
+    keyGenerator,
+    handler: (req, res, next) => {
+      next(new ApiError(429, 'RATE_LIMITED', message));
+    },
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+}
+
+function ipKey(req) {
+  return ipKeyGenerator(req.ip || req.socket?.remoteAddress || '127.0.0.1');
+}
+
 /**
- * Rate limiter for POST /api/v1/projects/:projectId/ai/complete
- * Enforces 60 requests per minute per user (Blueprint Page 35: 429 RATE_LIMITED)
+ * Login rate limiter: 10 attempts per 15 minutes per IP (Blueprint Section 7.3 & 13.2)
  */
-export const aiCompleteRateLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 minute
-  max: 60, // 60 requests per minute
-  keyGenerator: (req) => req.user?.id || ipKeyGenerator(req.ip || '127.0.0.1'),
-  handler: (req, res, next) => {
-    next(new ApiError(429, 'RATE_LIMITED', 'Too many code completion requests. Limit is 60 per minute.'));
-  },
-  standardHeaders: true,
-  legacyHeaders: false,
+export const loginRateLimiter = createLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyGenerator: ipKey,
+  message: 'Too many login attempts. Please wait 15 minutes before trying again.',
 });
+
+/**
+ * Registration rate limiter: 10 attempts per 15 minutes per IP (Blueprint Section 13.2)
+ */
+export const registerRateLimiter = createLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyGenerator: ipKey,
+  message: 'Too many registration attempts. Please try again later.',
+});
+
+/**
+ * User invite search rate limiter: 30 requests per minute per authenticated user (Blueprint Section 7.3)
+ */
+export const userSearchRateLimiter = createLimiter({
+  windowMs: 60 * 1000,
+  max: 30,
+  keyGenerator: (req) => req.user?.id || ipKey(req),
+  message: 'Too many user search requests. Limit is 30 per minute.',
+});
+
+/**
+ * AI inline completion rate limiter: 60 requests per minute per user (Blueprint Page 35)
+ */
+export const aiCompleteRateLimiter = createLimiter({
+  windowMs: 60 * 1000,
+  max: 60,
+  keyGenerator: (req) => req.user?.id || ipKey(req),
+  message: 'Too many code completion requests. Limit is 60 per minute.',
+});
+
+/**
+ * Resets all Express rate-limiter in-memory stores (for test isolation)
+ */
+export async function resetRateLimiters() {
+  for (const store of stores) {
+    if (typeof store.resetAll === 'function') {
+      await store.resetAll();
+    }
+  }
+}
