@@ -9,6 +9,7 @@ import {
 import { getProjectDetails } from '../repositories/project.repo.js';
 import { findUserByEmail } from '../repositories/user.repo.js';
 import { LIMITS } from '../constants/limits.js';
+import { emitProjectAccessRevoked, emitProjectRoleChanged } from '../sockets/index.js';
 import { sendSuccess } from '../utils/respond.js';
 import ApiError from '../utils/ApiError.js';
 import asyncHandler from '../utils/asyncHandler.js';
@@ -111,6 +112,7 @@ export const updateCollaborator = asyncHandler(async (req, res) => {
   }
 
   const collaborator = await updateCollaboratorRoleRepo(projectId, userId, role);
+  emitProjectRoleChanged(projectId, userId, role);
 
   return sendSuccess(res, { collaborator }, 200);
 });
@@ -148,6 +150,7 @@ export const removeCollaborator = asyncHandler(async (req, res) => {
   }
 
   await removeCollaboratorRepo(projectId, userId);
+  await emitProjectAccessRevoked(projectId, userId);
 
   return res.status(204).send();
 });

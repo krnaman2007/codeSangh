@@ -1028,19 +1028,23 @@ export function WorkspacePage() {
                 if (activeFileId) void handleToggleBreakpoint(activeFileId, line);
               }}
               permissions={perms}
+              socket={realtime.socketRef.current}
+              socketConnected={realtime.connectionState === 'connected'}
             />
           </aside>
         )}
 
         {sidebarOpen && activeSidePanel === 'env' && (
           <aside className="w-[272px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden">
-            <EnvironmentPanel nodes={treeNodes} permissions={perms} />
+            <EnvironmentPanel projectId={projectId} nodes={treeNodes} permissions={perms} />
           </aside>
         )}
 
         {sidebarOpen && activeSidePanel === 'ai' && (
           <aside className="w-[300px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden">
             <AiAssistantPanel
+              projectId={projectId}
+              aiEnabled={projectQuery.data?.settings?.aiEnabled ?? true}
               activeFile={
                 activeEditorFile
                   ? {
@@ -1066,6 +1070,13 @@ export function WorkspacePage() {
         {/* Editor + Bottom Execution & Xterm Panel */}
         <div className="flex-1 min-w-0 min-h-0 flex flex-col">
           <MonacoCodeEditor
+            projectId={projectId}
+            aiProjectEnabled={projectQuery.data?.settings?.aiEnabled ?? true}
+            suggestionDelayMs={
+              Number(
+                (user?.preferences as { suggestionDelayMs?: number } | undefined)?.suggestionDelayMs
+              ) || 400
+            }
             openFiles={openEditorFiles}
             activeFile={activeEditorFile}
             languages={languages}

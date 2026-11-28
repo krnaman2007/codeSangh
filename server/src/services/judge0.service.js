@@ -75,49 +75,56 @@ function executeJavaScriptLocally(sourceCode) {
  */
 function executePythonLocally(sourceCode, stdin = '') {
   const startTime = Date.now();
-  try {
-    const result = spawnSync('python', ['-c', sourceCode], {
-      input: stdin,
-      timeout: 5000,
-      encoding: 'utf8',
-      maxBuffer: 1024 * 1024,
-    });
+  for (const bin of ['python3', 'python']) {
+    try {
+      const result = spawnSync(bin, ['-c', sourceCode], {
+        input: stdin,
+        timeout: 5000,
+        encoding: 'utf8',
+        maxBuffer: 1024 * 1024,
+      });
 
-    const executionTime = (Date.now() - startTime) / 1000;
+      if (result.error && result.error.code === 'ENOENT') {
+        continue;
+      }
 
-    if (result.error && result.error.code === 'ETIMEDOUT') {
+      const executionTime = (Date.now() - startTime) / 1000;
+
+      if (result.error && result.error.code === 'ETIMEDOUT') {
+        return {
+          status: 'timeout',
+          stdout: result.stdout || null,
+          stderr: 'Execution timed out (5s limit exceeded)',
+          compileOutput: null,
+          time: 5.0,
+          memory: 4096,
+        };
+      }
+
+      if (result.status !== 0 || result.stderr) {
+        return {
+          status: 'error',
+          stdout: result.stdout || null,
+          stderr: result.stderr || 'Runtime error occurred',
+          compileOutput: null,
+          time: executionTime,
+          memory: 4096,
+        };
+      }
+
       return {
-        status: 'timeout',
-        stdout: result.stdout || null,
-        stderr: 'Execution timed out (5s limit exceeded)',
-        compileOutput: null,
-        time: 5.0,
-        memory: 4096,
-      };
-    }
-
-    if (result.status !== 0 || result.stderr) {
-      return {
-        status: 'error',
-        stdout: result.stdout || null,
-        stderr: result.stderr || 'Runtime error occurred',
+        status: 'success',
+        stdout: result.stdout || '',
+        stderr: null,
         compileOutput: null,
         time: executionTime,
         memory: 4096,
       };
+    } catch {
+      continue;
     }
-
-    return {
-      status: 'success',
-      stdout: result.stdout || '',
-      stderr: null,
-      compileOutput: null,
-      time: executionTime,
-      memory: 4096,
-    };
-  } catch {
-    return null;
   }
+  return null;
 }
 
 /**
@@ -185,13 +192,10 @@ export async function executeCode({ sourceCode, judge0Id, stdin = '' }) {
     if (pyResult) return pyResult;
   }
 
-  // 4. Default fallback simulation
-  return {
-    status: 'success',
-    stdout: `[DevSync Sandbox] Code executed.\n`,
-    stderr: null,
-    compileOutput: null,
-    time: 0.045,
-    memory: 1240,
-  };
+  // 4. No Judge0 key/URL and no local runtime available for this language
+  throw new ApiError(
+    503,
+    'JUDGE0_UNAVAILABLE',
+    'Code execution service (Judge0) is unavailable or not configured for this language.'
+  );
 }

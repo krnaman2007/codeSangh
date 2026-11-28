@@ -39,4 +39,11 @@ export const queryKeys = {
     ['project', projectId, 'file', fileId, 'breakpoints'] as const,
   gitInfo: (projectId: string) => ['project', projectId, 'git'] as const,
   gitStatus: (projectId: string) => ['project', projectId, 'git', 'status'] as const,
+  gitLog: (projectId: string, branch?: string) =>
+    ['project', projectId, 'git', 'log', branch ?? ''] as const,
+  gitBranches: (projectId: string) => ['project', projectId, 'git', 'branches'] as const,
+  envRuntimes: ['environments', 'runtimes'] as const,
+  environment: (projectId: string) => ['project', projectId, 'environment'] as const,
+  envBuildLog: (projectId: string) => ['project', projectId, 'environment', 'build-log'] as const,
+  aiConversations: (projectId: string) => ['project', projectId, 'ai', 'conversations'] as const,
 };

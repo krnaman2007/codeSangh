@@ -217,7 +217,7 @@ export async function streamAiChat({ projectId, user, body, res }) {
   let assistantContent = '';
 
   try {
-    const ai = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
+    const ai = new GoogleGenAI({ apiKey });
     const responseStream = await ai.models.generateContentStream({
       model: env.GEMINI_MODEL || 'gemini-2.5-flash',
       contents: fullPrompt,

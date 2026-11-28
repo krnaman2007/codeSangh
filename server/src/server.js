@@ -2,11 +2,13 @@ import http from 'http';
 import app from './app.js';
 import env from './config/env.js';
 import { connectDB, disconnectDB } from './config/prisma.js';
+import { initSocketServer } from './sockets/index.js';
 
 const PORT = env.PORT || 5000;
 
-// Create HTTP server instance
+// Create HTTP server instance & attach Socket.IO
 const server = http.createServer(app);
+initSocketServer(server);
 
 // Start server and connect to database
 async function startServer() {

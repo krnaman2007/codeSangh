@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import prisma from '../db/prisma.js';
 import {
+  getProjectGitDir,
+  isGitInitialized,
   getGitRepositoryInfo,
   initGitRepository,
   setGitRemote,
@@ -21,10 +23,140 @@ import {
   pushGitRepository,
 } from '../services/git.service.js';
 import { findNodeById } from '../repositories/node.repo.js';
+import { emitGitChanged } from '../sockets/index.js';
+import { yjsManager } from '../sockets/yjsManager.js';
 import { computeNodePath } from '../utils/treeUtils.js';
 import { getLanguageByExt } from '../constants/languages.js';
 import { sendSuccess } from '../utils/respond.js';
 import asyncHandler from '../utils/asyncHandler.js';
+
+/**
+ * Syncs live project files (including active Yjs buffers) to the git working directory
+ * without disturbing .git/ so Git status, stage, commit, and diff reflect current editor state.
+ */
+async function syncDbFilesToGitDir(projectId) {
+  if (!isGitInitialized(projectId)) return;
+  const dir = getProjectGitDir(projectId);
+  const nodes = await prisma.fileNode.findMany({
+    where: { projectId },
+    select: { id: true, name: true, type: true, content: true, parentId: true },
+  });
+
+  const expectedPaths = new Set();
+  for (const node of nodes) {
+    const rel = (await computeNodePath(node, findNodeById)).replace(/^\/+/, '');
+    if (!rel) continue;
+    const abs = path.join(dir, rel);
+    if (node.type === 'folder') {
+      await fs.promises.mkdir(abs, { recursive: true });
+    } else {
+      expectedPaths.add(rel);
+      const live = yjsManager.getLiveContent(node.id);
+      const text = live !== null ? live : node.content || '';
+      await fs.promises.mkdir(path.dirname(abs), { recursive: true });
+      await fs.promises.writeFile(abs, text, 'utf8');
+    }
+  }
+
+  async function pruneRemovedFiles(currentDir, prefix = '') {
+    const entries = await fs.promises.readdir(currentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name === '.git') continue;
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const abs = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        await pruneRemovedFiles(abs, rel);
+      } else if (entry.isFile() && !expectedPaths.has(rel)) {
+        await fs.promises.unlink(abs);
+      }
+    }
+  }
+  await pruneRemovedFiles(dir);
+}
+
+/**
+ * Syncs git working directory files back into PostgreSQL/Yjs after discard, checkout, or pull.
+ */
+async function syncGitDirToDbFiles(projectId, userId) {
+  if (!isGitInitialized(projectId)) return;
+  const dir = getProjectGitDir(projectId);
+  const existingNodes = await prisma.fileNode.findMany({
+    where: { projectId },
+    select: { id: true, name: true, type: true, parentId: true },
+  });
+
+  const pathToFile = new Map();
+  for (const node of existingNodes) {
+    const rel = (await computeNodePath(node, findNodeById)).replace(/^\/+/, '');
+    if (rel && node.type === 'file') {
+      pathToFile.set(rel, node);
+    }
+  }
+
+  const diskFiles = new Set();
+  async function walk(currentDir, parentId = null, prefix = '') {
+    const entries = await fs.promises.readdir(currentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const abs = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        let folder = await prisma.fileNode.findFirst({
+          where: { projectId, parentId, nameLower: entry.name.toLowerCase(), type: 'folder' },
+        });
+        if (!folder) {
+          folder = await prisma.fileNode.create({
+            data: {
+              projectId,
+              parentId,
+              name: entry.name,
+              nameLower: entry.name.toLowerCase(),
+              type: 'folder',
+              createdById: userId,
+            },
+          });
+        }
+        await walk(abs, folder.id, rel);
+      } else if (entry.isFile()) {
+        diskFiles.add(rel);
+        const content = await fs.promises.readFile(abs, 'utf8');
+        const size = Buffer.byteLength(content, 'utf8');
+        const existing = pathToFile.get(rel);
+        if (existing) {
+          await prisma.fileNode.update({
+            where: { id: existing.id },
+            data: { content, size, lastModifiedById: userId },
+          });
+          await yjsManager.applyExternalContent(existing.id, content, 'git-sync');
+        } else {
+          const langConfig = getLanguageByExt(path.extname(entry.name));
+          await prisma.fileNode.create({
+            data: {
+              projectId,
+              parentId,
+              name: entry.name,
+              nameLower: entry.name.toLowerCase(),
+              type: 'file',
+              language: langConfig ? langConfig.key : 'text',
+              content,
+              size,
+              createdById: userId,
+              lastModifiedById: userId,
+            },
+          });
+        }
+      }
+    }
+  }
+
+  await walk(dir);
+  for (const [rel, node] of pathToFile.entries()) {
+    if (!diskFiles.has(rel)) {
+      yjsManager.destroyFile(node.id);
+      await prisma.fileNode.delete({ where: { id: node.id } }).catch(() => {});
+    }
+  }
+}
 
 /**
  * GET /api/v1/projects/:projectId/git (Endpoint #38)
@@ -182,6 +314,7 @@ export const cloneRepo = asyncHandler(async (req, res) => {
 export const getStatus = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
 
+  await syncDbFilesToGitDir(projectId);
   const status = await getGitStatus(projectId);
 
   return sendSuccess(res, { status }, 200);
@@ -196,7 +329,9 @@ export const stage = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
   const { paths } = req.body;
 
+  await syncDbFilesToGitDir(projectId);
   const result = await stageGitPaths({ projectId, paths });
+  emitGitChanged(projectId, { reason: 'stage', by: req.user.id });
 
   return sendSuccess(res, result, 200);
 });
@@ -211,6 +346,7 @@ export const unstage = asyncHandler(async (req, res) => {
   const { paths } = req.body;
 
   const result = await unstageGitPaths({ projectId, paths });
+  emitGitChanged(projectId, { reason: 'unstage', by: req.user.id });
 
   return sendSuccess(res, result, 200);
 });
@@ -224,7 +360,10 @@ export const discard = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
   const { paths } = req.body;
 
+  await syncDbFilesToGitDir(projectId);
   const result = await discardGitChanges({ projectId, paths });
+  await syncGitDirToDbFiles(projectId, req.user.id);
+  emitGitChanged(projectId, { reason: 'discard', by: req.user.id });
 
   return sendSuccess(res, result, 200);
 });
@@ -238,11 +377,13 @@ export const commit = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
   const { message } = req.body;
 
+  await syncDbFilesToGitDir(projectId);
   const result = await commitStagedChanges({
     projectId,
     message,
     user: req.user,
   });
+  emitGitChanged(projectId, { reason: 'commit', by: req.user.id });
 
   return sendSuccess(res, result, 201);
 });
@@ -275,6 +416,7 @@ export const getDiff = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
   const { path: rawPath, staged, commit: commitSha } = req.query;
 
+  await syncDbFilesToGitDir(projectId);
   const result = await getGitDiff({
     projectId,
     path: rawPath,
@@ -313,6 +455,10 @@ export const createBranch = asyncHandler(async (req, res) => {
     from,
     checkout,
   });
+  if (checkout) {
+    await syncGitDirToDbFiles(projectId, req.user.id);
+  }
+  emitGitChanged(projectId, { branch: name, reason: 'branch', by: req.user.id });
 
   return sendSuccess(res, result, 201);
 });
@@ -326,11 +472,14 @@ export const checkoutBranch = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
   const { branch, force } = req.body;
 
+  await syncDbFilesToGitDir(projectId);
   const result = await checkoutGitBranch({
     projectId,
     branch,
     force,
   });
+  await syncGitDirToDbFiles(projectId, req.user.id);
+  emitGitChanged(projectId, { branch, reason: 'checkout', by: req.user.id });
 
   return sendSuccess(res, result, 200);
 });
@@ -347,6 +496,7 @@ export const deleteBranch = asyncHandler(async (req, res) => {
     projectId,
     name,
   });
+  emitGitChanged(projectId, { reason: 'delete-branch', by: req.user.id });
 
   return res.status(204).end();
 });
@@ -360,11 +510,14 @@ export const pull = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
   const { branch } = req.body || {};
 
+  await syncDbFilesToGitDir(projectId);
   const result = await pullGitRepository({
     projectId,
     branch,
     user: req.user,
   });
+  await syncGitDirToDbFiles(projectId, req.user.id);
+  emitGitChanged(projectId, { reason: 'pull', by: req.user.id });
 
   return sendSuccess(res, result, 200);
 });
@@ -382,6 +535,7 @@ export const push = asyncHandler(async (req, res) => {
     projectId,
     branch,
   });
+  emitGitChanged(projectId, { reason: 'push', by: req.user.id });
 
   return sendSuccess(res, result, 200);
 });

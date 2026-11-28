@@ -28,7 +28,7 @@ export interface RequestOptions {
   skipRefreshRetry?: boolean;
 }
 
-function buildUrl(
+export function buildUrl(
   path: string,
   query?: Record<string, string | number | boolean | undefined | null>
 ): string {

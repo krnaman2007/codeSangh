@@ -5,6 +5,7 @@ import '@xterm/xterm/css/xterm.css';
 import { Lock, RefreshCw, Terminal as TerminalIcon, Trash2 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import type { WorkspaceCapabilities } from '../../hooks/usePermissions';
+import { useUiStore } from '../../state/uiStore';
 import type { FileNode } from '../../types/devsync';
 import { processTerminalCommand } from '../../utils/codeRunner';
 import { GlassButton, StatusChip } from '../ui';
@@ -28,11 +29,14 @@ export function XtermTerminalPanel({
   socket,
   socketConnected,
 }: XtermTerminalPanelProps) {
+  const { pushToast } = useUiStore();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const lineBufferRef = useRef('');
   const [mode, setMode] = useState<'container' | 'virtual'>('virtual');
+  const modeRef = useRef<'container' | 'virtual'>('virtual');
+  modeRef.current = mode;
 
   const nodesRef = useRef(nodes);
   nodesRef.current = nodes;
@@ -85,7 +89,7 @@ export function XtermTerminalPanel({
     const dataDisposable = term.onData((data) => {
       if (!canUseRef.current) return;
 
-      if (mode === 'container' && socket && socket.connected) {
+      if (modeRef.current === 'container' && socket && socket.connected) {
         socket.emit('terminal:input', { projectId, data });
         return;
       }
@@ -132,7 +136,7 @@ export function XtermTerminalPanel({
 
     const resizeObserver = new ResizeObserver(() => {
       fitAddon.fit();
-      if (mode === 'container' && socket && socket.connected) {
+      if (modeRef.current === 'container' && socket && socket.connected) {
         socket.emit('terminal:resize', {
           projectId,
           cols: term.cols,
@@ -179,11 +183,22 @@ export function XtermTerminalPanel({
 
   const handleRequestContainer = () => {
     if (!socket || !socketConnected || !permissions.canUseTerminal || !termRef.current) return;
-    socket.emit('terminal:open', {
-      projectId,
-      cols: termRef.current.cols,
-      rows: termRef.current.rows,
-    });
+    socket.emit(
+      'terminal:open',
+      {
+        projectId,
+        cols: termRef.current.cols,
+        rows: termRef.current.rows,
+      },
+      (ack?: { ok: boolean; code?: string; message?: string }) => {
+        if (!ack?.ok) {
+          const msg = ack?.message || 'Container terminal unavailable.';
+          termRef.current?.writeln(`\r\n\x1b[33m[${ack?.code || 'UNAVAILABLE'}] ${msg}\x1b[0m`);
+          writePrompt(termRef.current!);
+          pushToast('Container shell unavailable', 'error', msg);
+        }
+      }
+    );
     termRef.current.focus();
   };
 

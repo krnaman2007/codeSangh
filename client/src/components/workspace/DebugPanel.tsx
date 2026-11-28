@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDownToLine,
   ArrowRight,
   ArrowUpFromLine,
@@ -10,6 +11,7 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
+import type { Socket } from 'socket.io-client';
 import { ApiClientError } from '../../api/errors';
 import { useActiveDebugSessionQuery, useDebugMutations } from '../../hooks/useDebugAndGit';
 import type { WorkspaceCapabilities } from '../../hooks/usePermissions';
@@ -22,6 +24,8 @@ interface DebugPanelProps {
   breakpoints: number[];
   onToggleBreakpoint: (line: number) => void;
   permissions: WorkspaceCapabilities;
+  socket: Socket | null;
+  socketConnected: boolean;
 }
 
 export function DebugPanel({
@@ -30,20 +34,24 @@ export function DebugPanel({
   breakpoints,
   onToggleBreakpoint,
   permissions,
+  socket,
+  socketConnected,
 }: DebugPanelProps) {
   const { pushToast } = useUiStore();
   const activeQuery = useActiveDebugSessionQuery(projectId);
   const { startSession, stopSession } = useDebugMutations(projectId);
-  const [watchExprs, setWatchExprs] = useState<string[]>(['dist', 'currentNode']);
+  const [watchExprs, setWatchExprs] = useState<string[]>([]);
   const [newWatch, setNewWatch] = useState('');
+  const [unavailableError, setUnavailableError] = useState<string | null>(null);
   const [consoleLog, setConsoleLog] = useState<string[]>([
-    'Debug console ready. Click a line gutter in the editor to toggle breakpoints.',
+    'Debug console ready. Click a line gutter in the editor to manage persisted breakpoints.',
   ]);
 
   const session = activeQuery.data?.session ?? null;
 
   const handleStart = async () => {
     if (!permissions.canDebug || !activeFile) return;
+    setUnavailableError(null);
     try {
       const res = await startSession.mutateAsync({
         fileId: activeFile.id,
@@ -53,9 +61,13 @@ export function DebugPanel({
         ...prev,
         `[Session Started] ${activeFile.name} (${res.session.debugAdapter}) at line ${res.session.currentLine}`,
       ]);
+      if (socket?.connected) {
+        socket.emit('debug:join', { sessionId: res.session.id });
+      }
       pushToast('Debug session started', 'success', `Adapter: ${res.session.debugAdapter}`);
     } catch (err) {
       const msg = err instanceof ApiClientError ? err.userMessage : 'Could not start debug session.';
+      setUnavailableError(msg);
       pushToast('Debug unavailable', 'error', msg);
     }
   };
@@ -72,11 +84,32 @@ export function DebugPanel({
     }
   };
 
-  const handleStepNotice = (action: string) => {
-    setConsoleLog((prev) => [
-      ...prev,
-      `[${action}] Live DAP stepping requires runtime socket transport; state snapshot synced.`,
-    ]);
+  const handleDapCommand = (
+    label: string,
+    command: 'continue' | 'next' | 'stepIn' | 'stepOut'
+  ) => {
+    if (!session || !permissions.canDebug) return;
+    if (!socket || !socketConnected) {
+      const msg = 'Realtime debug socket is disconnected.';
+      setUnavailableError(msg);
+      pushToast('Debug unavailable', 'error', msg);
+      return;
+    }
+
+    socket.emit(
+      'debug:request',
+      { sessionId: session.id, command },
+      (ack?: { ok: boolean; code?: string; message?: string }) => {
+        if (!ack?.ok) {
+          const msg = ack?.message || 'DAP runtime unavailable.';
+          setUnavailableError(msg);
+          setConsoleLog((prev) => [...prev, `[${label} unavailable] ${msg}`]);
+          pushToast('DAP step unavailable', 'error', msg);
+          return;
+        }
+        setConsoleLog((prev) => [...prev, `[${label}] DAP command dispatched.`]);
+      }
+    );
   };
 
   return (
@@ -120,7 +153,7 @@ export function DebugPanel({
                 type="button"
                 title="Continue"
                 aria-label="Continue"
-                onClick={() => handleStepNotice('Continue')}
+                onClick={() => handleDapCommand('Continue', 'continue')}
                 className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5" />
@@ -129,7 +162,7 @@ export function DebugPanel({
                 type="button"
                 title="Step Over"
                 aria-label="Step Over"
-                onClick={() => handleStepNotice('Step Over')}
+                onClick={() => handleDapCommand('Step Over', 'next')}
                 className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
               >
                 <ArrowRight className="w-3.5 h-3.5" />
@@ -138,7 +171,7 @@ export function DebugPanel({
                 type="button"
                 title="Step Into"
                 aria-label="Step Into"
-                onClick={() => handleStepNotice('Step Into')}
+                onClick={() => handleDapCommand('Step Into', 'stepIn')}
                 className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
               >
                 <ArrowDownToLine className="w-3.5 h-3.5" />
@@ -147,7 +180,7 @@ export function DebugPanel({
                 type="button"
                 title="Step Out"
                 aria-label="Step Out"
-                onClick={() => handleStepNotice('Step Out')}
+                onClick={() => handleDapCommand('Step Out', 'stepOut')}
                 className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
               >
                 <ArrowUpFromLine className="w-3.5 h-3.5" />
@@ -167,6 +200,19 @@ export function DebugPanel({
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 space-y-4 text-[12px]">
+        {unavailableError && (
+          <div
+            role="alert"
+            className="rounded-lg bg-[var(--state-danger-bg)] border border-[var(--state-danger-border)] p-2.5 text-[11px] text-[#fca5a5] flex items-start gap-2"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold">Debugger runtime unavailable</p>
+              <p className="text-[var(--text-primary)] mt-0.5">{unavailableError}</p>
+            </div>
+          </div>
+        )}
+
         {session?.startedBy && (
           <div className="rounded-lg bg-[var(--surface-elevated)] border border-[var(--border-hairline)] p-2.5 flex items-center justify-between">
             <span className="text-[var(--text-secondary)]">
@@ -223,24 +269,26 @@ export function DebugPanel({
               <Plus className="w-3.5 h-3.5" />
             </button>
           </div>
-          <ul className="space-y-1 font-mono">
-            {watchExprs.map((expr) => (
-              <li
-                key={expr}
-                className="flex items-center justify-between px-2 py-1 rounded bg-[#08080C] border border-[var(--border-hairline)]"
-              >
-                <span className="text-[var(--text-secondary)]">{expr}</span>
-                <button
-                  type="button"
-                  onClick={() => setWatchExprs((prev) => prev.filter((x) => x !== expr))}
-                  aria-label={`Remove watch ${expr}`}
-                  className="text-[var(--text-muted)] hover:text-[#fca5a5] cursor-pointer"
+          {watchExprs.length > 0 && (
+            <ul className="space-y-1 font-mono">
+              {watchExprs.map((expr) => (
+                <li
+                  key={expr}
+                  className="flex items-center justify-between px-2 py-1 rounded bg-[#08080C] border border-[var(--border-hairline)]"
                 >
-                  <Trash2 className="w-3 h-3" />
-                </button>
-              </li>
-            ))}
-          </ul>
+                  <span className="text-[var(--text-secondary)]">{expr}</span>
+                  <button
+                    type="button"
+                    onClick={() => setWatchExprs((prev) => prev.filter((x) => x !== expr))}
+                    aria-label={`Remove watch ${expr}`}
+                    className="text-[var(--text-muted)] hover:text-[#fca5a5] cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
 
         {/* Call Stack */}

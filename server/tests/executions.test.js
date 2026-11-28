@@ -152,5 +152,21 @@ test('Executions Module Validation & Business Rules (Endpoints 29-32)', async (t
     });
     assert.equal(syntaxErrorResult.status, 'error');
     assert.ok(syntaxErrorResult.stderr.includes('SyntaxError') || syntaxErrorResult.compileOutput !== null);
+
+    // 4. Languages without configured Judge0 or local runtime must explicitly reject with 503 JUDGE0_UNAVAILABLE
+    await assert.rejects(
+      async () => {
+        await executeCode({
+          sourceCode: '#include <iostream>\nint main() { return 0; }',
+          judge0Id: 54, // C++
+          stdin: '',
+        });
+      },
+      (err) => {
+        assert.equal(err.statusCode, 503);
+        assert.equal(err.code, 'JUDGE0_UNAVAILABLE');
+        return true;
+      }
+    );
   });
 });

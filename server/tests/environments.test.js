@@ -426,12 +426,12 @@ test('Endpoint #55: Environments Runtime Catalogue (Blueprint Section 7.10 & Pag
     assert.equal(rebuildResult.status, 'building');
 
     const rebuildingEnv = await getProjectEnvironment(testProjectId);
-    assert.ok(['building', 'ready'].includes(rebuildingEnv.status));
+    assert.ok(['building', 'ready', 'failed'].includes(rebuildingEnv.status));
     assert.ok(rebuildingEnv.buildLog.includes('[Force rebuild started]'));
 
     // 6. Endpoint #59: Build Log retrieval and 200 KB capping test
     const buildLogData = await getProjectBuildLog(testProjectId);
-    assert.ok(['building', 'ready'].includes(buildLogData.status));
+    assert.ok(['building', 'ready', 'failed'].includes(buildLogData.status));
     assert.ok(buildLogData.log.includes('[Force rebuild started]'));
 
     // Test log capping on huge log > 200 KB
@@ -451,5 +451,20 @@ test('Endpoint #55: Environments Runtime Catalogue (Blueprint Section 7.10 & Pag
     // Post-reset build log returns none
     const postResetLog = await getProjectBuildLog(testProjectId);
     assert.equal(postResetLog.status, 'none');
+
+    // 8. Regression: when Docker is unavailable, build worker must transition to failed (never fake 'ready')
+    const { isDockerRunning } = await import('../src/config/docker.js');
+    if (!(await isDockerRunning())) {
+      await saveProjectEnvironment({
+        projectId: testProjectId,
+        spec,
+        user: { id: 'u1', name: 'Naman K' },
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      const failedEnv = await getProjectEnvironment(testProjectId);
+      assert.equal(failedEnv.status, 'failed');
+      assert.ok(failedEnv.buildLog.includes('DOCKER_UNAVAILABLE'));
+      await resetProjectEnvironment({ projectId: testProjectId });
+    }
   });
 });

@@ -16,6 +16,7 @@ import {
   Save,
   X,
 } from 'lucide-react';
+import { aiApi } from '../api/ai.api';
 import type { LanguageRegistryEntry } from '../api/types';
 import { getLanguageMeta } from '../utils/fileTree';
 import type { SupportedLanguage } from '../types/devsync';
@@ -85,6 +86,9 @@ export interface MonacoModelBindingContext {
 }
 
 interface MonacoCodeEditorProps {
+  projectId?: string;
+  aiProjectEnabled?: boolean;
+  suggestionDelayMs?: number;
   openFiles: OpenEditorFile[];
   activeFile: OpenEditorFile | null;
   languages: LanguageRegistryEntry[];
@@ -114,6 +118,9 @@ function resolveMonacoLanguage(
 }
 
 export function MonacoCodeEditor({
+  projectId,
+  aiProjectEnabled = true,
+  suggestionDelayMs = 400,
   openFiles,
   activeFile,
   languages,
@@ -223,50 +230,96 @@ export function MonacoCodeEditor({
   useEffect(() => {
     editorRef.current?.updateOptions({
       readOnly: !canEditCode,
-      inlineSuggest: { enabled: inlineSuggestionsEnabled && canEditCode },
+      inlineSuggest: { enabled: inlineSuggestionsEnabled && aiProjectEnabled && canEditCode },
     });
-  }, [canEditCode, inlineSuggestionsEnabled]);
+  }, [canEditCode, inlineSuggestionsEnabled, aiProjectEnabled]);
 
-  // Register lightweight context-aware inline ghost suggestions provider when enabled
+  // Register real backend-powered inline ghost suggestions provider when enabled
   useEffect(() => {
-    if (!inlineSuggestionsEnabled || !canEditCode) return;
+    if (!projectId || !inlineSuggestionsEnabled || !aiProjectEnabled || !canEditCode) return;
+
+    let activeAbort: AbortController | null = null;
+    let debounceTimer: number | null = null;
+    const delayMs = Math.max(200, Math.min(2000, suggestionDelayMs));
 
     const disposable = monaco.languages.registerInlineCompletionsProvider(
-      ['javascript', 'typescript', 'python', 'java', 'cpp'],
+      ['javascript', 'typescript', 'python', 'java', 'cpp', 'html', 'css', 'plaintext'],
       {
-        provideInlineCompletions(model, position) {
-          const line = model.getLineContent(position.lineNumber).trimEnd();
-          let suggestion = '';
-          if (line.endsWith('console.log(')) {
-            suggestion = '"DevSync ready");';
-          } else if (line.endsWith('def ') || line.endsWith('function ')) {
-            suggestion = 'solve(items) {';
-          } else if (line.endsWith('print(')) {
-            suggestion = 'f"Result: {result}")';
-          }
-          if (!suggestion) {
-            return { items: [] };
-          }
-          return {
-            items: [
-              {
-                insertText: suggestion,
-                range: new monaco.Range(
-                  position.lineNumber,
-                  position.column,
-                  position.lineNumber,
-                  position.column
-                ),
-              },
-            ],
-          };
+        provideInlineCompletions(model, position, _context, token) {
+          const currentFile = activeFileRef.current;
+          if (!currentFile) return { items: [] };
+
+          // Skip if selection is non-empty or file has < 3 chars
+          const selection = editorRef.current?.getSelection();
+          if (selection && !selection.isEmpty()) return { items: [] };
+          const fullValue = model.getValue();
+          if (fullValue.trim().length < 3) return { items: [] };
+
+          const offset = model.getOffsetAt(position);
+          const prefix = fullValue.slice(Math.max(0, offset - 4000), offset);
+          const suffix = fullValue.slice(offset, offset + 1000);
+
+          if (debounceTimer) window.clearTimeout(debounceTimer);
+          activeAbort?.abort();
+
+          return new Promise((resolve) => {
+            const abortCtrl = new AbortController();
+            activeAbort = abortCtrl;
+            const cancelSub = token.onCancellationRequested(() => {
+              if (debounceTimer) window.clearTimeout(debounceTimer);
+              abortCtrl.abort();
+              resolve({ items: [] });
+            });
+
+            debounceTimer = window.setTimeout(async () => {
+              try {
+                const res = await aiApi.completeCode(
+                  projectId,
+                  {
+                    fileId: currentFile.id,
+                    language: currentFile.language,
+                    prefix,
+                    suffix,
+                    cursor: { line: position.lineNumber, column: position.column },
+                  },
+                  abortCtrl.signal
+                );
+                if (!res.suggestion?.text || token.isCancellationRequested) {
+                  resolve({ items: [] });
+                  return;
+                }
+                resolve({
+                  items: [
+                    {
+                      insertText: res.suggestion.text,
+                      range: new monaco.Range(
+                        position.lineNumber,
+                        position.column,
+                        position.lineNumber,
+                        position.column
+                      ),
+                    },
+                  ],
+                });
+              } catch {
+                // Silent fallback: keep Monaco local completions only
+                resolve({ items: [] });
+              } finally {
+                cancelSub.dispose();
+              }
+            }, delayMs);
+          });
         },
         disposeInlineCompletions() {},
       }
     );
 
-    return () => disposable.dispose();
-  }, [inlineSuggestionsEnabled, canEditCode]);
+    return () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      activeAbort?.abort();
+      disposable.dispose();
+    };
+  }, [projectId, inlineSuggestionsEnabled, aiProjectEnabled, canEditCode, suggestionDelayMs]);
 
   // Dispose models for closed tabs
   useEffect(() => {

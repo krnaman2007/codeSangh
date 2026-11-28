@@ -122,6 +122,42 @@ export function useRealtimeWorkspace({
       void qc.invalidateQueries({ queryKey: queryKeys.tree(projectId) });
     });
 
+    socket.on('git:changed', () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.gitInfo(projectId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.gitStatus(projectId) });
+      void qc.invalidateQueries({ queryKey: ['project', projectId, 'git', 'log'] });
+      void qc.invalidateQueries({ queryKey: queryKeys.gitBranches(projectId) });
+    });
+
+    socket.on('environment:status', () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.environment(projectId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.envBuildLog(projectId) });
+    });
+
+    socket.on('settings:changed', () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.project(projectId) });
+    });
+
+    socket.on('debug:started', () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.debugActive(projectId) });
+    });
+
+    socket.on('debug:ended', () => {
+      void qc.invalidateQueries({ queryKey: queryKeys.debugActive(projectId) });
+    });
+
+    socket.on('debug:breakpoints-changed', (payload: { fileId?: string }) => {
+      if (payload?.fileId) {
+        void qc.invalidateQueries({
+          queryKey: queryKeys.breakpoints(projectId, payload.fileId),
+        });
+      }
+    });
+
+    socket.on('execution:finished', () => {
+      void qc.invalidateQueries({ queryKey: ['project', projectId, 'executions'] });
+    });
+
     socket.on(
       'yjs:sync',
       (payload: { fileId: string; update: ArrayBuffer | number[] }) => {

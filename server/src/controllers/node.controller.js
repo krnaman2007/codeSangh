@@ -16,6 +16,8 @@ import {
 } from '../repositories/node.repo.js';
 import { LIMITS } from '../constants/limits.js';
 import { getLanguageByKey, isValidLanguageKey } from '../constants/languages.js';
+import { emitTreeEvent } from '../sockets/index.js';
+import { yjsManager } from '../sockets/yjsManager.js';
 import { computeNodePath, isDescendant } from '../utils/treeUtils.js';
 import { sendSuccess } from '../utils/respond.js';
 import ApiError from '../utils/ApiError.js';
@@ -89,6 +91,8 @@ export const createFolder = asyncHandler(async (req, res) => {
     createdById: req.user.id,
   });
 
+  emitTreeEvent(projectId, 'node:created', node.id, req.user.id);
+
   return sendSuccess(res, { node }, 201);
 });
 
@@ -153,6 +157,8 @@ export const createFile = asyncHandler(async (req, res) => {
     createdById: req.user.id,
   });
 
+  emitTreeEvent(projectId, 'node:created', node.id, req.user.id);
+
   return sendSuccess(res, { node }, 201);
 });
 
@@ -170,6 +176,8 @@ export const getFileById = asyncHandler(async (req, res) => {
   }
 
   const filePath = await computeNodePath(node, findNodeById);
+  const liveContent = yjsManager.getLiveContent(fileId);
+  const effectiveContent = liveContent !== null ? liveContent : node.content;
 
   return sendSuccess(
     res,
@@ -179,8 +187,8 @@ export const getFileById = asyncHandler(async (req, res) => {
         name: node.name,
         path: filePath,
         language: node.language,
-        content: node.content,
-        size: node.size,
+        content: effectiveContent,
+        size: Buffer.byteLength(effectiveContent || '', 'utf8'),
         updatedAt: node.updatedAt,
       },
     },
@@ -207,6 +215,13 @@ export const updateFileContent = asyncHandler(async (req, res) => {
   }
 
   const file = await updateFileContentRepo(fileId, projectId, content, req.user.id);
+  const diffUpdate = await yjsManager.applyExternalContent(fileId, content);
+  if (diffUpdate && global.io) {
+    global.io.to(`file:${fileId}`).emit('yjs:update', {
+      fileId,
+      update: Array.from(diffUpdate),
+    });
+  }
 
   return sendSuccess(res, { file }, 200);
 });
@@ -236,6 +251,7 @@ export const renameNode = asyncHandler(async (req, res) => {
   }
 
   const updatedNode = await renameNodeRepo(nodeId, projectId, name);
+  emitTreeEvent(projectId, 'node:renamed', nodeId, req.user.id);
 
   return sendSuccess(res, { node: updatedNode }, 200);
 });
@@ -297,6 +313,7 @@ export const moveNode = asyncHandler(async (req, res) => {
   }
 
   const movedNode = await moveNodeRepo(nodeId, projectId, parentId);
+  emitTreeEvent(projectId, 'node:moved', nodeId, req.user.id);
 
   return sendSuccess(res, { node: movedNode }, 200);
 });
@@ -320,6 +337,7 @@ export const changeFileLanguage = asyncHandler(async (req, res) => {
   }
 
   const updatedNode = await changeFileLanguageRepo(fileId, projectId, language);
+  emitTreeEvent(projectId, 'file:language', fileId, req.user.id);
 
   return sendSuccess(res, { node: updatedNode }, 200);
 });
@@ -338,6 +356,10 @@ export const deleteNode = asyncHandler(async (req, res) => {
   }
 
   const deletedIds = await deleteNodeRepo(nodeId, projectId);
+  for (const id of deletedIds) {
+    yjsManager.destroyFile(id);
+  }
+  emitTreeEvent(projectId, 'node:deleted', nodeId, req.user.id);
 
   return sendSuccess(res, { deletedIds }, 200);
 });

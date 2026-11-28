@@ -7,7 +7,9 @@ import {
   updateDebugSessionState,
 } from '../repositories/debug.repo.js';
 import { getLanguageByKey } from '../constants/languages.js';
+import { isDockerRunning } from '../config/docker.js';
 import { initializeDebugSession, normalizeBreakpoints } from '../services/debug.service.js';
+import { emitDebugEvent } from '../sockets/index.js';
 import { sendSuccess } from '../utils/respond.js';
 import ApiError from '../utils/ApiError.js';
 import asyncHandler from '../utils/asyncHandler.js';
@@ -37,14 +39,24 @@ export const startDebugSession = asyncHandler(async (req, res) => {
     );
   }
 
-  // 3. Initialize debug session state and breakpoints
+  // 3. Require live Docker container runtime for DAP debugging (Blueprint Section 7.8)
+  const dockerAvailable = await isDockerRunning();
+  if (!dockerAvailable) {
+    throw new ApiError(
+      503,
+      'DOCKER_UNAVAILABLE',
+      'Docker daemon is unavailable. Collaborative DAP debugging requires a running Docker host.'
+    );
+  }
+
+  // 4. Initialize debug session state and breakpoints
   const initState = initializeDebugSession({
     sourceCode: file.content,
     fileName: file.name,
     breakpoints,
   });
 
-  // 4. Create active session in database
+  // 5. Create active session in database
   const session = await createDebugSessionRepo({
     projectId,
     fileId,
@@ -56,6 +68,8 @@ export const startDebugSession = asyncHandler(async (req, res) => {
     variables: initState.variables,
     callStack: initState.callStack,
   });
+
+  emitDebugEvent(projectId, 'debug:started', { session });
 
   return sendSuccess(res, { session }, 201);
 });
@@ -87,6 +101,7 @@ export const stopSession = asyncHandler(async (req, res) => {
   }
 
   await stopDebugSessionRepo(sessionId, projectId);
+  emitDebugEvent(projectId, 'debug:ended', { sessionId, reason: 'stopped' });
 
   return res.status(204).send();
 });
@@ -153,6 +168,10 @@ export const replaceBreakpoints = asyncHandler(async (req, res) => {
   if (activeSession && activeSession.fileId === fileId) {
     await updateDebugSessionState(activeSession.id, projectId, { breakpoints: uniqueBreakpoints });
   }
+  emitDebugEvent(projectId, 'debug:breakpoints-changed', {
+    fileId,
+    breakpoints: updatedFile.breakpoints,
+  });
 
   return sendSuccess(res, { breakpoints: updatedFile.breakpoints }, 200);
 });

@@ -7,6 +7,8 @@ import {
 } from '../repositories/execution.repo.js';
 import { getLanguageByKey } from '../constants/languages.js';
 import { executeCode } from '../services/judge0.service.js';
+import { emitExecutionEvent } from '../sockets/index.js';
+import { yjsManager } from '../sockets/yjsManager.js';
 import { enforceRunRateLimit } from '../utils/rateLimiter.js';
 import { sendSuccess } from '../utils/respond.js';
 import ApiError from '../utils/ApiError.js';
@@ -40,8 +42,15 @@ export const runFile = asyncHandler(async (req, res) => {
     );
   }
 
-  // 4. Determine code to execute (use unsaved draft in request body if provided, else saved file content)
-  const sourceCode = content !== undefined ? content : file.content;
+  // 4. Determine code to execute (draft body > live Yjs doc > saved DB file content)
+  const liveContent = yjsManager.getLiveContent(fileId);
+  const sourceCode = content !== undefined ? content : liveContent !== null ? liveContent : file.content;
+
+  emitExecutionEvent(projectId, 'execution:started', {
+    fileId,
+    userId: req.user.id,
+    userName: req.user.name,
+  });
 
   // 5. Execute code via Judge0 / engine
   const execResult = await executeCode({
@@ -63,6 +72,8 @@ export const runFile = asyncHandler(async (req, res) => {
     time: execResult.time,
     memory: execResult.memory,
   });
+
+  emitExecutionEvent(projectId, 'execution:finished', { execution });
 
   return sendSuccess(res, { execution }, 200);
 });

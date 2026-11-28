@@ -56,37 +56,56 @@ function createSingleFileTar(fileName, content) {
  */
 async function executeDockerBuild({ projectId, imageTag, dockerfile, configHash }) {
   const filePath = getEnvFilePath(projectId);
+  const emitStatus = (payload) => {
+    if (global.io) {
+      global.io.to(`project:${projectId}`).emit('environment:status', { projectId, ...payload });
+    }
+  };
+
   try {
     const dockerAvailable = await isDockerRunning();
-    if (dockerAvailable) {
-      const tarBuf = createSingleFileTar('Dockerfile', dockerfile);
-      const stream = Readable.from(tarBuf);
-      const buildStream = await docker.buildImage(stream, { t: imageTag });
-
-      await new Promise((resolve, reject) => {
-        docker.modem.followProgress(
-          buildStream,
-          (err, output) => {
-            if (err) return reject(err);
-            resolve(output);
-          },
-          async (event) => {
-            if (event && event.stream) {
-              try {
-                const current = await getProjectEnvironment(projectId);
-                if (current.configured) {
-                  current.buildLog = (current.buildLog || '') + event.stream;
-                  if (current.buildLog.length > 200 * 1024) {
-                    current.buildLog = current.buildLog.slice(current.buildLog.length - 200 * 1024);
-                  }
-                  await fs.promises.writeFile(filePath, JSON.stringify(current, null, 2), 'utf8');
-                }
-              } catch {}
-            }
-          }
-        );
-      });
+    if (!dockerAvailable) {
+      const current = await getProjectEnvironment(projectId);
+      if (current.configured && current.configHash === configHash) {
+        current.status = 'failed';
+        current.builtAt = null;
+        current.buildLog =
+          (current.buildLog || '') +
+          '\n[Build failed] DOCKER_UNAVAILABLE: Docker daemon is unavailable or unreachable.\n';
+        await fs.promises.writeFile(filePath, JSON.stringify(current, null, 2), 'utf8');
+        emitStatus({ status: 'failed', logTail: 'DOCKER_UNAVAILABLE: Docker daemon is unavailable.' });
+      }
+      return;
     }
+
+    const tarBuf = createSingleFileTar('Dockerfile', dockerfile);
+    const stream = Readable.from(tarBuf);
+    const buildStream = await docker.buildImage(stream, { t: imageTag });
+
+    await new Promise((resolve, reject) => {
+      docker.modem.followProgress(
+        buildStream,
+        (err, output) => {
+          if (err) return reject(err);
+          resolve(output);
+        },
+        async (event) => {
+          if (event && event.stream) {
+            try {
+              const current = await getProjectEnvironment(projectId);
+              if (current.configured) {
+                current.buildLog = (current.buildLog || '') + event.stream;
+                if (current.buildLog.length > 200 * 1024) {
+                  current.buildLog = current.buildLog.slice(current.buildLog.length - 200 * 1024);
+                }
+                await fs.promises.writeFile(filePath, JSON.stringify(current, null, 2), 'utf8');
+                emitStatus({ status: 'building', logTail: event.stream });
+              }
+            } catch {}
+          }
+        }
+      );
+    });
 
     const current = await getProjectEnvironment(projectId);
     if (current.configured && current.configHash === configHash) {
@@ -94,13 +113,16 @@ async function executeDockerBuild({ projectId, imageTag, dockerfile, configHash 
       current.builtAt = new Date().toISOString();
       current.buildLog = (current.buildLog || '') + `\n[Build finished] Status: ready. Tagged: ${imageTag}\n`;
       await fs.promises.writeFile(filePath, JSON.stringify(current, null, 2), 'utf8');
+      emitStatus({ status: 'ready', imageTag });
     }
   } catch (err) {
     const current = await getProjectEnvironment(projectId);
     if (current && current.configured) {
       current.status = 'failed';
+      current.builtAt = null;
       current.buildLog = (current.buildLog || '') + `\n[Build error] ${err.message}\n`;
       await fs.promises.writeFile(filePath, JSON.stringify(current, null, 2), 'utf8');
+      emitStatus({ status: 'failed', logTail: err.message });
     }
   }
 }
@@ -402,6 +424,13 @@ export async function resetProjectEnvironment({ projectId }) {
     } catch {
       // Already removed
     }
+  }
+
+  if (global.io) {
+    global.io.to(`project:${projectId}`).emit('environment:status', {
+      projectId,
+      status: 'none',
+    });
   }
 
   return true;

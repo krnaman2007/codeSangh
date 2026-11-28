@@ -7,6 +7,7 @@ import {
   deleteProject as deleteProjectRepo,
 } from '../repositories/project.repo.js';
 import { LIMITS } from '../constants/limits.js';
+import { getProjectSettings } from '../services/settings.service.js';
 import { sendSuccess } from '../utils/respond.js';
 import ApiError from '../utils/ApiError.js';
 import asyncHandler from '../utils/asyncHandler.js';
@@ -59,6 +60,8 @@ export const getProjectById = asyncHandler(async (req, res) => {
     throw new ApiError(404, 'NOT_FOUND', 'Project not found');
   }
 
+  const projectSettings = await getProjectSettings(projectId);
+
   return sendSuccess(
     res,
     {
@@ -70,7 +73,7 @@ export const getProjectById = asyncHandler(async (req, res) => {
       owner: project.owner,
       collaboratorCount: project._count.members,
       settings: {
-        aiEnabled: true,
+        aiEnabled: Boolean(projectSettings.aiEnabled),
       },
     },
     200
@@ -87,6 +90,9 @@ export const renameProject = asyncHandler(async (req, res) => {
   const { name } = req.body;
 
   const project = await renameProjectRepo(projectId, name);
+  if (global.io) {
+    global.io.to(`project:${projectId}`).emit('project:renamed', { projectId, name: project.name });
+  }
 
   return sendSuccess(res, { project }, 200);
 });
@@ -100,6 +106,9 @@ export const deleteProject = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
 
   await deleteProjectRepo(projectId);
+  if (global.io) {
+    global.io.to(`project:${projectId}`).emit('project:deleted', { projectId });
+  }
 
   return res.status(204).send();
 });
