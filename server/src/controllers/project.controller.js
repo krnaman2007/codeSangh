@@ -3,10 +3,20 @@ import {
   createProject as createProjectRepo,
   getDashboardProjects,
   getProjectDetails,
+  getProjectMemberUserIds,
   renameProject as renameProjectRepo,
   deleteProject as deleteProjectRepo,
 } from '../repositories/project.repo.js';
 import { LIMITS } from '../constants/limits.js';
+import prisma from '../db/prisma.js';
+import { getProjectEnvironmentRecord } from '../repositories/environment.repo.js';
+import { cleanupProjectResources } from '../services/cleanup.service.js';
+import { getProjectSettings } from '../services/settings.service.js';
+import {
+  emitProjectCreated,
+  emitProjectDeleted,
+  emitProjectRenamed,
+} from '../sockets/index.js';
 import { sendSuccess } from '../utils/respond.js';
 import ApiError from '../utils/ApiError.js';
 import asyncHandler from '../utils/asyncHandler.js';
@@ -43,6 +53,8 @@ export const createProject = asyncHandler(async (req, res) => {
     ownerId: req.user.id,
   });
 
+  emitProjectCreated(req.user.id, project);
+
   return sendSuccess(res, { project }, 201);
 });
 
@@ -59,6 +71,8 @@ export const getProjectById = asyncHandler(async (req, res) => {
     throw new ApiError(404, 'NOT_FOUND', 'Project not found');
   }
 
+  const projectSettings = await getProjectSettings(projectId);
+
   return sendSuccess(
     res,
     {
@@ -70,7 +84,7 @@ export const getProjectById = asyncHandler(async (req, res) => {
       owner: project.owner,
       collaboratorCount: project._count.members,
       settings: {
-        aiEnabled: true,
+        aiEnabled: Boolean(projectSettings.aiEnabled),
       },
     },
     200
@@ -87,6 +101,12 @@ export const renameProject = asyncHandler(async (req, res) => {
   const { name } = req.body;
 
   const project = await renameProjectRepo(projectId, name);
+  const [details, memberIds] = await Promise.all([
+    getProjectDetails(projectId),
+    getProjectMemberUserIds(projectId),
+  ]);
+  const recipients = [details?.owner?.id, ...memberIds].filter(Boolean);
+  emitProjectRenamed(projectId, project.name, recipients);
 
   return sendSuccess(res, { project }, 200);
 });
@@ -99,7 +119,25 @@ export const renameProject = asyncHandler(async (req, res) => {
 export const deleteProject = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
 
+  const [details, memberIds, fileRows, envRecord] = await Promise.all([
+    getProjectDetails(projectId),
+    getProjectMemberUserIds(projectId),
+    prisma.fileNode.findMany({
+      where: { projectId, type: 'file' },
+      select: { id: true },
+    }),
+    getProjectEnvironmentRecord(projectId),
+  ]);
+
   await deleteProjectRepo(projectId);
+
+  await cleanupProjectResources(projectId, {
+    fileIds: fileRows.map((f) => f.id),
+    imageTag: envRecord?.imageTag || null,
+  });
+
+  const recipients = [details?.owner?.id, ...memberIds].filter(Boolean);
+  emitProjectDeleted(projectId, details?.name, recipients);
 
   return res.status(204).send();
 });

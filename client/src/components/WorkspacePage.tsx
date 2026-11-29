@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Bug,
@@ -20,21 +21,32 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
+import { nodesApi } from '../api/nodes.api';
 import { ApiClientError } from '../api/errors';
-import type { ApiExecutionRecord } from '../api/types';
+import type { ApiExecutionFallback, ApiExecutionRecord } from '../api/types';
 import { featureFlags } from '../config/features';
 import { useActiveDebugSessionQuery, useBreakpointsQuery, useDebugMutations } from '../hooks/useDebugAndGit';
+import { useGitRepoQuery, useGitStatusQuery } from '../hooks/useDebugAndGit';
+import { queryKeys } from '../lib/queryClient';
 import { useRunFileMutation } from '../hooks/useExecutions';
 import { usePermissions } from '../hooks/usePermissions';
 import { useFileDetailQuery, useLanguagesQuery, useNodeMutations, useProjectTreeQuery } from '../hooks/useProjectNodes';
 import { useLeaveProjectMutation, useProjectDetailsQuery, useProjectsQuery, useRenameProjectMutation } from '../hooks/useProjects';
 import { useRealtimeWorkspace } from '../hooks/useRealtimeWorkspace';
+import {
+  isStaleFileHydration,
+  resolveCurrentDocumentContent,
+  resolveSaveCompletion,
+  shouldAcceptSaveFailure,
+} from '../realtime/documentCoordinator';
 import { getInitials, useAuth } from '../state/authStore';
 import { useUiStore } from '../state/uiStore';
 import type { FileNode, Project, SupportedLanguage } from '../types/devsync';
-import { getNodeBreadcrumb, getSortedChildren } from '../utils/fileTree';
+import { getNodeBreadcrumb, getNodePath, getSortedChildren } from '../utils/fileTree';
+import { extractHtmlAssetRefs } from '../utils/htmlPreview';
 import { detectPlatform, matchWorkspaceShortcut } from '../utils/shortcuts';
 import { BrandLogo } from './BrandMark';
+import { AccountSettingsDialog } from './AccountSettingsDialog';
 import { CollaboratorsDialog } from './CollaboratorsDialog';
 import { CommandPalette } from './CommandPalette';
 import { ExecutionPanel, type WorkspaceBottomTab } from './ExecutionPanel';
@@ -54,9 +66,18 @@ type SideRailPanel = 'explorer' | 'git' | 'debug' | 'env' | 'ai';
 export function WorkspacePage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { user, logout } = useAuth();
   const { pushToast, commandPaletteOpen, setCommandPaletteOpen } = useUiStore();
 
+  const initialDeepLinkRef = useRef({
+    fileId: searchParams.get('file'),
+    panel: searchParams.get('panel') || location.hash.replace('#', ''),
+    tab: searchParams.get('tab') || (location.hash === '#history' ? 'history' : ''),
+  });
+
+  const qc = useQueryClient();
   const projectQuery = useProjectDetailsQuery(projectId);
   const treeQuery = useProjectTreeQuery(projectId);
   const languagesQuery = useLanguagesQuery();
@@ -66,25 +87,41 @@ export function WorkspacePage() {
   const nodeMutations = useNodeMutations(projectId);
   const runFileMutation = useRunFileMutation(projectId);
 
-  const [activeSidePanel, setActiveSidePanel] = useState<SideRailPanel>('explorer');
+  const [activeSidePanel, setActiveSidePanel] = useState<SideRailPanel>(() => {
+    const p = initialDeepLinkRef.current.panel;
+    return p === 'git' || p === 'debug' || p === 'env' || p === 'ai' ? p : 'explorer';
+  });
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
-  const [bottomTab, setBottomTab] = useState<WorkspaceBottomTab>('output');
+  const [bottomTab, setBottomTab] = useState<WorkspaceBottomTab>(() => {
+    const t = initialDeepLinkRef.current.tab;
+    return t === 'history' || t === 'terminal' ? t : 'output';
+  });
   const [bottomPanelVisible, setBottomPanelVisible] = useState(true);
   const [openTabIds, setOpenTabIds] = useState<string[]>([]);
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [loadedContents, setLoadedContents] = useState<Record<string, string>>({});
   const [saveStates, setSaveStates] = useState<Record<string, FileSaveState>>({});
+  const [yjsManagedDocIds, setYjsManagedDocIds] = useState<string[]>([]);
   const [stdin, setStdin] = useState('');
   const [latestExecution, setLatestExecution] = useState<ApiExecutionRecord | null>(null);
+  const [latestFallback, setLatestFallback] = useState<ApiExecutionFallback | null>(null);
+  const [remoteRunner, setRemoteRunner] = useState<{ userName: string; fileName: string } | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
+  const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
   const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
   const [accessRevoked, setAccessRevoked] = useState(false);
   const [inlineSuggestionsEnabled, setInlineSuggestionsEnabled] = useState(() =>
     Boolean((user?.preferences as { aiSuggestions?: boolean } | undefined)?.aiSuggestions ?? true)
   );
+
+  useEffect(() => {
+    setInlineSuggestionsEnabled(
+      Boolean((user?.preferences as { aiSuggestions?: boolean } | undefined)?.aiSuggestions ?? true)
+    );
+  }, [user?.preferences]);
 
   const [explorerFocused, setExplorerFocused] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -95,10 +132,36 @@ export function WorkspacePage() {
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
+  const [editorSelection, setEditorSelection] = useState<{
+    fileId: string;
+    startLine: number;
+    endLine: number;
+    text: string;
+  } | null>(null);
+  const editorActionsRef = useRef<{
+    applyContent: (fileId: string, nextContent: string) => boolean;
+    insertAtCursor: (fileId: string, text: string) => boolean;
+    undo: (fileId: string) => boolean;
+    getCurrentLine: () => number | null;
+  } | null>(null);
+  const [compactViewportNoticeDismissed] = useState(false);
+  void compactViewportNoticeDismissed;
 
   const saveTimersRef = useRef<Record<string, number>>({});
   const draftsRef = useRef(drafts);
   draftsRef.current = drafts;
+  const loadedContentsRef = useRef(loadedContents);
+  loadedContentsRef.current = loadedContents;
+  const saveStatesRef = useRef(saveStates);
+  saveStatesRef.current = saveStates;
+  const docRevRef = useRef<Record<string, number>>({});
+  const savedRevRef = useRef<Record<string, number>>({});
+  const saveSeqRef = useRef<Record<string, number>>({});
+  const clientSessionIdRef = useRef(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `sess-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  );
 
   const activeFileDetailQuery = useFileDetailQuery(projectId, activeFileId);
   const breakpointsQuery = useBreakpointsQuery(projectId, activeFileId, featureFlags.debug);
@@ -111,10 +174,16 @@ export function WorkspacePage() {
     setDrafts({});
     setLoadedContents({});
     setSaveStates({});
+    setYjsManagedDocIds([]);
     setLatestExecution(null);
+    setLatestFallback(null);
+    setRemoteRunner(null);
     setStdin('');
     setSelectedNodeId(null);
     setEditingTitle(false);
+    docRevRef.current = {};
+    savedRevRef.current = {};
+    saveSeqRef.current = {};
     Object.values(saveTimersRef.current).forEach((id) => window.clearTimeout(id));
     saveTimersRef.current = {};
   }, [projectId]);
@@ -134,8 +203,13 @@ export function WorkspacePage() {
 
   useEffect(() => {
     if (openTabIds.length === 0 && treeNodes.length > 0 && !activeFileId) {
+      const deepFileId = searchParams.get('file');
+      const requestedFile = deepFileId
+        ? treeNodes.find((n) => n.id === deepFileId && n.type === 'file')
+        : null;
       const sortedRoot = getSortedChildren(treeNodes, null);
       const firstFile =
+        requestedFile ??
         sortedRoot.find((n) => n.type === 'file') ??
         treeNodes.find((n) => n.type === 'file');
       if (firstFile) {
@@ -143,7 +217,32 @@ export function WorkspacePage() {
         setActiveFileId(firstFile.id);
       }
     }
-  }, [treeNodes, openTabIds.length, activeFileId]);
+  }, [treeNodes, openTabIds.length, activeFileId, searchParams]);
+
+  // Respond cleanly to URL deep-link hash/query changes (#history, ?file=...)
+  useEffect(() => {
+    const deepFile = searchParams.get('file');
+    if (deepFile && treeNodes.some((n) => n.id === deepFile && n.type === 'file')) {
+      setOpenTabIds((prev) => (prev.includes(deepFile) ? prev : [...prev, deepFile]));
+      setActiveFileId((prev) => (prev === deepFile ? prev : deepFile));
+    }
+    if (location.hash === '#history' || searchParams.get('tab') === 'history') {
+      setBottomPanelVisible(true);
+      setBottomTab('history');
+    } else if (location.hash === '#terminal' || searchParams.get('tab') === 'terminal') {
+      setBottomPanelVisible(true);
+      setBottomTab('terminal');
+    }
+  }, [location.hash, searchParams, treeNodes]);
+
+  // Sync active file into ?file= deep link without spamming history stack
+  useEffect(() => {
+    if (!activeFileId) return;
+    if (searchParams.get('file') === activeFileId) return;
+    const next = new URLSearchParams(searchParams);
+    next.set('file', activeFileId);
+    setSearchParams(next, { replace: true });
+  }, [activeFileId, searchParams, setSearchParams]);
 
   useEffect(() => {
     if (!treeQuery.data?.nodes) return;
@@ -160,42 +259,161 @@ export function WorkspacePage() {
     });
   }, [treeQuery.data?.nodes, activeFileId]);
 
-  useEffect(() => {
-    const file = activeFileDetailQuery.data?.file;
-    if (!file) return;
-    setLoadedContents((prev) => ({
-      ...prev,
-      [file.id]: file.content,
-    }));
-  }, [activeFileDetailQuery.data?.file]);
-
   const role = projectQuery.data?.myRole ?? 'viewer';
   const perms = usePermissions(role);
+  const permsRef = useRef(perms);
+  permsRef.current = perms;
   const projectName = projectQuery.data?.project.name ?? '';
   const languages = languagesQuery.data?.languages ?? [];
+
+  const gitRepoQuery = useGitRepoQuery(projectId, Boolean(projectQuery.data) && !accessRevoked);
+  const gitInitialized = Boolean(gitRepoQuery.data?.initialized);
+  const gitStatusQuery = useGitStatusQuery(projectId, gitInitialized);
+  const gitInitializedRef = useRef(gitInitialized);
+  gitInitializedRef.current = gitInitialized;
 
   const realtime = useRealtimeWorkspace({
     projectId,
     activeFileId,
     enabled: Boolean(projectQuery.data) && !accessRevoked,
+    canEditCode: perms.canEditCode,
     onRoleChanged: (nextRole) => {
       pushToast(`Workspace role updated to ${nextRole}`, 'info');
     },
     onAccessRevoked: () => {
       setAccessRevoked(true);
     },
+    onFileDeleted: (deletedFileId) => {
+      const timer = saveTimersRef.current[deletedFileId];
+      if (timer) {
+        window.clearTimeout(timer);
+        delete saveTimersRef.current[deletedFileId];
+      }
+      setYjsManagedDocIds((prev) => prev.filter((id) => id !== deletedFileId));
+      setDrafts((prev) => {
+        if (!(deletedFileId in prev)) return prev;
+        const next = { ...prev };
+        delete next[deletedFileId];
+        return next;
+      });
+      setLoadedContents((prev) => {
+        if (!(deletedFileId in prev)) return prev;
+        const next = { ...prev };
+        delete next[deletedFileId];
+        return next;
+      });
+      setSaveStates((prev) => {
+        if (!(deletedFileId in prev)) return prev;
+        const next = { ...prev };
+        delete next[deletedFileId];
+        return next;
+      });
+      setOpenTabIds((prev) => {
+        const next = prev.filter((id) => id !== deletedFileId);
+        if (activeFileId === deletedFileId) {
+          setActiveFileId(next[0] ?? null);
+        }
+        return next;
+      });
+      pushToast('An open file was deleted', 'info');
+    },
+    onYjsContentChange: (fid, content, origin) => {
+      if (origin === 'sync') {
+        const currentRev = docRevRef.current[fid] ?? 0;
+        const savedRev = savedRevRef.current[fid] ?? 0;
+        if (currentRev === savedRev) {
+          setLoadedContents((prev) => ({ ...prev, [fid]: content }));
+          setDrafts((prev) => ({ ...prev, [fid]: content }));
+          setSaveStates((prev) => ({ ...prev, [fid]: 'saved' }));
+        } else {
+          docRevRef.current[fid] = currentRev + 1;
+          setDrafts((prev) => ({ ...prev, [fid]: content }));
+          setSaveStates((prev) => ({ ...prev, [fid]: 'dirty' }));
+        }
+        return;
+      }
+
+      if (origin === 'remote') {
+        docRevRef.current[fid] = (docRevRef.current[fid] ?? 0) + 1;
+        setDrafts((prev) => ({ ...prev, [fid]: content }));
+        setSaveStates((prev) => ({
+          ...prev,
+          [fid]: prev[fid] === 'error' ? 'saving' : prev[fid] ?? 'saving',
+        }));
+        return;
+      }
+
+      // Local edit (typing or AI apply) inside Y.Doc
+      docRevRef.current[fid] = (docRevRef.current[fid] ?? 0) + 1;
+      setDrafts((prev) => ({ ...prev, [fid]: content }));
+      setSaveStates((prev) => ({ ...prev, [fid]: 'dirty' }));
+      if (!navigator.onLine) {
+        realtime.recordOfflineEdit();
+      }
+    },
+    onFileSaved: ({ fileId: fid }) => {
+      const liveText = realtime.yjsManager.getContent(fid);
+      if (liveText !== null) {
+        setLoadedContents((prev) => ({ ...prev, [fid]: liveText }));
+      }
+      savedRevRef.current[fid] = docRevRef.current[fid] ?? 0;
+      setSaveStates((prev) => ({ ...prev, [fid]: 'saved' }));
+      realtime.clearOfflineEdits();
+      if (gitInitializedRef.current) {
+        void qc.invalidateQueries({ queryKey: queryKeys.gitStatus(projectId) });
+      }
+    },
+    onProjectRenamed: (nextName) => {
+      pushToast(`Project renamed to "${nextName}"`, 'info');
+    },
+    onProjectDeleted: () => {
+      pushToast('This project was deleted', 'info');
+      navigate('/dashboard', { replace: true });
+    },
+    onExecutionStarted: (payload) => {
+      if (payload.userId !== user?.id) {
+        const who = payload.userName || 'Collaborator';
+        const what = payload.fileName || 'a file';
+        setRemoteRunner({ userName: who, fileName: what });
+        pushToast(`${who} is running ${what}…`, 'info');
+      }
+    },
+    onExecutionFinished: (payload) => {
+      setRemoteRunner(null);
+      if (payload?.execution) {
+        setLatestExecution(payload.execution);
+        setLatestFallback(payload.fallback ?? null);
+      }
+    },
   });
 
+  useEffect(() => {
+    const file = activeFileDetailQuery.data?.file;
+    if (!file) return;
+    const isStale = isStaleFileHydration({
+      hasActiveYjsDoc: Boolean(realtime.yjsManager.getDocIfLoaded(file.id)),
+      saveState: saveStatesRef.current[file.id],
+      hasLocalDraft: draftsRef.current[file.id] !== undefined,
+    });
+    if (isStale) return;
+    setLoadedContents((prev) => ({
+      ...prev,
+      [file.id]: file.content,
+    }));
+  }, [activeFileDetailQuery.data?.file, realtime.yjsManager]);
+
   const yjsManagedFileIds = useMemo(() => {
-    if (realtime.connectionState !== 'connected' || !activeFileId) {
-      return new Set<string>();
+    const set = new Set<string>(yjsManagedDocIds);
+    if (realtime.connectionState === 'connected' && activeFileId) {
+      set.add(activeFileId);
     }
-    return new Set<string>([activeFileId]);
-  }, [realtime.connectionState, activeFileId]);
+    return set;
+  }, [yjsManagedDocIds, realtime.connectionState, activeFileId]);
 
   const handleModelAttached = useCallback(
     ({ editor, model, fileId }: MonacoModelBindingContext) => {
-      if (realtime.connectionState !== 'connected' || !user) {
+      const hasDoc = Boolean(realtime.yjsManager.getDocIfLoaded(fileId));
+      if ((realtime.connectionState !== 'connected' && !hasDoc) || !user) {
         return;
       }
       const socket = realtime.socketRef.current;
@@ -203,17 +421,26 @@ export function WorkspacePage() {
         fileId,
         { id: user.id, name: user.name, color: user.avatarColor },
         (fid, update) => {
-          socket?.emit('yjs:update', { projectId, fileId: fid, update });
+          if (socket?.connected && permsRef.current.canEditCode) {
+            socket.emit('yjs:update', { projectId, fileId: fid, update: Array.from(update) });
+          } else if (!socket?.connected && permsRef.current.canEditCode) {
+            realtime.recordOfflineEdit();
+          }
         },
         (fid, awarenessUpdate) => {
-          socket?.emit('yjs:awareness', { projectId, fileId: fid, update: awarenessUpdate });
+          if (socket?.connected) {
+            socket.emit('awareness:update', {
+              projectId,
+              fileId: fid,
+              update: Array.from(awarenessUpdate),
+            });
+          }
         }
       );
-      const initial = draftsRef.current[fileId] ?? loadedContents[fileId] ?? model.getValue();
-      realtime.yjsManager.seedInitialContent(fileId, initial);
+      setYjsManagedDocIds((prev) => (prev.includes(fileId) ? prev : [...prev, fileId]));
       return realtime.yjsManager.attachMonaco(fileId, editor, model);
     },
-    [loadedContents, projectId, realtime.connectionState, realtime.socketRef, realtime.yjsManager, user]
+    [projectId, realtime, user]
   );
 
   const openFile = useCallback((fileId: string) => {
@@ -222,12 +449,32 @@ export function WorkspacePage() {
   }, []);
 
   const closeTab = useCallback(
-    (fileId: string) => {
+    (fileId: string, options?: { discard?: boolean }) => {
       const timer = saveTimersRef.current[fileId];
       if (timer) {
         window.clearTimeout(timer);
         delete saveTimersRef.current[fileId];
       }
+      realtime.yjsManager.destroyFile(fileId);
+      setYjsManagedDocIds((prev) => prev.filter((id) => id !== fileId));
+
+      if (options?.discard) {
+        delete docRevRef.current[fileId];
+        delete savedRevRef.current[fileId];
+        setDrafts((prev) => {
+          if (!(fileId in prev)) return prev;
+          const next = { ...prev };
+          delete next[fileId];
+          return next;
+        });
+        setSaveStates((prev) => {
+          if (!(fileId in prev)) return prev;
+          const next = { ...prev };
+          delete next[fileId];
+          return next;
+        });
+      }
+
       setOpenTabIds((prev) => {
         const idx = prev.indexOf(fileId);
         const next = prev.filter((id) => id !== fileId);
@@ -237,14 +484,18 @@ export function WorkspacePage() {
         return next;
       });
     },
-    [activeFileId]
+    [activeFileId, realtime.yjsManager]
   );
 
   const saveFileNow = useCallback(
     async (fileId: string) => {
       if (!perms.canEditCode) return;
-      const content = draftsRef.current[fileId];
-      if (content === undefined) return;
+      const content = resolveCurrentDocumentContent({
+        fileId,
+        yjsContent: realtime.yjsManager.getContent(fileId),
+        drafts: draftsRef.current,
+        loadedContents: loadedContentsRef.current,
+      });
 
       const timer = saveTimersRef.current[fileId];
       if (timer) {
@@ -252,13 +503,39 @@ export function WorkspacePage() {
         delete saveTimersRef.current[fileId];
       }
 
+      const seq = (saveSeqRef.current[fileId] ?? 0) + 1;
+      saveSeqRef.current[fileId] = seq;
+      const snapshotDocRev = docRevRef.current[fileId] ?? 0;
+
       setSaveStates((prev) => ({ ...prev, [fileId]: 'saving' }));
       try {
-        await nodeMutations.updateContent.mutateAsync({ fileId, content });
+        await nodeMutations.updateContent.mutateAsync({
+          fileId,
+          content,
+          clientSeq: seq,
+          clientSessionId: clientSessionIdRef.current,
+        });
+        const completion = resolveSaveCompletion({
+          saveSeq: seq,
+          latestSaveSeq: saveSeqRef.current[fileId] ?? seq,
+          snapshotDocRev,
+          currentDocRev: docRevRef.current[fileId] ?? snapshotDocRev,
+        });
+        if (!completion.accept) return;
+
         setLoadedContents((prev) => ({ ...prev, [fileId]: content }));
-        setSaveStates((prev) => ({ ...prev, [fileId]: 'saved' }));
-        realtime.clearOfflineEdits();
+        if (completion.nextSaveState === 'saved') {
+          savedRevRef.current[fileId] = snapshotDocRev;
+          realtime.clearOfflineEdits();
+        }
+        setSaveStates((prev) => ({ ...prev, [fileId]: completion.nextSaveState! }));
+        if (gitInitializedRef.current) {
+          void qc.invalidateQueries({ queryKey: queryKeys.gitStatus(projectId) });
+        }
       } catch (err) {
+        if (!shouldAcceptSaveFailure({ saveSeq: seq, latestSaveSeq: saveSeqRef.current[fileId] ?? seq })) {
+          return;
+        }
         setSaveStates((prev) => ({ ...prev, [fileId]: 'error' }));
         if (!navigator.onLine) {
           realtime.recordOfflineEdit();
@@ -273,6 +550,7 @@ export function WorkspacePage() {
   const handleContentEdit = useCallback(
     (fileId: string, nextContent: string) => {
       if (!perms.canEditCode) return;
+      docRevRef.current[fileId] = (docRevRef.current[fileId] ?? 0) + 1;
       setDrafts((prev) => ({ ...prev, [fileId]: nextContent }));
       setSaveStates((prev) => ({ ...prev, [fileId]: 'dirty' }));
       if (!navigator.onLine) {
@@ -327,7 +605,12 @@ export function WorkspacePage() {
 
     setBottomPanelVisible(true);
     setBottomTab('output');
-    const content = draftsRef.current[activeNode.id] ?? loadedContents[activeNode.id];
+    const content = resolveCurrentDocumentContent({
+      fileId: activeNode.id,
+      yjsContent: realtime.yjsManager.getContent(activeNode.id),
+      drafts: draftsRef.current,
+      loadedContents,
+    });
 
     try {
       const res = await runFileMutation.mutateAsync({
@@ -335,7 +618,9 @@ export function WorkspacePage() {
         stdin,
         content,
       });
+      setRemoteRunner(null);
       setLatestExecution(res.execution);
+      setLatestFallback(res.fallback ?? null);
       pushToast(
         res.execution.status === 'success'
           ? `Executed ${activeNode.name}`
@@ -343,6 +628,7 @@ export function WorkspacePage() {
         res.execution.status === 'success' ? 'success' : 'error'
       );
     } catch (err) {
+      setLatestFallback(null);
       const msg = err instanceof ApiClientError ? err.userMessage : 'Execution failed.';
       pushToast('Execution failed', 'error', msg);
     }
@@ -352,6 +638,7 @@ export function WorkspacePage() {
     loadedContents,
     perms,
     pushToast,
+    realtime.yjsManager,
     runFileMutation,
     stdin,
   ]);
@@ -385,6 +672,23 @@ export function WorkspacePage() {
       }
     },
     [activeBreakpointLines, debugMutations.replaceBreakpoints, perms, pushToast]
+  );
+
+  const handleUpdateBreakpoints = useCallback(
+    async (fileId: string, nextBreakpoints: Array<{ line: number; condition?: string | null; logMessage?: string | null; enabled?: boolean }>) => {
+      if (!perms.canDebug) return;
+      try {
+        await debugMutations.replaceBreakpoints.mutateAsync({
+          fileId,
+          breakpoints: nextBreakpoints,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof ApiClientError ? err.userMessage : 'Could not update breakpoints.';
+        pushToast('Breakpoint error', 'error', msg);
+      }
+    },
+    [debugMutations.replaceBreakpoints, perms, pushToast]
   );
 
   useEffect(() => {
@@ -452,20 +756,155 @@ export function WorkspacePage() {
           e.preventDefault();
           void handleRunActiveFile();
           break;
+        case 'panel-explorer':
+          e.preventDefault();
+          setSidebarOpen(true);
+          setActiveSidePanel('explorer');
+          break;
+        case 'panel-git':
+          e.preventDefault();
+          setSidebarOpen(true);
+          setActiveSidePanel('git');
+          break;
+        case 'panel-debug':
+          e.preventDefault();
+          setSidebarOpen(true);
+          setActiveSidePanel('debug');
+          break;
+        case 'panel-ai':
+          e.preventDefault();
+          setSidebarOpen(true);
+          setActiveSidePanel('ai');
+          break;
+        case 'toggle-history':
+          e.preventDefault();
+          setBottomPanelVisible((prev) => !prev || bottomTab !== 'history');
+          setBottomTab('history');
+          break;
+        case 'debug-toggle-breakpoint': {
+          e.preventDefault();
+          const line = editorActionsRef.current?.getCurrentLine();
+          if (activeFileId && line) {
+            void handleToggleBreakpoint(activeFileId, line);
+          }
+          break;
+        }
+        case 'debug-continue':
+        case 'debug-stop':
+        case 'debug-step-over':
+        case 'debug-step-into':
+        case 'debug-step-out': {
+          e.preventDefault();
+          const activeDbg = activeDebugQuery.data?.session;
+          const sock = realtime.socketRef.current;
+          if (action === 'debug-continue' && !activeDbg && activeFileId && perms.canDebug) {
+            setSidebarOpen(true);
+            setActiveSidePanel('debug');
+            void debugMutations.startSession
+              .mutateAsync({ fileId: activeFileId, breakpoints: activeBreakpointLines })
+              .catch(() => {});
+            break;
+          }
+          if (!activeDbg || !sock?.connected || !perms.canDebug) break;
+          if (action === 'debug-stop') {
+            void debugMutations.stopSession.mutateAsync(activeDbg.id).catch(() => {});
+            break;
+          }
+          const cmd =
+            action === 'debug-continue'
+              ? 'continue'
+              : action === 'debug-step-over'
+              ? 'next'
+              : action === 'debug-step-into'
+              ? 'stepIn'
+              : 'stepOut';
+          sock.emit('debug:request', { sessionId: activeDbg.id, command: cmd });
+          break;
+        }
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    activeBreakpointLines,
+    activeDebugQuery.data?.session,
     activeFileId,
+    bottomTab,
+    debugMutations.startSession,
+    debugMutations.stopSession,
     explorerFocused,
     handleRunActiveFile,
+    handleToggleBreakpoint,
+    perms.canDebug,
     perms.canEditCode,
     perms.canManageFiles,
+    realtime.socketRef,
     saveFileNow,
     setCommandPaletteOpen,
   ]);
+
+  const treePathToNodeId = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const node of treeNodes) {
+      if (node.type === 'file') {
+        map[getNodePath(treeNodes, node.id)] = node.id;
+      }
+    }
+    return map;
+  }, [treeNodes]);
+
+  const previewAssetFiles = useMemo(() => {
+    const out: Record<string, string | undefined> = {};
+    for (const [nodePath, fid] of Object.entries(treePathToNodeId)) {
+      const content = resolveCurrentDocumentContent({
+        fileId: fid,
+        yjsContent: realtime.yjsManager.getContent(fid),
+        drafts,
+        loadedContents,
+      });
+      if (drafts[fid] !== undefined || loadedContents[fid] !== undefined || realtime.yjsManager.getContent(fid) !== null) {
+        out[nodePath] = content;
+      }
+    }
+    return out;
+  }, [drafts, loadedContents, realtime.yjsManager, treePathToNodeId]);
+
+  useEffect(() => {
+    if (!projectId || !activeNode || activeNode.language !== 'html') return;
+    const htmlText = resolveCurrentDocumentContent({
+      fileId: activeNode.id,
+      yjsContent: realtime.yjsManager.getContent(activeNode.id),
+      drafts: draftsRef.current,
+      loadedContents: loadedContentsRef.current,
+    });
+    const activePath = getNodePath(treeNodes, activeNode.id);
+    const refs = extractHtmlAssetRefs(htmlText, activePath);
+    let cancelled = false;
+    for (const refPath of refs) {
+      const targetId = treePathToNodeId[refPath];
+      if (!targetId) continue;
+      if (
+        draftsRef.current[targetId] !== undefined ||
+        loadedContentsRef.current[targetId] !== undefined
+      ) {
+        continue;
+      }
+      void nodesApi
+        .getFile(projectId, targetId)
+        .then((res) => {
+          if (!cancelled && res?.file) {
+            setLoadedContents((prev) =>
+              prev[targetId] !== undefined ? prev : { ...prev, [targetId]: res.file.content }
+            );
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [activeNode, projectId, realtime.yjsManager, treeNodes, treePathToNodeId]);
 
   if (projectQuery.isLoading) {
     return (
@@ -522,8 +961,14 @@ export function WorkspacePage() {
       return {
         id: node.id,
         name: node.name,
+        path: getNodePath(treeNodes, node.id),
         language: node.language ?? 'text',
-        content: drafts[id] ?? loadedContents[id] ?? '',
+        content: resolveCurrentDocumentContent({
+          fileId: id,
+          yjsContent: realtime.yjsManager.getContent(id),
+          drafts,
+          loadedContents,
+        }),
         isLoading: isCurrent && !hasContent && activeFileDetailQuery.isLoading,
         loadError: loadErr,
       };
@@ -608,8 +1053,8 @@ export function WorkspacePage() {
   const activePaletteProject: Project = {
     id: projectId,
     name: projectName,
-    ownerId: projectQuery.data.owner.id,
-    ownerName: projectQuery.data.owner.name,
+    ownerId: projectQuery.data.owner?.id ?? '',
+    ownerName: projectQuery.data.owner?.name ?? 'Owner',
     currentUserRole: role,
     updatedAt: new Date().toISOString(),
     lastOpenedAt: new Date().toISOString(),
@@ -785,13 +1230,16 @@ export function WorkspacePage() {
                 <WifiOff className="w-3 h-3" strokeWidth={1.75} />
                 <span>Offline</span>
               </>
-            ) : realtime.connectionState === 'reconnecting' ? (
+            ) : realtime.connectionState === 'reconnecting' ||
+              realtime.connectionState === 'connecting' ? (
               <>
                 <RefreshCw className="w-3 h-3 animate-spin" strokeWidth={1.75} />
-                <span>Reconnecting…</span>
+                <span>
+                  {realtime.connectionState === 'connecting' ? 'Connecting…' : 'Reconnecting…'}
+                </span>
               </>
             ) : (
-              <span className="hidden sm:inline">REST Sync</span>
+              <span className="hidden sm:inline">Disconnected</span>
             )}
           </StatusChip>
 
@@ -854,8 +1302,21 @@ export function WorkspacePage() {
               <span className="hidden sm:inline">Leave</span>
             </GlassButton>
           )}
+
+          {user && (
+            <button
+              type="button"
+              onClick={() => setAccountSettingsOpen(true)}
+              aria-label="Account settings"
+              title={`Account settings (${user.name})`}
+              className="w-7 h-7 rounded-full border border-white/[0.16] flex items-center justify-center text-[10px] font-mono font-semibold text-white hover:ring-2 hover:ring-[var(--accent-primary)] transition-mechanical cursor-pointer shrink-0"
+              style={{ backgroundColor: user.avatarColor || 'var(--surface-hover)' }}
+            >
+              {getInitials(user.name)}
+            </button>
+          )}
         </div>
-      </header>
+        </header>
 
       {/* Main IDE Body */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
@@ -904,6 +1365,7 @@ export function WorkspacePage() {
             activeFileId={activeFileId}
             canManageFiles={perms.canManageFiles}
             isLoading={treeQuery.isLoading}
+            gitStatusMap={gitStatusQuery.data?.fileStatuses}
             onSelectFile={openFile}
             onCreateFolder={async (name, parentId) => {
               try {
@@ -984,8 +1446,7 @@ export function WorkspacePage() {
                 const res = await nodeMutations.deleteNode.mutateAsync(nodeId);
                 realtime.markLocalTreeMutation('node:deleted', nodeId);
                 for (const deletedId of res.deletedIds) {
-                  realtime.yjsManager.destroyFile(deletedId);
-                  closeTab(deletedId);
+                  closeTab(deletedId, { discard: true });
                 }
                 pushToast('Deleted item', 'info');
               } catch (err) {
@@ -1023,24 +1484,31 @@ export function WorkspacePage() {
                     }
                   : null
               }
-              breakpoints={activeBreakpointLines}
+              breakpoints={breakpointsQuery.data?.breakpoints ?? []}
               onToggleBreakpoint={(line) => {
                 if (activeFileId) void handleToggleBreakpoint(activeFileId, line);
               }}
+              onUpdateBreakpoints={(next) => {
+                if (activeFileId) return handleUpdateBreakpoints(activeFileId, next);
+              }}
               permissions={perms}
+              socket={realtime.socketRef.current}
+              socketConnected={realtime.connectionState === 'connected'}
             />
           </aside>
         )}
 
         {sidebarOpen && activeSidePanel === 'env' && (
           <aside className="w-[272px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden">
-            <EnvironmentPanel nodes={treeNodes} permissions={perms} />
+            <EnvironmentPanel projectId={projectId} nodes={treeNodes} permissions={perms} />
           </aside>
         )}
 
         {sidebarOpen && activeSidePanel === 'ai' && (
           <aside className="w-[300px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden">
             <AiAssistantPanel
+              projectId={projectId}
+              aiEnabled={projectQuery.data?.settings?.aiEnabled ?? true}
               activeFile={
                 activeEditorFile
                   ? {
@@ -1051,13 +1519,55 @@ export function WorkspacePage() {
                     }
                   : null
               }
+              activeSelection={editorSelection}
               latestExecution={latestExecution}
               permissions={perms}
               inlineSuggestionsEnabled={inlineSuggestionsEnabled}
               onToggleInlineSuggestions={setInlineSuggestionsEnabled}
               onApplyCodeToActiveFile={(fileId, nextContent) => {
-                handleContentEdit(fileId, nextContent);
+                const appliedViaMonaco = editorActionsRef.current?.applyContent(fileId, nextContent);
+                if (!appliedViaMonaco) {
+                  if (realtime.yjsManager.getDocIfLoaded(fileId)) {
+                    realtime.yjsManager.replaceContent(fileId, nextContent, 'ai-apply');
+                  } else {
+                    handleContentEdit(fileId, nextContent);
+                  }
+                }
                 void saveFileNow(fileId);
+              }}
+              onInsertCodeAtCursor={(fileId, text) => {
+                const insertedViaMonaco = editorActionsRef.current?.insertAtCursor(fileId, text);
+                if (!insertedViaMonaco) {
+                  const base = draftsRef.current[fileId] ?? loadedContentsRef.current[fileId] ?? '';
+                  const combined = base ? `${base}\n${text}` : text;
+                  if (realtime.yjsManager.getDocIfLoaded(fileId)) {
+                    realtime.yjsManager.replaceContent(fileId, combined, 'ai-insert');
+                  } else {
+                    handleContentEdit(fileId, combined);
+                  }
+                }
+                void saveFileNow(fileId);
+              }}
+              onCreateFileFromAi={async (name, language, content) => {
+                try {
+                  const created = await nodeMutations.createFile.mutateAsync({
+                    name,
+                    language,
+                    parentId: null,
+                  });
+                  realtime.markLocalTreeMutation('node:created', created.node.id);
+                  await nodeMutations.updateContent.mutateAsync({
+                    fileId: created.node.id,
+                    content,
+                  });
+                  setLoadedContents((prev) => ({ ...prev, [created.node.id]: content }));
+                  openFile(created.node.id);
+                  pushToast(`Created ${created.node.name}`, 'success');
+                } catch (err) {
+                  const msg =
+                    err instanceof ApiClientError ? err.userMessage : 'Could not create file.';
+                  pushToast('File creation failed', 'error', msg);
+                }
               }}
             />
           </aside>
@@ -1066,6 +1576,13 @@ export function WorkspacePage() {
         {/* Editor + Bottom Execution & Xterm Panel */}
         <div className="flex-1 min-w-0 min-h-0 flex flex-col">
           <MonacoCodeEditor
+            projectId={projectId}
+            aiProjectEnabled={projectQuery.data?.settings?.aiEnabled ?? true}
+            suggestionDelayMs={
+              Number(
+                (user?.preferences as { suggestionDelayMs?: number } | undefined)?.suggestionDelayMs
+              ) || 400
+            }
             openFiles={openEditorFiles}
             activeFile={activeEditorFile}
             languages={languages}
@@ -1074,8 +1591,13 @@ export function WorkspacePage() {
             onSelectTab={setActiveFileId}
             onCloseTab={closeTab}
             onChangeContent={handleContentEdit}
-            onSaveFile={(fileId) => void saveFileNow(fileId)}
+            onSaveFile={(fileId) => saveFileNow(fileId)}
             onModelAttached={handleModelAttached}
+            onSelectionChange={setEditorSelection}
+            onRegisterEditorActions={(acts) => {
+              editorActionsRef.current = acts;
+            }}
+            previewAssetFiles={previewAssetFiles}
             onGutterMouseDown={(fileId, line) => void handleToggleBreakpoint(fileId, line)}
             breakpoints={activeBreakpointLines}
             activeDebugLine={
@@ -1099,7 +1621,7 @@ export function WorkspacePage() {
             }}
           />
 
-          {bottomPanelVisible && (
+          <div className={bottomPanelVisible ? 'contents' : 'hidden'} aria-hidden={!bottomPanelVisible}>
             <ExecutionPanel
               projectId={projectId}
               nodes={treeNodes}
@@ -1116,6 +1638,8 @@ export function WorkspacePage() {
               activeTab={bottomTab}
               onTabChange={setBottomTab}
               latestExecution={latestExecution}
+              latestFallback={latestFallback}
+              remoteRunner={remoteRunner}
               isRunning={runFileMutation.isPending}
               stdin={stdin}
               onStdinChange={setStdin}
@@ -1124,15 +1648,14 @@ export function WorkspacePage() {
                 <XtermTerminalPanel
                   projectId={projectId}
                   projectName={projectName}
-                  nodes={treeNodes}
-                  userName={user?.name ?? 'Developer'}
                   permissions={perms}
                   socket={realtime.socketRef.current}
                   socketConnected={realtime.connectionState === 'connected'}
+                  isVisible={bottomPanelVisible && bottomTab === 'terminal'}
                 />
               }
             />
-          )}
+          </div>
         </div>
       </div>
 
@@ -1193,6 +1716,25 @@ export function WorkspacePage() {
         onNewFolder={() => setCreateFolderTrigger((n) => n + 1)}
         onOpenShare={perms.canShareProject ? () => setShareOpen(true) : undefined}
         onBackToDashboard={() => navigate('/dashboard')}
+      />
+
+      <AccountSettingsDialog
+        open={accountSettingsOpen}
+        onClose={() => setAccountSettingsOpen(false)}
+        onSignOut={() => {
+          void logout().then((res) => {
+            if (res.serverRevoked) {
+              pushToast('Signed out', 'info');
+            } else {
+              pushToast(
+                'Signed out locally',
+                'error',
+                res.error || 'Server session revocation failed; retry when online.'
+              );
+            }
+            navigate('/', { replace: true });
+          });
+        }}
       />
     </div>
   );

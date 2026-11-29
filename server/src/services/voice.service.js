@@ -17,28 +17,32 @@ export const voiceRooms = new Map();
  * Blueprint Section 7.11 & Page 34
  */
 export function getIceServersConfig({ userId }) {
-  const ttl = env.TURN_CREDENTIAL_TTL_SEC || 3600;
+  const ttl = parseInt(process.env.TURN_CREDENTIAL_TTL_SEC, 10) || env.TURN_CREDENTIAL_TTL_SEC || 3600;
   const expiryUnix = Math.floor(Date.now() / 1000) + ttl;
   const username = `${expiryUnix}:${userId}`;
+  const turnSecret = process.env.TURN_SECRET || env.TURN_SECRET;
 
   // Generate HMAC-SHA1 credential according to coturn REST API scheme
   const credential = crypto
-    .createHmac('sha1', env.TURN_SECRET)
+    .createHmac('sha1', turnSecret)
     .update(username)
     .digest('base64');
 
   // Format STUN urls
-  const stunUrls = (env.STUN_URLS || 'stun:stun.l.google.com:19302')
+  const stunUrls = (process.env.STUN_URLS || env.STUN_URLS || 'stun:stun.l.google.com:19302')
     .split(',')
     .map((u) => u.trim())
     .filter(Boolean);
 
   // Format TURN urls with udp & tcp transports
-  const turnBase = env.TURN_URL || 'turn:turn.example.com:3478';
+  const turnBase = process.env.TURN_URL || env.TURN_URL || 'turn:turn.example.com:3478';
   const turnUrls = [
     `${turnBase}${turnBase.includes('?') ? '&' : '?'}transport=udp`,
     `${turnBase}${turnBase.includes('?') ? '&' : '?'}transport=tcp`,
   ];
+  const turnConfigured = Boolean(
+    turnBase && !turnBase.includes('turn.example.com') && turnSecret
+  );
 
   return {
     iceServers: [
@@ -50,7 +54,8 @@ export function getIceServersConfig({ userId }) {
       },
     ],
     ttl,
-    maxParticipants: env.VOICE_MAX_PARTICIPANTS || 8,
+    maxParticipants: parseInt(process.env.VOICE_MAX_PARTICIPANTS, 10) || env.VOICE_MAX_PARTICIPANTS || 8,
+    turnConfigured,
   };
 }
 

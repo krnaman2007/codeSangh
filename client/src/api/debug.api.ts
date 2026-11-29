@@ -3,6 +3,8 @@ import { apiClient } from './client';
 export interface DebugBreakpoint {
   line: number;
   condition?: string | null;
+  logMessage?: string | null;
+  enabled?: boolean;
   verified?: boolean;
 }
 
@@ -10,8 +12,21 @@ export interface DebugStackFrame {
   id: number;
   name: string;
   file: string;
+  path?: string;
   line: number;
   column: number;
+}
+
+export interface DebugScopeInfo {
+  name: string;
+  variablesReference: number;
+  expensive?: boolean;
+}
+
+export interface DebugParticipant {
+  userId: string;
+  name: string;
+  role: 'owner' | 'editor' | 'viewer';
 }
 
 export interface ApiDebugSession {
@@ -21,11 +36,17 @@ export interface ApiDebugSession {
   startedById: string;
   language: string;
   debugAdapter: string;
-  status: 'active' | 'stopped';
+  adapter?: string;
+  status: 'starting' | 'running' | 'paused' | 'ended' | 'failed' | 'active' | 'stopped';
   breakpoints: DebugBreakpoint[];
-  currentLine: number;
+  currentLine: number | null;
   variables: Record<string, unknown>;
+  scopes?: DebugScopeInfo[];
   callStack: DebugStackFrame[];
+  watchExpressions?: string[];
+  watchResults?: Record<string, string>;
+  outputTail?: string;
+  staleCode?: boolean;
   startedAt: string;
   startedBy?: {
     id: string;
@@ -44,7 +65,7 @@ export const debugApi = {
   startSession: (
     projectId: string,
     fileId: string,
-    breakpoints: Array<number | { line: number; condition?: string }> = []
+    breakpoints: Array<number | DebugBreakpoint> = []
   ) =>
     apiClient.post<{ session: ApiDebugSession }>(
       `/projects/${projectId}/files/${fileId}/debug`,
@@ -69,7 +90,7 @@ export const debugApi = {
   replaceBreakpoints: (
     projectId: string,
     fileId: string,
-    breakpoints: Array<number | { line: number; condition?: string }>
+    breakpoints: Array<number | DebugBreakpoint>
   ) =>
     apiClient.put<{ breakpoints: DebugBreakpoint[] }>(
       `/projects/${projectId}/files/${fileId}/breakpoints`,

@@ -1,5 +1,6 @@
 import ApiError from '../utils/ApiError.js';
 import env from '../config/env.js';
+import { logError } from '../utils/logger.js';
 
 /**
  * Central Error Handler Middleware (Blueprint Section 7.1, 7.13 & Page 14 Error mapping)
@@ -12,10 +13,18 @@ export function errorHandler(err, req, res, next) {
 
   // Prisma Error Mappings (Section 5.7 & Page 14)
   if (err.code === 'P2002') {
-    // Unique constraint violation (e.g. users.email)
     statusCode = 409;
     const target = err.meta?.target;
-    if (Array.isArray(target) && target.includes('email')) {
+    const targetStr = Array.isArray(target) ? target.join(',') : String(target || '');
+    const rawMsg = String(err.message || '');
+
+    if (targetStr.includes('debug_one_active_idx') || rawMsg.includes('debug_one_active_idx')) {
+      code = 'DEBUG_SESSION_ACTIVE';
+      message = 'A debug session is already active for this project';
+    } else if (
+      (Array.isArray(target) && target.includes('email')) ||
+      targetStr.includes('email')
+    ) {
       code = 'EMAIL_TAKEN';
       message = 'An account with this email already exists';
     } else {
@@ -37,7 +46,11 @@ export function errorHandler(err, req, res, next) {
   }
 
   if (statusCode === 500) {
-    console.error('[Unhandled Server Error]', err);
+    logError('unhandled_server_error', err, {
+      requestId: req?.requestId || null,
+      method: req?.method,
+      path: req?.path,
+    });
     if (env.NODE_ENV === 'production') {
       message = 'Internal server error';
     }
@@ -45,6 +58,7 @@ export function errorHandler(err, req, res, next) {
 
   res.status(statusCode).json({
     success: false,
+    ...(req?.requestId ? { requestId: req.requestId } : {}),
     error: {
       code,
       message,

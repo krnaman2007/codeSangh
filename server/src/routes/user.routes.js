@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { updateMe, changePassword, searchUsers } from '../controllers/user.controller.js';
 import validate from '../middleware/validate.js';
 import authenticate from '../middleware/auth.js';
+import { userSearchRateLimiter } from '../middleware/rateLimiter.js';
 import {
   updateMeSchema,
   changePasswordSchema,
@@ -16,7 +17,7 @@ router.patch('/me', authenticate, validate(updateMeSchema), updateMe);
 // Endpoint #9: PATCH /api/v1/users/me/password (Logged in)
 router.patch('/me/password', authenticate, validate(changePasswordSchema), changePassword);
 
-// Endpoint #10: GET /api/v1/users/search?q=...&projectId=... (Owner)
-router.get('/search', authenticate, validate(searchUsersSchema), searchUsers);
+// Endpoint #10: GET /api/v1/users/search?q=...&projectId=... (Owner, 30/min)
+router.get('/search', authenticate, userSearchRateLimiter, validate(searchUsersSchema), searchUsers);
 
 export default router;

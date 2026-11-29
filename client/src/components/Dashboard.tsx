@@ -54,6 +54,7 @@ interface DashboardProps {
   onDeleteProject: (projectId: string) => Promise<{ error?: string }> | { error?: string };
   onLeaveProject?: (projectId: string) => Promise<{ error?: string }> | { error?: string };
   onSignOut: () => void;
+  onOpenAccountSettings?: () => void;
   onOpenCommandPalette?: () => void;
 }
 
@@ -82,6 +83,7 @@ export function Dashboard({
   onDeleteProject,
   onLeaveProject,
   onSignOut,
+  onOpenAccountSettings,
   onOpenCommandPalette,
 }: DashboardProps) {
   const [filter, setFilter] = useState<ProjectTabFilter>('all');
@@ -196,6 +198,7 @@ export function Dashboard({
           onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
           counts={counts}
           onSignOut={onSignOut}
+          onOpenAccountSettings={onOpenAccountSettings}
           onOpenCommandPalette={onOpenCommandPalette}
         />
       </div>
@@ -228,11 +231,10 @@ export function Dashboard({
                   onClick={() => setViewMode('grid')}
                   aria-label="Grid view"
                   aria-pressed={viewMode === 'grid'}
-                  className={`p-1.5 rounded-md transition-mechanical cursor-pointer ${
-                    viewMode === 'grid'
-                      ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
-                      : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
-                  }`}
+                  className={`p-1.5 rounded-md transition-mechanical cursor-pointer ${viewMode === 'grid'
+                    ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                    }`}
                 >
                   <LayoutGrid className="w-3.5 h-3.5" strokeWidth={1.5} />
                 </button>
@@ -241,11 +243,10 @@ export function Dashboard({
                   onClick={() => setViewMode('list')}
                   aria-label="List view"
                   aria-pressed={viewMode === 'list'}
-                  className={`p-1.5 rounded-md transition-mechanical cursor-pointer ${
-                    viewMode === 'list'
-                      ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
-                      : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
-                  }`}
+                  className={`p-1.5 rounded-md transition-mechanical cursor-pointer ${viewMode === 'list'
+                    ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'
+                    }`}
                 >
                   <List className="w-3.5 h-3.5" strokeWidth={1.5} />
                 </button>
@@ -263,6 +264,19 @@ export function Dashboard({
                 <Plus className="w-4 h-4" strokeWidth={1.75} />
                 <span>New Project</span>
               </GlassButton>
+
+              {onOpenAccountSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenAccountSettings}
+                  aria-label="Account settings"
+                  title="Account settings"
+                  className="md:hidden w-8 h-8 rounded-full border border-white/[0.14] flex items-center justify-center text-[11px] font-mono font-medium text-white cursor-pointer"
+                  style={{ backgroundColor: user.avatarColor || 'var(--surface-hover)' }}
+                >
+                  {user.initials}
+                </button>
+              )}
 
               <button
                 type="button"
@@ -285,11 +299,10 @@ export function Dashboard({
                   type="button"
                   onClick={() => setFilter(tab)}
                   aria-pressed={filter === tab}
-                  className={`px-3 py-1 rounded-md text-[12px] font-medium whitespace-nowrap cursor-pointer transition-mechanical ${
-                    filter === tab
-                      ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
-                      : 'text-[var(--text-secondary)]'
-                  }`}
+                  className={`px-3 py-1 rounded-md text-[12px] font-medium whitespace-nowrap cursor-pointer transition-mechanical ${filter === tab
+                    ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)]'
+                    }`}
                 >
                   {filterTitle[tab]} ({counts[tab]})
                 </button>
@@ -344,8 +357,8 @@ export function Dashboard({
                 searchQuery.trim()
                   ? `No project matched "${searchQuery}". Clear your search to see all projects.`
                   : filter === 'shared'
-                  ? 'Projects shared with you by collaborators will appear here.'
-                  : 'Create a language-independent project and add files in any supported language.'
+                    ? 'Projects shared with you by collaborators will appear here.'
+                    : 'Create a language-independent project and add files in any supported language.'
               }
               action={
                 searchQuery.trim() ? (

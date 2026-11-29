@@ -30,8 +30,22 @@ export const queryKeys = {
   tree: (projectId: string) => ['project', projectId, 'tree'] as const,
   file: (projectId: string, fileId: string) => ['project', projectId, 'file', fileId] as const,
   collaborators: (projectId: string) => ['project', projectId, 'collaborators'] as const,
-  executions: (projectId: string, offset = 0, limit = 50) =>
-    ['project', projectId, 'executions', offset, limit] as const,
+  executions: (
+    projectId: string,
+    offset = 0,
+    limit = 50,
+    filters?: { fileId?: string; status?: string; range?: string }
+  ) =>
+    [
+      'project',
+      projectId,
+      'executions',
+      offset,
+      limit,
+      filters?.fileId ?? '',
+      filters?.status ?? '',
+      filters?.range ?? '',
+    ] as const,
   execution: (projectId: string, executionId: string) =>
     ['project', projectId, 'execution', executionId] as const,
   debugActive: (projectId: string) => ['project', projectId, 'debug', 'active'] as const,
@@ -39,4 +53,11 @@ export const queryKeys = {
     ['project', projectId, 'file', fileId, 'breakpoints'] as const,
   gitInfo: (projectId: string) => ['project', projectId, 'git'] as const,
   gitStatus: (projectId: string) => ['project', projectId, 'git', 'status'] as const,
+  gitLog: (projectId: string, branch?: string) =>
+    ['project', projectId, 'git', 'log', branch ?? ''] as const,
+  gitBranches: (projectId: string) => ['project', projectId, 'git', 'branches'] as const,
+  envRuntimes: ['environments', 'runtimes'] as const,
+  environment: (projectId: string) => ['project', projectId, 'environment'] as const,
+  envBuildLog: (projectId: string) => ['project', projectId, 'environment', 'build-log'] as const,
+  aiConversations: (projectId: string) => ['project', projectId, 'ai', 'conversations'] as const,
 };

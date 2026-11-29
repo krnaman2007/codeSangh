@@ -6,8 +6,13 @@ import morgan from 'morgan';
 import env from './config/env.js';
 import apiRoutes from './routes/index.js';
 import errorHandler from './middleware/errorHandler.js';
+import requestIdMiddleware from './middleware/requestId.js';
+import { redactUrl } from './utils/logger.js';
 
 const app = express();
+
+// Attach request correlation ID early for tracing and redacted logs
+app.use(requestIdMiddleware);
 
 // Security HTTP headers
 app.use(helmet());
@@ -17,6 +22,7 @@ app.use(
   cors({
     origin: env.CLIENT_ORIGIN,
     credentials: true,
+    exposedHeaders: ['X-Request-Id'],
   })
 );
 
@@ -27,9 +33,12 @@ app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 // Cookie parser for refresh tokens
 app.use(cookieParser());
 
-// HTTP request logger
+morgan.token('req-id', (req) => req.requestId || '-');
+morgan.token('redacted-url', (req) => redactUrl(req.originalUrl || req.url));
+
+// HTTP request logger (redacts tokens/credentials from URLs and includes requestId)
 if (env.NODE_ENV !== 'test') {
-  app.use(morgan(env.NODE_ENV === 'production' ? 'combined' : 'dev'));
+  app.use(morgan('[:req-id] :method :redacted-url :status :response-time ms - :res[content-length]'));
 }
 
 // Mount REST API routes under /api/v1

@@ -24,6 +24,7 @@ export const chatWithAi = async (req, res, next) => {
       projectId,
       user: req.user,
       body: req.body,
+      req,
       res,
     });
   } catch (err) {

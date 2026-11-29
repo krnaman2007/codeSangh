@@ -1,15 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { executionsApi } from '../api/executions.api';
+import { executionsApi, type ListExecutionsParams } from '../api/executions.api';
 import { queryKeys } from '../lib/queryClient';
 
 export function useExecutionsQuery(
   projectId: string | undefined,
   offset = 0,
-  limit = 20
+  limit = 20,
+  filters: Pick<ListExecutionsParams, 'fileId' | 'status' | 'range' | 'from' | 'to'> = {}
 ) {
   return useQuery({
-    queryKey: queryKeys.executions(projectId ?? '', offset, limit),
-    queryFn: ({ signal }) => executionsApi.list(projectId!, { limit, offset }, signal),
+    queryKey: queryKeys.executions(projectId ?? '', offset, limit, filters),
+    queryFn: ({ signal }) =>
+      executionsApi.list(projectId!, { limit, offset, ...filters }, signal),
     enabled: Boolean(projectId),
   });
 }

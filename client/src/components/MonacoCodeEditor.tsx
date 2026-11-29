@@ -16,8 +16,10 @@ import {
   Save,
   X,
 } from 'lucide-react';
+import { aiApi } from '../api/ai.api';
 import type { LanguageRegistryEntry } from '../api/types';
 import { getLanguageMeta } from '../utils/fileTree';
+import { buildSandboxedHtmlSrcDoc } from '../utils/htmlPreview';
 import type { SupportedLanguage } from '../types/devsync';
 import { Dialog, GlassButton } from './ui';
 
@@ -85,22 +87,59 @@ export interface MonacoModelBindingContext {
 }
 
 interface MonacoCodeEditorProps {
+  projectId?: string;
+  aiProjectEnabled?: boolean;
+  suggestionDelayMs?: number;
   openFiles: OpenEditorFile[];
   activeFile: OpenEditorFile | null;
   languages: LanguageRegistryEntry[];
   canEditCode: boolean;
   saveStates: Record<string, FileSaveState>;
   onSelectTab: (fileId: string) => void;
-  onCloseTab: (fileId: string) => void;
+  onCloseTab: (fileId: string, options?: { discard?: boolean }) => void;
   onChangeContent: (fileId: string, content: string) => void;
-  onSaveFile?: (fileId: string) => void;
+  onSaveFile?: (fileId: string) => Promise<void> | void;
   onChangeLanguage?: (fileId: string, language: string) => void;
   onModelAttached?: (ctx: MonacoModelBindingContext) => (() => void) | void;
   onGutterMouseDown?: (fileId: string, lineNumber: number) => void;
+  onSelectionChange?: (
+    selection: { fileId: string; startLine: number; endLine: number; text: string } | null
+  ) => void;
+  onRegisterEditorActions?: (
+    actions: {
+      applyContent: (fileId: string, nextContent: string) => boolean;
+      insertAtCursor: (fileId: string, text: string) => boolean;
+      undo: (fileId: string) => boolean;
+      getCurrentLine: () => number | null;
+    } | null
+  ) => void;
+  previewAssetFiles?: Record<string, string | undefined>;
   breakpoints?: number[];
   activeDebugLine?: number | null;
   yjsManagedFileIds?: Set<string>;
   inlineSuggestionsEnabled?: boolean;
+}
+
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function sliceTailUtf8(text: string, maxBytes: number): string {
+  if (!text) return '';
+  let trimmed = text.slice(-maxBytes);
+  if (!utf8Encoder) return trimmed;
+  while (utf8Encoder.encode(trimmed).length > maxBytes && trimmed.length > 0) {
+    trimmed = trimmed.slice(Math.ceil((trimmed.length - maxBytes / 2) / 4) || 1);
+  }
+  return trimmed;
+}
+
+function sliceHeadUtf8(text: string, maxBytes: number): string {
+  if (!text) return '';
+  let trimmed = text.slice(0, maxBytes);
+  if (!utf8Encoder) return trimmed;
+  while (utf8Encoder.encode(trimmed).length > maxBytes && trimmed.length > 0) {
+    trimmed = trimmed.slice(0, trimmed.length - 1);
+  }
+  return trimmed;
 }
 
 function resolveMonacoLanguage(
@@ -114,6 +153,9 @@ function resolveMonacoLanguage(
 }
 
 export function MonacoCodeEditor({
+  projectId,
+  aiProjectEnabled = true,
+  suggestionDelayMs = 400,
   openFiles,
   activeFile,
   languages,
@@ -126,6 +168,9 @@ export function MonacoCodeEditor({
   onChangeLanguage,
   onModelAttached,
   onGutterMouseDown,
+  onSelectionChange,
+  onRegisterEditorActions,
+  previewAssetFiles,
   breakpoints = [],
   activeDebugLine = null,
   yjsManagedFileIds,
@@ -147,6 +192,10 @@ export function MonacoCodeEditor({
   onChangeContentRef.current = onChangeContent;
   const onGutterMouseDownRef = useRef(onGutterMouseDown);
   onGutterMouseDownRef.current = onGutterMouseDown;
+  const onSelectionChangeRef = useRef(onSelectionChange);
+  onSelectionChangeRef.current = onSelectionChange;
+  const onRegisterEditorActionsRef = useRef(onRegisterEditorActions);
+  onRegisterEditorActionsRef.current = onRegisterEditorActions;
   const yjsManagedRef = useRef(yjsManagedFileIds);
   yjsManagedRef.current = yjsManagedFileIds;
 
@@ -183,6 +232,52 @@ export function MonacoCodeEditor({
       });
     });
 
+    const selectionDisposable = editor.onDidChangeCursorSelection?.((e) => {
+      const current = activeFileRef.current;
+      const model = editor.getModel();
+      if (!current || !model || e.selection.isEmpty()) {
+        onSelectionChangeRef.current?.(null);
+        return;
+      }
+      onSelectionChangeRef.current?.({
+        fileId: current.id,
+        startLine: e.selection.startLineNumber,
+        endLine: e.selection.endLineNumber,
+        text: model.getValueInRange(e.selection),
+      });
+    });
+
+    onRegisterEditorActionsRef.current?.({
+      applyContent: (fileId, nextContent) => {
+        const model = modelsRef.current.get(fileId);
+        if (!model || editor.getModel() !== model) return false;
+        editor.pushUndoStop();
+        editor.executeEdits('ai-apply', [
+          { range: model.getFullModelRange(), text: nextContent, forceMoveMarkers: true },
+        ]);
+        editor.pushUndoStop();
+        return true;
+      },
+      insertAtCursor: (fileId, text) => {
+        const model = modelsRef.current.get(fileId);
+        if (!model || editor.getModel() !== model) return false;
+        const sel = editor.getSelection();
+        const pos = editor.getPosition() ?? { lineNumber: 1, column: 1 };
+        const range = sel ?? new monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column);
+        editor.pushUndoStop();
+        editor.executeEdits('ai-insert', [{ range, text, forceMoveMarkers: true }]);
+        editor.pushUndoStop();
+        return true;
+      },
+      undo: (fileId) => {
+        const model = modelsRef.current.get(fileId);
+        if (!model || editor.getModel() !== model) return false;
+        editor.trigger('ai-panel', 'undo', null);
+        return true;
+      },
+      getCurrentLine: () => editor.getPosition()?.lineNumber ?? null,
+    });
+
     const contentDisposable = editor.onDidChangeModelContent(() => {
       if (suppressingChangeRef.current) return;
       const current = activeFileRef.current;
@@ -207,7 +302,9 @@ export function MonacoCodeEditor({
     });
 
     return () => {
+      onRegisterEditorActionsRef.current?.(null);
       cursorDisposable.dispose();
+      selectionDisposable?.dispose();
       contentDisposable.dispose();
       mouseDisposable.dispose();
       for (const model of modelsRef.current.values()) {
@@ -223,50 +320,111 @@ export function MonacoCodeEditor({
   useEffect(() => {
     editorRef.current?.updateOptions({
       readOnly: !canEditCode,
-      inlineSuggest: { enabled: inlineSuggestionsEnabled && canEditCode },
+      inlineSuggest: { enabled: inlineSuggestionsEnabled && aiProjectEnabled && canEditCode },
     });
-  }, [canEditCode, inlineSuggestionsEnabled]);
+  }, [canEditCode, inlineSuggestionsEnabled, aiProjectEnabled]);
 
-  // Register lightweight context-aware inline ghost suggestions provider when enabled
+  // Register real backend-powered inline ghost suggestions provider when enabled
   useEffect(() => {
-    if (!inlineSuggestionsEnabled || !canEditCode) return;
+    if (!projectId || !inlineSuggestionsEnabled || !aiProjectEnabled || !canEditCode) return;
+
+    let activeAbort: AbortController | null = null;
+    let debounceTimer: number | null = null;
+    const delayMs = Math.max(200, Math.min(2000, suggestionDelayMs));
 
     const disposable = monaco.languages.registerInlineCompletionsProvider(
-      ['javascript', 'typescript', 'python', 'java', 'cpp'],
+      ['javascript', 'typescript', 'python', 'java', 'cpp', 'html', 'css', 'plaintext'],
       {
-        provideInlineCompletions(model, position) {
-          const line = model.getLineContent(position.lineNumber).trimEnd();
-          let suggestion = '';
-          if (line.endsWith('console.log(')) {
-            suggestion = '"DevSync ready");';
-          } else if (line.endsWith('def ') || line.endsWith('function ')) {
-            suggestion = 'solve(items) {';
-          } else if (line.endsWith('print(')) {
-            suggestion = 'f"Result: {result}")';
-          }
-          if (!suggestion) {
-            return { items: [] };
-          }
-          return {
-            items: [
-              {
-                insertText: suggestion,
-                range: new monaco.Range(
-                  position.lineNumber,
-                  position.column,
-                  position.lineNumber,
-                  position.column
-                ),
-              },
-            ],
-          };
+        provideInlineCompletions(model, position, _context, token) {
+          const currentFile = activeFileRef.current;
+          if (!currentFile) return { items: [] };
+
+          // Skip if selection is non-empty or file has < 3 chars
+          const selection = editorRef.current?.getSelection();
+          if (selection && !selection.isEmpty()) return { items: [] };
+          const fullValue = model.getValue();
+          if (fullValue.trim().length < 3) return { items: [] };
+
+          const offset = model.getOffsetAt(position);
+          const prefix = sliceTailUtf8(fullValue.slice(0, offset), 4096);
+          const suffix = sliceHeadUtf8(fullValue.slice(offset), 1024);
+          const requestVersion = model.getVersionId();
+
+          if (debounceTimer) window.clearTimeout(debounceTimer);
+          activeAbort?.abort();
+
+          return new Promise((resolve) => {
+            const abortCtrl = new AbortController();
+            activeAbort = abortCtrl;
+            const cancelSub = token.onCancellationRequested(() => {
+              if (debounceTimer) window.clearTimeout(debounceTimer);
+              abortCtrl.abort();
+              resolve({ items: [] });
+            });
+
+            debounceTimer = window.setTimeout(async () => {
+              if (
+                token.isCancellationRequested ||
+                model.isDisposed() ||
+                model.getVersionId() !== requestVersion
+              ) {
+                cancelSub.dispose();
+                resolve({ items: [] });
+                return;
+              }
+              try {
+                const res = await aiApi.completeCode(
+                  projectId,
+                  {
+                    fileId: currentFile.id,
+                    language: currentFile.language,
+                    prefix,
+                    suffix,
+                    cursor: { line: position.lineNumber, column: position.column },
+                  },
+                  abortCtrl.signal
+                );
+                if (
+                  !res.suggestion?.text ||
+                  token.isCancellationRequested ||
+                  model.isDisposed() ||
+                  model.getVersionId() !== requestVersion
+                ) {
+                  resolve({ items: [] });
+                  return;
+                }
+                resolve({
+                  items: [
+                    {
+                      insertText: res.suggestion.text,
+                      range: new monaco.Range(
+                        position.lineNumber,
+                        position.column,
+                        position.lineNumber,
+                        position.column
+                      ),
+                    },
+                  ],
+                });
+              } catch {
+                // Silent fallback: keep Monaco local completions only
+                resolve({ items: [] });
+              } finally {
+                cancelSub.dispose();
+              }
+            }, delayMs);
+          });
         },
         disposeInlineCompletions() {},
       }
     );
 
-    return () => disposable.dispose();
-  }, [inlineSuggestionsEnabled, canEditCode]);
+    return () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      activeAbort?.abort();
+      disposable.dispose();
+    };
+  }, [projectId, inlineSuggestionsEnabled, aiProjectEnabled, canEditCode, suggestionDelayMs]);
 
   // Dispose models for closed tabs
   useEffect(() => {
@@ -368,6 +526,14 @@ export function MonacoCodeEditor({
   );
 
   const isHtmlFile = activeFile?.language === 'html';
+  const htmlPreviewResult =
+    isHtmlFile && activeFile
+      ? buildSandboxedHtmlSrcDoc(
+          activeFile.content,
+          activeFile.path || activeFile.name,
+          previewAssetFiles ?? {}
+        )
+      : null;
 
   const requestCloseTab = (fileId: string) => {
     const state = saveStates[fileId];
@@ -577,16 +743,20 @@ export function MonacoCodeEditor({
           </div>
         )}
 
-        {isHtmlFile && showHtmlPreview && !activeFile.isLoading && !activeFile.loadError && (
+        {isHtmlFile && showHtmlPreview && !activeFile.isLoading && !activeFile.loadError && htmlPreviewResult && (
           <div className="w-1/2 h-full flex flex-col bg-white">
             <div className="h-7 px-3 bg-[var(--surface-elevated)] border-b border-[var(--border-hairline)] flex items-center justify-between text-[11px] font-mono text-[var(--text-secondary)]">
               <span>Sandboxed HTML Preview</span>
-              <span>{activeFile.name}</span>
+              <span>
+                {htmlPreviewResult.inlinedCount > 0
+                  ? `${htmlPreviewResult.inlinedCount} asset(s) linked`
+                  : activeFile.name}
+              </span>
             </div>
             <iframe
               title={`HTML preview for ${activeFile.name}`}
               sandbox="allow-scripts"
-              srcDoc={activeFile.content}
+              srcDoc={htmlPreviewResult.srcDoc}
               className="flex-1 w-full bg-white border-0"
             />
           </div>
@@ -608,9 +778,10 @@ export function MonacoCodeEditor({
           {onSaveFile && confirmCloseFileId && (
             <GlassButton
               variant="primary"
-              onClick={() => {
-                onSaveFile(confirmCloseFileId);
-                onCloseTab(confirmCloseFileId);
+              onClick={async () => {
+                const targetId = confirmCloseFileId;
+                await onSaveFile(targetId);
+                onCloseTab(targetId);
                 setConfirmCloseFileId(null);
               }}
             >
@@ -620,7 +791,7 @@ export function MonacoCodeEditor({
           <GlassButton
             variant="danger"
             onClick={() => {
-              if (confirmCloseFileId) onCloseTab(confirmCloseFileId);
+              if (confirmCloseFileId) onCloseTab(confirmCloseFileId, { discard: true });
               setConfirmCloseFileId(null);
             }}
           >

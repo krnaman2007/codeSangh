@@ -243,4 +243,49 @@ describe('Auth & Health System Tests', () => {
       assert.strictEqual(jsonOutput.error.code, 'EMAIL_TAKEN');
     });
   });
+
+  // 8. Validate Middleware Tests (Zod v4 issues -> 422 VALIDATION_ERROR)
+  describe('Validate Middleware', () => {
+    it('should return 422 VALIDATION_ERROR for Zod v4 schema failures', async () => {
+      let statusCode = null;
+      let jsonOutput = null;
+      let nextErr = null;
+      const req = { body: {}, query: {}, params: {}, cookies: {} };
+      const res = {
+        status: (code) => {
+          statusCode = code;
+          return {
+            json: (data) => {
+              jsonOutput = data;
+            },
+          };
+        },
+      };
+
+      await validate(registerSchema)(req, res, (err) => {
+        nextErr = err;
+      });
+
+      assert.strictEqual(nextErr, null);
+      assert.strictEqual(statusCode, 422);
+      assert.strictEqual(jsonOutput.success, false);
+      assert.strictEqual(jsonOutput.error.code, 'VALIDATION_ERROR');
+      assert.ok(Array.isArray(jsonOutput.error.details) && jsonOutput.error.details.length > 0);
+    });
+
+    it('should replace req.query without throwing on Express 5 getter-only req.query', async () => {
+      const express = (await import('express')).default;
+      const request = (await import('supertest')).default;
+      const { getProjectsSchema } = await import('../src/validators/project.schema.js');
+
+      const testApp = express();
+      testApp.get('/test-projects', validate(getProjectsSchema), (req, res) => {
+        res.json({ ok: true, query: req.query });
+      });
+
+      const response = await request(testApp).get('/test-projects?search=%20hello%20');
+      assert.strictEqual(response.status, 200);
+      assert.deepStrictEqual(response.body, { ok: true, query: { search: 'hello' } });
+    });
+  });
 });

@@ -5,11 +5,22 @@ export type ShortcutAction =
   | 'save-file'
   | 'toggle-sidebar'
   | 'toggle-terminal'
+  | 'toggle-history'
+  | 'panel-explorer'
+  | 'panel-git'
+  | 'panel-debug'
+  | 'panel-ai'
   | 'run-file'
   | 'new-file'
   | 'new-folder'
   | 'rename-node'
-  | 'delete-node';
+  | 'delete-node'
+  | 'debug-continue'
+  | 'debug-stop'
+  | 'debug-toggle-breakpoint'
+  | 'debug-step-over'
+  | 'debug-step-into'
+  | 'debug-step-out';
 
 export interface ShortcutEventLike {
   key: string;
@@ -72,6 +83,61 @@ export const WORKSPACE_SHORTCUTS: ShortcutBinding[] = [
     label: 'Delete Selected (Explorer)',
     keyDisplay: { mac: '⌘⌫ / Del', windows: 'Delete', linux: 'Delete' },
   },
+  {
+    action: 'toggle-history',
+    label: 'Toggle Execution History',
+    keyDisplay: { mac: '⌘⇧H', windows: 'Ctrl+Shift+H', linux: 'Ctrl+Shift+H' },
+  },
+  {
+    action: 'panel-explorer',
+    label: 'Show Explorer',
+    keyDisplay: { mac: '⌘⇧E', windows: 'Ctrl+Shift+E', linux: 'Ctrl+Shift+E' },
+  },
+  {
+    action: 'panel-git',
+    label: 'Show Source Control',
+    keyDisplay: { mac: '⌘⇧G', windows: 'Ctrl+Shift+G', linux: 'Ctrl+Shift+G' },
+  },
+  {
+    action: 'panel-debug',
+    label: 'Show Debugger',
+    keyDisplay: { mac: '⌘⇧D', windows: 'Ctrl+Shift+D', linux: 'Ctrl+Shift+D' },
+  },
+  {
+    action: 'panel-ai',
+    label: 'Show AI Assistant',
+    keyDisplay: { mac: '⌘⇧A', windows: 'Ctrl+Shift+A', linux: 'Ctrl+Shift+A' },
+  },
+  {
+    action: 'debug-continue',
+    label: 'Start / Continue Debug',
+    keyDisplay: { mac: 'F5', windows: 'F5', linux: 'F5' },
+  },
+  {
+    action: 'debug-stop',
+    label: 'Stop Debug Session',
+    keyDisplay: { mac: '⇧F5', windows: 'Shift+F5', linux: 'Shift+F5' },
+  },
+  {
+    action: 'debug-toggle-breakpoint',
+    label: 'Toggle Breakpoint',
+    keyDisplay: { mac: 'F9', windows: 'F9', linux: 'F9' },
+  },
+  {
+    action: 'debug-step-over',
+    label: 'Debug Step Over',
+    keyDisplay: { mac: 'F10', windows: 'F10', linux: 'F10' },
+  },
+  {
+    action: 'debug-step-into',
+    label: 'Debug Step Into',
+    keyDisplay: { mac: 'F11', windows: 'F11', linux: 'F11' },
+  },
+  {
+    action: 'debug-step-out',
+    label: 'Debug Step Out',
+    keyDisplay: { mac: '⇧F11', windows: 'Shift+F11', linux: 'Shift+F11' },
+  },
 ];
 
 export function detectPlatform(userAgent?: string): PlatformKind {
@@ -126,6 +192,20 @@ export function matchWorkspaceShortcut(
   }
   if (e.altKey && !e.metaKey && !e.ctrlKey && e.shiftKey && key === 'n') {
     return context.inTextInput ? null : 'new-folder';
+  }
+  if (primary && !e.altKey && e.shiftKey) {
+    if (key === 'e') return 'panel-explorer';
+    if (key === 'g') return 'panel-git';
+    if (key === 'd') return 'panel-debug';
+    if (key === 'a') return 'panel-ai';
+    if (key === 'h') return 'toggle-history';
+  }
+
+  if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (e.key === 'F5') return e.shiftKey ? 'debug-stop' : 'debug-continue';
+    if (e.key === 'F9' && !e.shiftKey) return 'debug-toggle-breakpoint';
+    if (e.key === 'F10' && !e.shiftKey) return 'debug-step-over';
+    if (e.key === 'F11') return e.shiftKey ? 'debug-step-out' : 'debug-step-into';
   }
 
   if (context.inExplorer && !context.inTextInput) {

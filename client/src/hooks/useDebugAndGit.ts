@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { debugApi } from '../api/debug.api';
+import { debugApi, type DebugBreakpoint } from '../api/debug.api';
 import { gitApi } from '../api/git.api';
 import { queryKeys } from '../lib/queryClient';
 
@@ -32,7 +32,7 @@ export function useDebugMutations(projectId: string) {
       breakpoints,
     }: {
       fileId: string;
-      breakpoints?: Array<number | { line: number; condition?: string }>;
+      breakpoints?: Array<number | DebugBreakpoint>;
     }) => debugApi.startSession(projectId, fileId, breakpoints),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.debugActive(projectId) });
@@ -52,7 +52,7 @@ export function useDebugMutations(projectId: string) {
       breakpoints,
     }: {
       fileId: string;
-      breakpoints: Array<number | { line: number; condition?: string }>;
+      breakpoints: Array<number | DebugBreakpoint>;
     }) => debugApi.replaceBreakpoints(projectId, fileId, breakpoints),
     onSuccess: (_data, { fileId }) => {
       void qc.invalidateQueries({ queryKey: queryKeys.breakpoints(projectId, fileId) });
@@ -79,12 +79,34 @@ export function useGitStatusQuery(projectId: string | undefined, enabled = true)
   });
 }
 
+export function useGitLogQuery(
+  projectId: string | undefined,
+  branch?: string,
+  enabled = true
+) {
+  return useQuery({
+    queryKey: queryKeys.gitLog(projectId ?? '', branch),
+    queryFn: ({ signal }) => gitApi.getLog(projectId!, branch, 1, 20, signal),
+    enabled: Boolean(projectId) && enabled,
+  });
+}
+
+export function useGitBranchesQuery(projectId: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.gitBranches(projectId ?? ''),
+    queryFn: ({ signal }) => gitApi.getBranches(projectId!, signal),
+    enabled: Boolean(projectId) && enabled,
+  });
+}
+
 export function useGitMutations(projectId: string) {
   const qc = useQueryClient();
 
   const invalidateGit = () => {
     void qc.invalidateQueries({ queryKey: queryKeys.gitInfo(projectId) });
     void qc.invalidateQueries({ queryKey: queryKeys.gitStatus(projectId) });
+    void qc.invalidateQueries({ queryKey: ['project', projectId, 'git', 'log'] });
+    void qc.invalidateQueries({ queryKey: queryKeys.gitBranches(projectId) });
     void qc.invalidateQueries({ queryKey: queryKeys.tree(projectId) });
   };
 
@@ -94,8 +116,12 @@ export function useGitMutations(projectId: string) {
   });
 
   const setRemote = useMutation({
-    mutationFn: (input: { url: string; token?: string; name?: string }) =>
-      gitApi.setRemote(projectId, input),
+    mutationFn: (input: {
+      url: string;
+      token?: string | null;
+      removeToken?: boolean;
+      name?: string;
+    }) => gitApi.setRemote(projectId, input),
     onSuccess: invalidateGit,
   });
 
@@ -105,5 +131,65 @@ export function useGitMutations(projectId: string) {
     onSuccess: invalidateGit,
   });
 
-  return { initRepo, setRemote, cloneRepo };
+  const stagePaths = useMutation({
+    mutationFn: (paths: string[]) => gitApi.stage(projectId, paths),
+    onSuccess: invalidateGit,
+  });
+
+  const unstagePaths = useMutation({
+    mutationFn: (paths: string[]) => gitApi.unstage(projectId, paths),
+    onSuccess: invalidateGit,
+  });
+
+  const discardPaths = useMutation({
+    mutationFn: (paths: string[]) => gitApi.discard(projectId, paths),
+    onSuccess: invalidateGit,
+  });
+
+  const commit = useMutation({
+    mutationFn: (message: string) => gitApi.commit(projectId, message),
+    onSuccess: invalidateGit,
+  });
+
+  const createBranch = useMutation({
+    mutationFn: (input: { name: string; from?: string; checkout?: boolean }) =>
+      gitApi.createBranch(projectId, input),
+    onSuccess: invalidateGit,
+  });
+
+  const checkoutBranch = useMutation({
+    mutationFn: (input: { branch: string; force?: boolean }) =>
+      gitApi.checkoutBranch(projectId, input),
+    onSuccess: invalidateGit,
+  });
+
+  const deleteBranch = useMutation({
+    mutationFn: (name: string) => gitApi.deleteBranch(projectId, name),
+    onSuccess: invalidateGit,
+  });
+
+  const pull = useMutation({
+    mutationFn: (branch?: string) => gitApi.pull(projectId, branch),
+    onSuccess: invalidateGit,
+  });
+
+  const push = useMutation({
+    mutationFn: (branch?: string) => gitApi.push(projectId, branch),
+    onSuccess: invalidateGit,
+  });
+
+  return {
+    initRepo,
+    setRemote,
+    cloneRepo,
+    stagePaths,
+    unstagePaths,
+    discardPaths,
+    commit,
+    createBranch,
+    checkoutBranch,
+    deleteBranch,
+    pull,
+    push,
+  };
 }

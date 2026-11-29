@@ -127,6 +127,43 @@ test('ExecutionPanel renders execution metadata and handles deleted file recover
   }) as typeof fetch;
 
   try {
+    const requestedUrls: string[] = [];
+    const customFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('/executions/exec-1')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              execution: {
+                id: 'exec-1',
+                projectId: 'p1',
+                fileId: 'deleted-file-id',
+                userId: 'u1',
+                fileName: 'old.py',
+                filePath: '/src/old.py',
+                language: 'python',
+                backend: 'judge0',
+                status: 'success',
+                sourceCode: 'print(input())',
+                stdin: 'hello-stdin',
+                stdout: '42\n',
+                stderr: null,
+                time: 0.032,
+                memory: 4096,
+                createdAt: new Date().toISOString(),
+                file: { id: 'deleted-file-id', name: 'old.py', path: '/src/old.py' },
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return customFetch(input);
+    }) as typeof fetch;
+
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: 0 } },
     });
@@ -153,37 +190,59 @@ test('ExecutionPanel renders execution metadata and handles deleted file recover
       </QueryClientProvider>
     );
 
-    const row = await screen.findByText(/Deleted file/);
+    const row = await screen.findByText(/old\.py|Deleted file/);
     fireEvent.click(row);
     assert.ok(await screen.findByText(/Original file was deleted from the tree/));
+
+    // Verify Source and stdin snapshot tabs in Execution Detail dialog
+    fireEvent.click(screen.getByRole('tab', { name: 'Source' }));
+    assert.ok(await screen.findByText(/print\(input\(\)\)/));
+
+    fireEvent.click(screen.getByRole('tab', { name: 'stdin' }));
+    assert.ok(await screen.findByText(/hello-stdin/));
+
+    // Verify changing server-side status filter sends status query param to API
+    fireEvent.change(screen.getByLabelText('Filter history by status'), {
+      target: { value: 'errors' },
+    });
+    assert.ok(requestedUrls.some((u) => u.includes('status=errors')));
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('Two-client YjsWorkspaceManager converges concurrent edits cleanly', () => {
+test('Two-client YjsWorkspaceManager avoids client seeding and buffers remote updates before doc creation', () => {
+  const serverDoc = new Y.Doc();
+  serverDoc.transact(() => serverDoc.getText('monaco').insert(0, 'hello'));
+  const initialSync = Y.encodeStateAsUpdate(serverDoc);
+
   const managerA = new YjsWorkspaceManager();
   const managerB = new YjsWorkspaceManager();
 
   const updatesFromA: Uint8Array[] = [];
   const updatesFromB: Uint8Array[] = [];
 
+  // Remote sync arrives BEFORE managerB creates its local Y.Doc entry
+  managerB.applyRemoteUpdate('file-1', initialSync, 'sync');
+
   const docA = managerA.getOrCreateDoc(
     'file-1',
     { id: 'u1', name: 'Om' },
     (_fid, u) => updatesFromA.push(u)
   );
+  managerA.applyRemoteUpdate('file-1', initialSync, 'sync');
+
   const docB = managerB.getOrCreateDoc(
     'file-1',
     { id: 'u2', name: 'Riya' },
     (_fid, u) => updatesFromB.push(u)
   );
 
-  managerA.seedInitialContent('file-1', 'hello');
-  for (const u of updatesFromA.splice(0)) {
-    managerB.applyRemoteUpdate('file-1', u);
-  }
+  // Buffered remote sync populated docB without echoing updates back as local edits
+  assert.equal(docA.yText.toString(), 'hello');
   assert.equal(docB.yText.toString(), 'hello');
+  assert.equal(updatesFromA.length, 0);
+  assert.equal(updatesFromB.length, 0);
 
   // Concurrent edits
   docA.doc.transact(() => docA.yText.insert(5, ' world'));
@@ -192,11 +251,11 @@ test('Two-client YjsWorkspaceManager converges concurrent edits cleanly', () => 
   for (const u of updatesFromA.splice(0)) managerB.applyRemoteUpdate('file-1', u);
   for (const u of updatesFromB.splice(0)) managerA.applyRemoteUpdate('file-1', u);
 
-  // Also verify Y.encodeStateAsUpdate state vector sync converges identically
   assert.equal(docA.yText.toString(), docB.yText.toString());
   assert.equal(docA.yText.toString(), '// hello world');
   assert.ok(Y.encodeStateAsUpdate(docA.doc).byteLength > 0);
 
+  serverDoc.destroy();
   managerA.destroyAll();
   managerB.destroyAll();
 });

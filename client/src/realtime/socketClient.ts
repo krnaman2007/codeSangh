@@ -1,7 +1,20 @@
 import { io, type Socket } from 'socket.io-client';
 import { getAccessToken, refreshSessionToken } from '../api/client';
 import { clientEnv } from '../config/env';
-import type { Role } from '../types/devsync';
+
+export {
+  SOCKET_EVENTS,
+  type AccessChangedPayload,
+  type CollabChangedPayload,
+  type ExecutionFinishedPayload,
+  type ExecutionStartedPayload,
+  type FileSavedPayload,
+  type PresenceParticipant,
+  type ProjectDeletedPayload,
+  type ProjectRenamedPayload,
+  type SocketAck,
+  type TreeSocketEvent,
+} from './contracts';
 
 export type RealtimeConnectionState =
   | 'connecting'
@@ -10,21 +23,13 @@ export type RealtimeConnectionState =
   | 'offline'
   | 'unavailable';
 
-export interface PresenceParticipant {
-  userId: string;
-  name: string;
-  email?: string;
-  avatarColor?: string;
-  role: Role;
-  activeFileId?: string | null;
-}
-
-export interface TreeSocketEvent {
-  eventId?: string;
-  type: 'node:created' | 'node:renamed' | 'node:moved' | 'node:deleted' | 'file:language';
-  projectId: string;
-  nodeId: string;
-  actorId?: string;
+export function isSocketAuthError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const socketErr = err as { message?: string; data?: { code?: string; status?: number } };
+  const code = socketErr.data?.code || '';
+  if (code === 'TOKEN_EXPIRED' || code === 'AUTH_REQUIRED') return true;
+  const msg = String(socketErr.message || '');
+  return /token_expired|auth_required|401/i.test(msg);
 }
 
 export function createWorkspaceSocket(): Socket {

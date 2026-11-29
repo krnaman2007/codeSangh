@@ -39,10 +39,61 @@ import {
   deleteGitBranch,
   pullGitRepository,
   pushGitRepository,
+  setGitRepository,
 } from '../src/services/git.service.js';
 import git from 'isomorphic-git';
 
+const gitReposStore = new Map();
+const gitCredsStore = new Map();
+const gitCommitsStore = new Map();
+
+const mockGitRepo = {
+  async getRepo(projectId) {
+    return gitReposStore.get(projectId) || null;
+  },
+  async upsertRepo(data) {
+    const record = { ...(gitReposStore.get(data.projectId) || {}), ...data };
+    gitReposStore.set(data.projectId, record);
+    return record;
+  },
+  async updateRepoState(projectId, patch) {
+    const record = { ...(gitReposStore.get(projectId) || { projectId }), ...patch };
+    gitReposStore.set(projectId, record);
+    return record;
+  },
+  async upsertCredential({ projectId, username = 'x-access-token', token }) {
+    gitCredsStore.set(projectId, { projectId, username, token });
+    return { projectId, username };
+  },
+  async hasCredential(projectId) {
+    return gitCredsStore.has(projectId);
+  },
+  async getDecryptedCredential(projectId) {
+    return gitCredsStore.get(projectId) || null;
+  },
+  async recordCommit(commit) {
+    const list = gitCommitsStore.get(commit.projectId) || [];
+    list.push(commit);
+    gitCommitsStore.set(commit.projectId, list);
+    return commit;
+  },
+  async recordCommitsBatch(projectId, commits) {
+    const list = gitCommitsStore.get(projectId) || [];
+    list.push(...commits);
+    gitCommitsStore.set(projectId, list);
+    return { count: commits.length };
+  },
+};
+
 test('Git Version Control Module (Endpoints 38-42 - Mastermind M2)', async (t) => {
+  setGitRepository(mockGitRepo);
+  t.after(() => {
+    setGitRepository(null);
+    gitReposStore.clear();
+    gitCredsStore.clear();
+    gitCommitsStore.clear();
+  });
+
   const validProjectId = '3f2a9c1e-6140-4c12-8809-5b76612c2a01';
   const testProjectId = '8c7b6a50-1234-4567-89ab-cdef01234567';
 
@@ -148,6 +199,7 @@ test('Git Version Control Module (Endpoints 38-42 - Mastermind M2)', async (t) =
     assert.equal(remoteResult.name, 'origin');
     assert.equal(remoteResult.url, 'https://github.com/developer/my-project.git');
     assert.equal(remoteResult.hasToken, true);
+    assert.equal(fs.existsSync(path.join(testDir, '.git', 'devsync-auth.json')), false);
 
     // 3. Status clean (Endpoint #42)
     const initialStatus = await getGitStatus(testProjectId);

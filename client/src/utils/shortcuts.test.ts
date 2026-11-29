@@ -62,6 +62,62 @@ test('workspace shortcuts resolve cleanly across macOS, Windows, and Linux witho
       ),
       'new-folder'
     );
+    assert.equal(
+      matchWorkspaceShortcut(
+        { key: 'G', metaKey: primaryMeta, ctrlKey: primaryCtrl, altKey: false, shiftKey: true },
+        platform
+      ),
+      'panel-git'
+    );
+    assert.equal(
+      matchWorkspaceShortcut(
+        { key: 'H', metaKey: primaryMeta, ctrlKey: primaryCtrl, altKey: false, shiftKey: true },
+        platform
+      ),
+      'toggle-history'
+    );
+    assert.equal(
+      matchWorkspaceShortcut(
+        { key: 'F5', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false },
+        platform
+      ),
+      'debug-continue'
+    );
+    assert.equal(
+      matchWorkspaceShortcut(
+        { key: 'F5', metaKey: false, ctrlKey: false, altKey: false, shiftKey: true },
+        platform
+      ),
+      'debug-stop'
+    );
+    assert.equal(
+      matchWorkspaceShortcut(
+        { key: 'F9', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false },
+        platform
+      ),
+      'debug-toggle-breakpoint'
+    );
+    assert.equal(
+      matchWorkspaceShortcut(
+        { key: 'F10', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false },
+        platform
+      ),
+      'debug-step-over'
+    );
+    assert.equal(
+      matchWorkspaceShortcut(
+        { key: 'F11', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false },
+        platform
+      ),
+      'debug-step-into'
+    );
+    assert.equal(
+      matchWorkspaceShortcut(
+        { key: 'F11', metaKey: false, ctrlKey: false, altKey: false, shiftKey: true },
+        platform
+      ),
+      'debug-step-out'
+    );
 
     // Must NOT hijack browser-reserved Cmd/Ctrl+N (new window) or Cmd/Ctrl+W (close tab)
     assert.equal(

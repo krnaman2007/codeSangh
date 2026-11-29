@@ -2,10 +2,6 @@ import path from 'path';
 import {
   getProjectTree,
   findNodeById,
-  findNodeByName,
-  countProjectNodes,
-  calculateNodeDepth,
-  calculateSubtreeHeight,
   createFolder as createFolderRepo,
   createFile as createFileRepo,
   updateFileContent as updateFileContentRepo,
@@ -16,10 +12,30 @@ import {
 } from '../repositories/node.repo.js';
 import { LIMITS } from '../constants/limits.js';
 import { getLanguageByKey, isValidLanguageKey } from '../constants/languages.js';
-import { computeNodePath, isDescendant } from '../utils/treeUtils.js';
+import { emitTreeEvent } from '../sockets/index.js';
+import { yjsManager } from '../sockets/yjsManager.js';
+import { cleanupDeletedNodes } from '../services/cleanup.service.js';
+import { notifyDebugCodeChanged } from '../services/debug.service.js';
+import { computeNodePath } from '../utils/treeUtils.js';
 import { sendSuccess } from '../utils/respond.js';
 import ApiError from '../utils/ApiError.js';
 import asyncHandler from '../utils/asyncHandler.js';
+
+const restSaveSeqBySessionFile = new Map();
+
+function trackMonotonicRestSave(userId, sessionId, fileId, clientSeq) {
+  if (clientSeq === undefined || clientSeq === null) return;
+  const key = `${userId}:${sessionId || 'default'}:${fileId}`;
+  const prev = restSaveSeqBySessionFile.get(key);
+  if (prev !== undefined && clientSeq <= prev) {
+    throw new ApiError(409, 'STALE_WRITE', 'Outdated save request ignored');
+  }
+  if (restSaveSeqBySessionFile.size > 5000 && !restSaveSeqBySessionFile.has(key)) {
+    const oldestKey = restSaveSeqBySessionFile.keys().next().value;
+    if (oldestKey) restSaveSeqBySessionFile.delete(oldestKey);
+  }
+  restSaveSeqBySessionFile.set(key, clientSeq);
+}
 
 /**
  * GET /api/v1/projects/:projectId/tree (Endpoint #16)
@@ -42,52 +58,15 @@ export const createFolder = asyncHandler(async (req, res) => {
   const { projectId } = req.params;
   const { name, parentId } = req.body;
 
-  // 1. Enforce 500-node limit per project (Blueprint Section 4.3 & 7.5)
-  const totalNodes = await countProjectNodes(projectId);
-  if (totalNodes >= LIMITS.NODES_PER_PROJECT) {
-    throw new ApiError(
-      409,
-      'LIMIT_EXCEEDED',
-      `Project node limit reached (maximum ${LIMITS.NODES_PER_PROJECT} files and folders)`
-    );
-  }
-
-  // 2. Validate parent folder if specified
-  if (parentId) {
-    const parent = await findNodeById(parentId);
-
-    if (!parent || parent.projectId !== projectId || parent.type !== 'folder') {
-      throw new ApiError(400, 'INVALID_PARENT', 'Parent folder does not exist or is not a folder');
-    }
-
-    // 3. Enforce folder nesting depth limit of 8 (Blueprint Section 4.3 & 7.5)
-    const parentDepth = await calculateNodeDepth(parentId);
-    if (parentDepth >= LIMITS.FOLDER_NESTING_DEPTH) {
-      throw new ApiError(
-        409,
-        'LIMIT_EXCEEDED',
-        `Maximum folder nesting depth of ${LIMITS.FOLDER_NESTING_DEPTH} exceeded`
-      );
-    }
-  }
-
-  // 4. Case-insensitive name uniqueness within the same parent folder (Blueprint Section 7.5)
-  const existing = await findNodeByName(projectId, parentId, name.toLowerCase());
-  if (existing) {
-    throw new ApiError(
-      409,
-      'NAME_CONFLICT',
-      'A file or folder with this name already exists in this folder'
-    );
-  }
-
-  // 5. Create folder node
+  // Transaction-locked creation enforces 500-node limit, depth limit, and name uniqueness atomically
   const node = await createFolderRepo({
     projectId,
     parentId,
     name,
     createdById: req.user.id,
   });
+
+  emitTreeEvent(projectId, 'node:created', { nodeId: node.id, node }, req.user.id);
 
   return sendSuccess(res, { node }, 201);
 });
@@ -115,35 +94,7 @@ export const createFile = asyncHandler(async (req, res) => {
     name = `${name}${langConfig.ext}`;
   }
 
-  // 3. Enforce 500-node limit
-  const totalNodes = await countProjectNodes(projectId);
-  if (totalNodes >= LIMITS.NODES_PER_PROJECT) {
-    throw new ApiError(
-      409,
-      'LIMIT_EXCEEDED',
-      `Project node limit reached (maximum ${LIMITS.NODES_PER_PROJECT} files and folders)`
-    );
-  }
-
-  // 4. Validate parent folder
-  if (parentId) {
-    const parent = await findNodeById(parentId);
-    if (!parent || parent.projectId !== projectId || parent.type !== 'folder') {
-      throw new ApiError(400, 'INVALID_PARENT', 'Parent folder does not exist or is not a folder');
-    }
-  }
-
-  // 5. Check name conflict in parent folder
-  const existing = await findNodeByName(projectId, parentId, name.toLowerCase());
-  if (existing) {
-    throw new ApiError(
-      409,
-      'NAME_CONFLICT',
-      'A file or folder with this name already exists in this folder'
-    );
-  }
-
-  // 6. Create file node
+  // 3. Transaction-locked file creation enforces 500-node limit, parent validation, and uniqueness
   const node = await createFileRepo({
     projectId,
     parentId,
@@ -152,6 +103,8 @@ export const createFile = asyncHandler(async (req, res) => {
     content: content || '',
     createdById: req.user.id,
   });
+
+  emitTreeEvent(projectId, 'node:created', { nodeId: node.id, node }, req.user.id);
 
   return sendSuccess(res, { node }, 201);
 });
@@ -170,6 +123,8 @@ export const getFileById = asyncHandler(async (req, res) => {
   }
 
   const filePath = await computeNodePath(node, findNodeById);
+  const liveContent = yjsManager.getLiveContent(fileId);
+  const effectiveContent = liveContent !== null ? liveContent : node.content;
 
   return sendSuccess(
     res,
@@ -179,8 +134,8 @@ export const getFileById = asyncHandler(async (req, res) => {
         name: node.name,
         path: filePath,
         language: node.language,
-        content: node.content,
-        size: node.size,
+        content: effectiveContent,
+        size: Buffer.byteLength(effectiveContent || '', 'utf8'),
         updatedAt: node.updatedAt,
       },
     },
@@ -195,7 +150,7 @@ export const getFileById = asyncHandler(async (req, res) => {
  */
 export const updateFileContent = asyncHandler(async (req, res) => {
   const { projectId, fileId } = req.params;
-  const { content } = req.body;
+  const { content, clientSeq, clientSessionId, baseUpdatedAt } = req.body;
 
   const node = await findNodeById(fileId);
   if (!node || node.projectId !== projectId || node.type !== 'file') {
@@ -206,9 +161,42 @@ export const updateFileContent = asyncHandler(async (req, res) => {
     throw new ApiError(413, 'FILE_TOO_LARGE', 'File content exceeds maximum limit of 1 MB');
   }
 
-  const file = await updateFileContentRepo(fileId, projectId, content, req.user.id);
+  trackMonotonicRestSave(req.user.id, clientSessionId, fileId, clientSeq);
 
-  return sendSuccess(res, { file }, 200);
+  if (baseUpdatedAt && node.updatedAt) {
+    const baseMs = new Date(baseUpdatedAt).getTime();
+    const serverMs = new Date(node.updatedAt).getTime();
+    if (Number.isFinite(baseMs) && Number.isFinite(serverMs) && baseMs < serverMs) {
+      throw new ApiError(409, 'STALE_WRITE', 'File was modified more recently on the server');
+    }
+  }
+
+  const liveContent = yjsManager.getLiveContent(fileId);
+  let file;
+  if (yjsManager.docs.has(fileId) && liveContent === content) {
+    await yjsManager.persistNow(fileId, req.user.id);
+    const updated = await findNodeById(fileId);
+    file = {
+      id: updated.id,
+      size: updated.size,
+      updatedAt: updated.updatedAt,
+    };
+  } else {
+    file = await updateFileContentRepo(fileId, projectId, content, req.user.id);
+    const diffUpdate = await yjsManager.applyExternalContent(fileId, content, 'rest-save');
+    if (diffUpdate) {
+      await yjsManager.persistNow(fileId, req.user.id);
+      if (global.io) {
+        global.io.to(`file:${fileId}`).emit('yjs:update', {
+          fileId,
+          update: Array.from(diffUpdate),
+        });
+      }
+    }
+  }
+
+  notifyDebugCodeChanged(projectId, fileId);
+  return sendSuccess(res, { file, ...(clientSeq !== undefined ? { clientSeq } : {}) }, 200);
 });
 
 /**
@@ -220,22 +208,8 @@ export const renameNode = asyncHandler(async (req, res) => {
   const { projectId, nodeId } = req.params;
   const { name } = req.body;
 
-  const node = await findNodeById(nodeId);
-  if (!node || node.projectId !== projectId) {
-    throw new ApiError(404, 'NOT_FOUND', 'Node not found');
-  }
-
-  // Check name conflict in existing parent
-  const existing = await findNodeByName(projectId, node.parentId, name.toLowerCase());
-  if (existing && existing.id !== nodeId) {
-    throw new ApiError(
-      409,
-      'NAME_CONFLICT',
-      'A file or folder with this name already exists in this folder'
-    );
-  }
-
   const updatedNode = await renameNodeRepo(nodeId, projectId, name);
+  emitTreeEvent(projectId, 'node:renamed', { nodeId, node: updatedNode }, req.user.id);
 
   return sendSuccess(res, { node: updatedNode }, 200);
 });
@@ -249,54 +223,8 @@ export const moveNode = asyncHandler(async (req, res) => {
   const { projectId, nodeId } = req.params;
   const { parentId } = req.body;
 
-  const node = await findNodeById(nodeId);
-  if (!node || node.projectId !== projectId) {
-    throw new ApiError(404, 'NOT_FOUND', 'Node not found');
-  }
-
-  // If moving into itself
-  if (parentId === nodeId) {
-    throw new ApiError(400, 'INVALID_MOVE', 'Cannot move node into itself');
-  }
-
-  // If moving a folder into its own descendant
-  if (node.type === 'folder' && parentId) {
-    const isInsideDescendant = await isDescendant(parentId, nodeId, findNodeById);
-    if (isInsideDescendant) {
-      throw new ApiError(400, 'INVALID_MOVE', 'Cannot move folder into its own descendant');
-    }
-  }
-
-  // If target parent is specified
-  if (parentId) {
-    const targetParent = await findNodeById(parentId);
-    if (!targetParent || targetParent.projectId !== projectId || targetParent.type !== 'folder') {
-      throw new ApiError(400, 'INVALID_PARENT', 'Target parent folder does not exist or is not a folder');
-    }
-
-    // Depth check
-    const targetDepth = await calculateNodeDepth(parentId);
-    const nodeHeight = node.type === 'folder' ? await calculateSubtreeHeight(nodeId) : 1;
-    if (targetDepth + nodeHeight > LIMITS.FOLDER_NESTING_DEPTH) {
-      throw new ApiError(
-        409,
-        'LIMIT_EXCEEDED',
-        `Maximum folder nesting depth of ${LIMITS.FOLDER_NESTING_DEPTH} exceeded`
-      );
-    }
-  }
-
-  // Name uniqueness in target folder
-  const existing = await findNodeByName(projectId, parentId, node.nameLower);
-  if (existing && existing.id !== nodeId) {
-    throw new ApiError(
-      409,
-      'NAME_CONFLICT',
-      'A file or folder with this name already exists in the target folder'
-    );
-  }
-
   const movedNode = await moveNodeRepo(nodeId, projectId, parentId);
+  emitTreeEvent(projectId, 'node:moved', { nodeId, node: movedNode }, req.user.id);
 
   return sendSuccess(res, { node: movedNode }, 200);
 });
@@ -320,6 +248,7 @@ export const changeFileLanguage = asyncHandler(async (req, res) => {
   }
 
   const updatedNode = await changeFileLanguageRepo(fileId, projectId, language);
+  emitTreeEvent(projectId, 'file:language', { nodeId: fileId, node: updatedNode }, req.user.id);
 
   return sendSuccess(res, { node: updatedNode }, 200);
 });
@@ -338,6 +267,8 @@ export const deleteNode = asyncHandler(async (req, res) => {
   }
 
   const deletedIds = await deleteNodeRepo(nodeId, projectId);
+  await cleanupDeletedNodes(projectId, deletedIds);
+  emitTreeEvent(projectId, 'node:deleted', { nodeId, deletedIds }, req.user.id);
 
   return sendSuccess(res, { deletedIds }, 200);
 });

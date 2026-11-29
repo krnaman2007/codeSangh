@@ -1,13 +1,48 @@
-import vm from 'node:vm';
-import { spawnSync } from 'node:child_process';
 import env from '../config/env.js';
 import { LIMITS } from '../constants/limits.js';
 import ApiError from '../utils/ApiError.js';
 
+const MAX_OUTPUT_BYTES = 100 * 1024; // 100 KB per stream (Blueprint Section 5.6 & 9.1)
+
+function getJudge0Settings() {
+  const apiUrl = (process.env.JUDGE0_API_URL || env.JUDGE0_API_URL || '').trim().replace(/\/+$/, '');
+  const apiKey = (process.env.JUDGE0_API_KEY !== undefined ? process.env.JUDGE0_API_KEY : env.JUDGE0_API_KEY || '').trim();
+  const apiHost = (process.env.JUDGE0_API_HOST !== undefined ? process.env.JUDGE0_API_HOST : env.JUDGE0_API_HOST || '').trim();
+  const requestTimeoutMs =
+    parseInt(process.env.JUDGE0_REQUEST_TIMEOUT_MS, 10) || 5000;
+  const pollIntervalMs =
+    parseInt(process.env.JUDGE0_POLL_INTERVAL_MS, 10) || 500;
+  const pollTimeoutMs =
+    parseInt(process.env.JUDGE0_POLL_TIMEOUT_MS, 10) || 15_000;
+
+  const isRapidApi = apiUrl.toLowerCase().includes('rapidapi');
+
+  return {
+    apiUrl,
+    apiKey,
+    apiHost,
+    isRapidApi,
+    requestTimeoutMs,
+    pollIntervalMs,
+    pollTimeoutMs,
+  };
+}
+
 /**
- * Maps Judge0 status IDs to DevSync standard status strings
+ * Returns true when Judge0 credentials/endpoint are configured cleanly.
+ * RapidAPI endpoints require an API key; self-hosted / direct endpoints require a valid URL.
  */
-function mapJudge0Status(statusId) {
+export function isJudge0Configured() {
+  const { apiUrl, apiKey, isRapidApi } = getJudge0Settings();
+  if (!apiUrl) return false;
+  if (isRapidApi && !apiKey) return false;
+  return true;
+}
+
+/**
+ * Maps Judge0 status IDs to DevSync standard status strings (Blueprint Section 9.1)
+ */
+export function mapJudge0Status(statusId) {
   switch (statusId) {
     case 3:
       return 'success'; // Accepted
@@ -16,182 +51,205 @@ function mapJudge0Status(statusId) {
     case 6:
       return 'compilation_error'; // Compilation Error
     default:
-      return 'error'; // Runtime Error, Memory Limit, etc.
+      return 'error'; // Wrong Answer, Runtime Error (7-12), System Error (13-14)
   }
 }
 
-/**
- * Executes JavaScript code locally in an isolated VM sandbox to catch real syntax and runtime errors
- */
-function executeJavaScriptLocally(sourceCode) {
-  const startTime = Date.now();
-  let stdoutLogs = [];
-  let stderrLogs = [];
-
-  const sandbox = {
-    console: {
-      log: (...args) => stdoutLogs.push(args.map(String).join(' ')),
-      error: (...args) => stderrLogs.push(args.map(String).join(' ')),
-      warn: (...args) => stdoutLogs.push('[WARN] ' + args.map(String).join(' ')),
-      info: (...args) => stdoutLogs.push(args.map(String).join(' ')),
-    },
-    setTimeout: undefined,
-    setInterval: undefined,
-    process: undefined,
-  };
-
-  const context = vm.createContext(sandbox);
-
-  try {
-    const script = new vm.Script(sourceCode);
-    script.runInContext(context, { timeout: 3000 }); // 3s timeout
-    const executionTime = (Date.now() - startTime) / 1000;
-
-    return {
-      status: 'success',
-      stdout: stdoutLogs.length > 0 ? stdoutLogs.join('\n') + '\n' : '',
-      stderr: stderrLogs.length > 0 ? stderrLogs.join('\n') + '\n' : null,
-      compileOutput: null,
-      time: executionTime,
-      memory: 2048,
-    };
-  } catch (err) {
-    const executionTime = (Date.now() - startTime) / 1000;
-    const isTimeout = err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT';
-
-    return {
-      status: isTimeout ? 'timeout' : 'error',
-      stdout: stdoutLogs.length > 0 ? stdoutLogs.join('\n') + '\n' : null,
-      stderr: err.stack || err.message,
-      compileOutput: err.name === 'SyntaxError' ? err.message : null,
-      time: executionTime,
-      memory: 2048,
-    };
-  }
+function capOutputUtf8(text) {
+  if (text === null || text === undefined) return null;
+  const str = String(text);
+  if (Buffer.byteLength(str, 'utf8') <= MAX_OUTPUT_BYTES) return str;
+  return Buffer.from(str, 'utf8').subarray(0, MAX_OUTPUT_BYTES).toString('utf8');
 }
 
-/**
- * Executes Python code locally if Python is installed on the machine
- */
-function executePythonLocally(sourceCode, stdin = '') {
-  const startTime = Date.now();
+function decodeBase64Field(val) {
+  if (val === null || val === undefined || val === '') return null;
   try {
-    const result = spawnSync('python', ['-c', sourceCode], {
-      input: stdin,
-      timeout: 5000,
-      encoding: 'utf8',
-      maxBuffer: 1024 * 1024,
-    });
-
-    const executionTime = (Date.now() - startTime) / 1000;
-
-    if (result.error && result.error.code === 'ETIMEDOUT') {
-      return {
-        status: 'timeout',
-        stdout: result.stdout || null,
-        stderr: 'Execution timed out (5s limit exceeded)',
-        compileOutput: null,
-        time: 5.0,
-        memory: 4096,
-      };
-    }
-
-    if (result.status !== 0 || result.stderr) {
-      return {
-        status: 'error',
-        stdout: result.stdout || null,
-        stderr: result.stderr || 'Runtime error occurred',
-        compileOutput: null,
-        time: executionTime,
-        memory: 4096,
-      };
-    }
-
-    return {
-      status: 'success',
-      stdout: result.stdout || '',
-      stderr: null,
-      compileOutput: null,
-      time: executionTime,
-      memory: 4096,
-    };
+    const cleaned = String(val).replace(/\s+/g, '');
+    const decoded = Buffer.from(cleaned, 'base64').toString('utf8');
+    return capOutputUtf8(decoded);
   } catch {
-    return null;
+    return capOutputUtf8(String(val));
+  }
+}
+
+function buildHeaders(settings) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (settings.apiKey) {
+    if (settings.isRapidApi) {
+      headers['x-rapidapi-key'] = settings.apiKey;
+      if (settings.apiHost) headers['x-rapidapi-host'] = settings.apiHost;
+    } else {
+      headers['X-Auth-Token'] = settings.apiKey;
+    }
+  }
+  return headers;
+}
+
+async function fetchWithTimeout(url, options, timeoutMs) {
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      throw new ApiError(
+        504,
+        'EXECUTION_FAILED',
+        'Judge0 execution provider timed out while responding.'
+      );
+    }
+    throw new ApiError(
+      503,
+      'JUDGE0_UNAVAILABLE',
+      'Code execution service (Judge0) is unreachable.'
+    );
   }
 }
 
 /**
- * Executes source code via Judge0 API, or local execution engine if offline/no key
+ * Executes source code exclusively via remote/self-hosted Judge0 API using
+ * base64-encoded async submission (`wait=false`) + bounded polling (Blueprint Section 9.1).
  */
 export async function executeCode({ sourceCode, judge0Id, stdin = '' }) {
-  const isRapidApi = env.JUDGE0_API_URL.includes('rapidapi') || (env.JUDGE0_API_HOST && env.JUDGE0_API_HOST.includes('rapidapi'));
-  const hasLiveUrl = env.JUDGE0_API_URL && !isRapidApi; // e.g. https://ce.judge0.com (public server without rapidapi)
-
-  // 1. If RapidAPI key is set OR a direct public Judge0 endpoint is provided, call real Judge0 API
-  if (env.JUDGE0_API_KEY || hasLiveUrl) {
-    const endpoint = `${env.JUDGE0_API_URL.replace(/\/+$/, '')}/submissions?base64_encoded=false&wait=true`;
-    const headers = { 'Content-Type': 'application/json' };
-
-    if (env.JUDGE0_API_KEY) {
-      if (isRapidApi) {
-        headers['x-rapidapi-key'] = env.JUDGE0_API_KEY;
-        headers['x-rapidapi-host'] = env.JUDGE0_API_HOST;
-      } else {
-        headers['X-Auth-Token'] = env.JUDGE0_API_KEY;
-      }
-    }
-
-    const payload = {
-      source_code: sourceCode,
-      language_id: judge0Id,
-      stdin: stdin || null,
-      cpu_time_limit: LIMITS.JUDGE0_CPU_LIMIT_SEC,
-      memory_limit: LIMITS.JUDGE0_MEMORY_LIMIT_KB,
-    };
-
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        const status = mapJudge0Status(data.status?.id);
-
-        return {
-          status,
-          stdout: data.stdout || null,
-          stderr: data.stderr || null,
-          compileOutput: data.compile_output || null,
-          time: data.time ? parseFloat(data.time) : null,
-          memory: data.memory ? parseInt(data.memory, 10) : null,
-        };
-      }
-    } catch {
-      // If network fails, proceed to local execution
-    }
+  if (!isJudge0Configured()) {
+    throw new ApiError(
+      503,
+      'JUDGE0_UNAVAILABLE',
+      'Code execution service (Judge0) is unavailable or not configured.'
+    );
   }
 
-  // 2. Local execution: Real JavaScript execution via VM sandbox (catches real errors!)
-  if (judge0Id === 63) {
-    return executeJavaScriptLocally(sourceCode);
-  }
+  const settings = getJudge0Settings();
+  const headers = buildHeaders(settings);
+  const startMs = Date.now();
 
-  // 3. Local execution: Real Python execution if python is available
-  if (judge0Id === 71) {
-    const pyResult = executePythonLocally(sourceCode, stdin);
-    if (pyResult) return pyResult;
-  }
-
-  // 4. Default fallback simulation
-  return {
-    status: 'success',
-    stdout: `[DevSync Sandbox] Code executed.\n`,
-    stderr: null,
-    compileOutput: null,
-    time: 0.045,
-    memory: 1240,
+  const submitUrl = `${settings.apiUrl}/submissions?base64_encoded=true&wait=false`;
+  const submitPayload = {
+    language_id: judge0Id,
+    source_code: Buffer.from(sourceCode || '', 'utf8').toString('base64'),
+    stdin: Buffer.from(stdin || '', 'utf8').toString('base64'),
+    cpu_time_limit: LIMITS.JUDGE0_CPU_LIMIT_SEC,
+    memory_limit: LIMITS.JUDGE0_MEMORY_LIMIT_KB,
   };
+
+  const submitRes = await fetchWithTimeout(
+    submitUrl,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(submitPayload),
+    },
+    settings.requestTimeoutMs
+  );
+
+  if (submitRes.status === 429) {
+    throw new ApiError(429, 'RATE_LIMITED', 'Judge0 provider rate limit reached.');
+  }
+  if (submitRes.status === 401 || submitRes.status === 403 || submitRes.status >= 500) {
+    throw new ApiError(
+      503,
+      'JUDGE0_UNAVAILABLE',
+      `Code execution service (Judge0) returned HTTP ${submitRes.status}.`
+    );
+  }
+  if (!submitRes.ok) {
+    throw new ApiError(
+      502,
+      'EXECUTION_FAILED',
+      `Judge0 rejected execution submission (HTTP ${submitRes.status}).`
+    );
+  }
+
+  let submitJson;
+  try {
+    submitJson = await submitRes.json();
+  } catch {
+    throw new ApiError(502, 'EXECUTION_FAILED', 'Invalid response from Judge0 submission API.');
+  }
+
+  const token = submitJson?.token;
+  if (!token) {
+    throw new ApiError(502, 'EXECUTION_FAILED', 'Judge0 did not return a submission token.');
+  }
+
+  const pollUrl = `${settings.apiUrl}/submissions/${encodeURIComponent(token)}?base64_encoded=true&fields=status,stdout,stderr,compile_output,time,memory,exit_code`;
+  const deadline = Date.now() + settings.pollTimeoutMs;
+  const maxPolls = Math.max(1, Math.ceil(settings.pollTimeoutMs / settings.pollIntervalMs) + 2);
+
+  for (let attempt = 0; attempt < maxPolls; attempt++) {
+    const pollRes = await fetchWithTimeout(
+      pollUrl,
+      { method: 'GET', headers },
+      settings.requestTimeoutMs
+    );
+
+    if (pollRes.status === 429) {
+      throw new ApiError(429, 'RATE_LIMITED', 'Judge0 provider rate limit reached while polling.');
+    }
+    if (pollRes.status >= 500 || pollRes.status === 401 || pollRes.status === 403) {
+      throw new ApiError(
+        503,
+        'JUDGE0_UNAVAILABLE',
+        `Judge0 polling unavailable (HTTP ${pollRes.status}).`
+      );
+    }
+    if (!pollRes.ok) {
+      throw new ApiError(
+        502,
+        'EXECUTION_FAILED',
+        `Judge0 polling failed (HTTP ${pollRes.status}).`
+      );
+    }
+
+    let data;
+    try {
+      data = await pollRes.json();
+    } catch {
+      throw new ApiError(502, 'EXECUTION_FAILED', 'Invalid JSON while polling Judge0.');
+    }
+
+    const statusId = data?.status?.id;
+    if (typeof statusId === 'number' && statusId > 2) {
+      const mappedStatus = mapJudge0Status(statusId);
+      const parsedTime =
+        data.time !== null && data.time !== undefined && data.time !== '' && !Number.isNaN(Number(data.time))
+          ? Number(data.time)
+          : null;
+      const parsedMemory =
+        data.memory !== null && data.memory !== undefined && data.memory !== '' && !Number.isNaN(Number(data.memory))
+          ? parseInt(data.memory, 10)
+          : null;
+
+      return {
+        status: mappedStatus,
+        statusId,
+        statusDescription: data.status?.description || mappedStatus,
+        stdout: decodeBase64Field(data.stdout),
+        stderr: decodeBase64Field(data.stderr),
+        compileOutput: decodeBase64Field(data.compile_output),
+        exitCode:
+          data.exit_code !== null && data.exit_code !== undefined
+            ? Number(data.exit_code)
+            : statusId === 3
+              ? 0
+              : 1,
+        time: parsedTime,
+        memory: parsedMemory,
+        durationMs: Date.now() - startMs,
+        token: String(token),
+      };
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(settings.pollIntervalMs, remaining)));
+  }
+
+  throw new ApiError(
+    504,
+    'EXECUTION_FAILED',
+    'Code execution timed out while waiting for Judge0 result.'
+  );
 }

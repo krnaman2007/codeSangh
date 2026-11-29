@@ -3,13 +3,15 @@ import { Awareness, encodeAwarenessUpdate, applyAwarenessUpdate } from 'y-protoc
 import type { MonacoBinding } from 'y-monaco';
 import type * as monaco from 'monaco-editor';
 
+export type YjsChangeOrigin = 'sync' | 'remote' | 'local';
+
 export interface YjsDocumentEntry {
   fileId: string;
   doc: Y.Doc;
   yText: Y.Text;
+  undoManager: Y.UndoManager;
   awareness: Awareness;
   binding: MonacoBinding | null;
-  seeded: boolean;
 }
 
 export interface YjsUserAwarenessState {
@@ -19,6 +21,10 @@ export interface YjsUserAwarenessState {
     color: string;
   };
 }
+
+type LocalUpdateCallback = (fileId: string, update: Uint8Array) => void;
+type AwarenessChangeCallback = (fileId: string, update: Uint8Array) => void;
+type ContentChangeListener = (fileId: string, content: string, origin: YjsChangeOrigin) => void;
 
 export function pickCollaboratorColor(userId: string): string {
   const palette = ['#5E5CE6', '#14B8A6', '#F59E0B', '#EC4899', '#38BDF8', '#A78BFA'];
@@ -31,18 +37,43 @@ export function pickCollaboratorColor(userId: string): string {
 
 export class YjsWorkspaceManager {
   private entries = new Map<string, YjsDocumentEntry>();
+  private callbacks = new Map<
+    string,
+    { onLocalUpdate?: LocalUpdateCallback; onAwarenessChange?: AwarenessChangeCallback }
+  >();
+  private pendingRemoteUpdates = new Map<
+    string,
+    Array<{ update: Uint8Array; origin: 'sync' | 'remote' }>
+  >();
+  private pendingRemoteAwareness = new Map<string, Uint8Array[]>();
+  private contentListener: ContentChangeListener | null = null;
+
+  setContentListener(listener: ContentChangeListener | null): void {
+    this.contentListener = listener;
+  }
+
+  private emitContentChange(fileId: string, yText: Y.Text, origin: YjsChangeOrigin): void {
+    this.contentListener?.(fileId, yText.toString(), origin);
+  }
 
   getOrCreateDoc(
     fileId: string,
     user: { id: string; name: string; color?: string },
-    onLocalUpdate?: (fileId: string, update: Uint8Array) => void,
-    onAwarenessChange?: (fileId: string, update: Uint8Array) => void
+    onLocalUpdate?: LocalUpdateCallback,
+    onAwarenessChange?: AwarenessChangeCallback
   ): YjsDocumentEntry {
+    this.callbacks.set(fileId, { onLocalUpdate, onAwarenessChange });
+
     const existing = this.entries.get(fileId);
-    if (existing) return existing;
+    if (existing) {
+      return existing;
+    }
 
     const doc = new Y.Doc();
     const yText = doc.getText('monaco');
+    const undoManager = new Y.UndoManager(yText, {
+      trackedOrigins: new Set<unknown>([null, 'monaco', 'ai-apply', 'ai-insert']),
+    });
     const awareness = new Awareness(doc);
 
     const color = user.color || pickCollaboratorColor(user.id);
@@ -52,65 +83,157 @@ export class YjsWorkspaceManager {
       color,
     });
 
-    if (onLocalUpdate) {
-      doc.on('update', (update: Uint8Array, origin: unknown) => {
-        if (origin !== 'remote') {
-          onLocalUpdate(fileId, update);
-        }
-      });
-    }
+    doc.on('update', (update: Uint8Array, origin: unknown) => {
+      const normalizedOrigin: YjsChangeOrigin =
+        origin === 'sync' ? 'sync' : origin === 'remote' ? 'remote' : 'local';
+      this.emitContentChange(fileId, yText, normalizedOrigin);
 
-    if (onAwarenessChange) {
-      awareness.on('update', ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) => {
+      if (normalizedOrigin === 'local') {
+        this.callbacks.get(fileId)?.onLocalUpdate?.(fileId, update);
+      }
+    });
+
+    awareness.on(
+      'update',
+      (
+        {
+          added,
+          updated,
+          removed,
+        }: { added: number[]; updated: number[]; removed: number[] },
+        origin: unknown
+      ) => {
         if (origin === 'remote') return;
         const changed = added.concat(updated, removed);
         if (changed.length > 0) {
-          onAwarenessChange(fileId, encodeAwarenessUpdate(awareness, changed));
+          this.callbacks
+            .get(fileId)
+            ?.onAwarenessChange?.(fileId, encodeAwarenessUpdate(awareness, changed));
         }
-      });
-    }
+      }
+    );
 
     const entry: YjsDocumentEntry = {
       fileId,
       doc,
       yText,
+      undoManager,
       awareness,
       binding: null,
-      seeded: false,
     };
 
     this.entries.set(fileId, entry);
+
+    // Flush any remote updates or awareness states received before local doc creation
+    const bufferedUpdates = this.pendingRemoteUpdates.get(fileId);
+    if (bufferedUpdates && bufferedUpdates.length > 0) {
+      this.pendingRemoteUpdates.delete(fileId);
+      for (const item of bufferedUpdates) {
+        Y.applyUpdate(doc, item.update, item.origin);
+      }
+    }
+
+    const bufferedAwareness = this.pendingRemoteAwareness.get(fileId);
+    if (bufferedAwareness && bufferedAwareness.length > 0) {
+      this.pendingRemoteAwareness.delete(fileId);
+      for (const awBytes of bufferedAwareness) {
+        applyAwarenessUpdate(awareness, awBytes, 'remote');
+      }
+    }
+
     return entry;
   }
 
-  seedInitialContent(fileId: string, initialContent: string): void {
+  applyRemoteUpdate(
+    fileId: string,
+    update: Uint8Array,
+    origin: 'sync' | 'remote' = 'remote'
+  ): void {
     const entry = this.entries.get(fileId);
-    if (!entry || entry.seeded) return;
-    entry.seeded = true;
-    if (entry.yText.length === 0 && initialContent.length > 0) {
-      entry.doc.transact(() => {
-        entry.yText.insert(0, initialContent);
-      }, 'seed');
+    if (!entry) {
+      const queue = this.pendingRemoteUpdates.get(fileId) ?? [];
+      queue.push({ update: new Uint8Array(update), origin });
+      this.pendingRemoteUpdates.set(fileId, queue);
+      return;
     }
-  }
-
-  applyRemoteUpdate(fileId: string, update: Uint8Array): void {
-    const entry = this.entries.get(fileId);
-    if (!entry) return;
-    entry.seeded = true;
-    Y.applyUpdate(entry.doc, update, 'remote');
+    Y.applyUpdate(entry.doc, update, origin);
   }
 
   applyRemoteAwareness(fileId: string, update: Uint8Array): void {
     const entry = this.entries.get(fileId);
-    if (!entry) return;
+    if (!entry) {
+      const queue = this.pendingRemoteAwareness.get(fileId) ?? [];
+      queue.push(new Uint8Array(update));
+      this.pendingRemoteAwareness.set(fileId, queue);
+      return;
+    }
     applyAwarenessUpdate(entry.awareness, update, 'remote');
+  }
+
+  replaceContent(fileId: string, nextContent: string, origin = 'ai-apply'): boolean {
+    const entry = this.entries.get(fileId);
+    if (!entry) return false;
+    const current = entry.yText.toString();
+    if (current === nextContent) return false;
+
+    entry.undoManager.stopCapturing();
+    entry.doc.transact(() => {
+      if (entry.yText.length > 0) {
+        entry.yText.delete(0, entry.yText.length);
+      }
+      if (nextContent.length > 0) {
+        entry.yText.insert(0, nextContent);
+      }
+    }, origin);
+    entry.undoManager.stopCapturing();
+    return true;
+  }
+
+  insertText(fileId: string, offset: number, deleteCount: number, text: string, origin = 'ai-insert'): boolean {
+    const entry = this.entries.get(fileId);
+    if (!entry) return false;
+    const clampedOffset = Math.max(0, Math.min(offset, entry.yText.length));
+    const clampedDelete = Math.max(0, Math.min(deleteCount, entry.yText.length - clampedOffset));
+    entry.undoManager.stopCapturing();
+    entry.doc.transact(() => {
+      if (clampedDelete > 0) {
+        entry.yText.delete(clampedOffset, clampedDelete);
+      }
+      if (text.length > 0) {
+        entry.yText.insert(clampedOffset, text);
+      }
+    }, origin);
+    entry.undoManager.stopCapturing();
+    return true;
+  }
+
+  undo(fileId: string): boolean {
+    const entry = this.entries.get(fileId);
+    if (!entry || !entry.undoManager.canUndo()) return false;
+    entry.undoManager.undo();
+    return true;
+  }
+
+  getContent(fileId: string): string | null {
+    const entry = this.entries.get(fileId);
+    if (!entry) return null;
+    return entry.yText.toString();
   }
 
   encodeFullState(fileId: string): Uint8Array | null {
     const entry = this.entries.get(fileId);
     if (!entry) return null;
     return Y.encodeStateAsUpdate(entry.doc);
+  }
+
+  encodeStateVector(fileId: string): Uint8Array | null {
+    const entry = this.entries.get(fileId);
+    if (!entry) return null;
+    return Y.encodeStateVector(entry.doc);
+  }
+
+  getDocIfLoaded(fileId: string): YjsDocumentEntry | undefined {
+    return this.entries.get(fileId);
   }
 
   attachMonaco(
@@ -130,7 +253,7 @@ export class YjsWorkspaceManager {
     let activeBinding: MonacoBinding | null = null;
 
     void import('y-monaco').then(({ MonacoBinding: RuntimeMonacoBinding }) => {
-      if (cancelled || !this.entries.has(fileId)) return;
+      if (cancelled || this.entries.get(fileId) !== entry) return;
       activeBinding = new RuntimeMonacoBinding(
         entry.yText,
         model,
@@ -142,6 +265,9 @@ export class YjsWorkspaceManager {
 
     return () => {
       cancelled = true;
+      if (entry.awareness) {
+        entry.awareness.setLocalStateField('selection', null);
+      }
       if (activeBinding && entry.binding === activeBinding) {
         activeBinding.destroy();
         entry.binding = null;
@@ -150,6 +276,9 @@ export class YjsWorkspaceManager {
   }
 
   destroyFile(fileId: string): void {
+    this.pendingRemoteUpdates.delete(fileId);
+    this.pendingRemoteAwareness.delete(fileId);
+    this.callbacks.delete(fileId);
     const entry = this.entries.get(fileId);
     if (!entry) return;
     entry.binding?.destroy();
@@ -159,6 +288,9 @@ export class YjsWorkspaceManager {
   }
 
   destroyAll(): void {
+    this.pendingRemoteUpdates.clear();
+    this.pendingRemoteAwareness.clear();
+    this.callbacks.clear();
     for (const fileId of Array.from(this.entries.keys())) {
       this.destroyFile(fileId);
     }

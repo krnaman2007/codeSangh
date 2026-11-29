@@ -14,7 +14,7 @@ import {
   Terminal as TerminalIcon,
   Trash2,
 } from 'lucide-react';
-import type { ApiExecutionRecord } from '../api/types';
+import type { ApiExecutionFallback, ApiExecutionRecord } from '../api/types';
 import type { WorkspaceCapabilities } from '../hooks/usePermissions';
 import { useClearExecutionsMutation, useExecutionDetailQuery, useExecutionsQuery } from '../hooks/useExecutions';
 import { getLanguageMeta } from '../utils/fileTree';
@@ -31,6 +31,8 @@ interface ExecutionPanelProps {
   activeTab: WorkspaceBottomTab;
   onTabChange: (tab: WorkspaceBottomTab) => void;
   latestExecution: ApiExecutionRecord | null;
+  latestFallback?: ApiExecutionFallback | null;
+  remoteRunner?: { userName: string; fileName: string } | null;
   isRunning: boolean;
   stdin: string;
   onStdinChange: (value: string) => void;
@@ -83,6 +85,8 @@ export function ExecutionPanel({
   activeTab,
   onTabChange,
   latestExecution,
+  latestFallback = null,
+  remoteRunner = null,
   isRunning,
   stdin,
   onStdinChange,
@@ -92,17 +96,25 @@ export function ExecutionPanel({
   const [height, setHeight] = useState(248);
   const [collapsed, setCollapsed] = useState(false);
 
-  // History filters & pagination
+  // History filters & pagination (server-side)
   const [pageOffset, setPageOffset] = useState(0);
   const pageLimit = 15;
   const [fileFilter, setFileFilter] = useState<string>('all');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'success' | 'error'>('all');
-  const [dateFilter, setDateFilter] = useState<'all' | 'today' | '7d'>('all');
+  const [statusFilter, setStatusFilter] = useState<
+    'all' | 'success' | 'errors' | 'timeout' | 'compilation_error' | 'error'
+  >('all');
+  const [dateFilter, setDateFilter] = useState<'all' | 'today' | '7d' | '30d'>('all');
   const [selectedExecutionId, setSelectedExecutionId] = useState<string | null>(null);
-  const [detailTab, setDetailTab] = useState<'stdout' | 'stderr' | 'meta'>('stdout');
+  const [detailTab, setDetailTab] = useState<'stdout' | 'stderr' | 'source' | 'stdin' | 'meta'>(
+    'stdout'
+  );
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
 
-  const historyQuery = useExecutionsQuery(projectId, pageOffset, pageLimit);
+  const historyQuery = useExecutionsQuery(projectId, pageOffset, pageLimit, {
+    fileId: fileFilter === 'all' ? undefined : fileFilter,
+    status: statusFilter,
+    range: dateFilter,
+  });
   const detailQuery = useExecutionDetailQuery(projectId, selectedExecutionId);
   const clearMutation = useClearExecutionsMutation(projectId);
 
@@ -127,21 +139,7 @@ export function ExecutionPanel({
     [nodes]
   );
 
-  const filteredExecutions = useMemo(() => {
-    const items = historyQuery.data?.executions ?? [];
-    const now = Date.now();
-    return items.filter((rec) => {
-      if (fileFilter !== 'all' && rec.fileId !== fileFilter) return false;
-      if (statusFilter === 'success' && rec.status !== 'success') return false;
-      if (statusFilter === 'error' && rec.status === 'success') return false;
-      if (dateFilter !== 'all') {
-        const ageMs = now - new Date(rec.createdAt).getTime();
-        const maxMs = dateFilter === 'today' ? 24 * 60 * 60 * 1000 : 7 * 24 * 60 * 60 * 1000;
-        if (ageMs > maxMs) return false;
-      }
-      return true;
-    });
-  }, [historyQuery.data?.executions, fileFilter, statusFilter, dateFilter]);
+  const filteredExecutions = historyQuery.data?.executions ?? [];
 
   const totalExecutions = historyQuery.data?.total ?? 0;
   const selectedDetail = detailQuery.data?.execution ?? null;
@@ -237,10 +235,9 @@ export function ExecutionPanel({
         </button>
       </div>
 
-      {!collapsed && (
-        <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
-          {/* Output Tab */}
-          {activeTab === 'output' && (
+      <div className={collapsed ? 'hidden' : 'flex-1 min-h-0 overflow-hidden flex flex-col'}>
+        {/* Output Tab */}
+        {activeTab === 'output' && (
             <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
               {/* Stdin Input */}
               <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-[var(--border-hairline)] p-3 flex flex-col bg-[#08080C]">
@@ -266,6 +263,18 @@ export function ExecutionPanel({
 
               {/* Execution Result */}
               <div className="lg:col-span-8 overflow-y-auto p-4 font-mono text-[12px]">
+                {remoteRunner && !isRunning && (
+                  <div
+                    role="status"
+                    className="mb-3 px-3 py-1.5 rounded-md bg-[var(--accent-soft)] border border-[var(--accent-primary)]/35 text-[11px] text-[#c7d2fe] flex items-center gap-2"
+                  >
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span>
+                      {remoteRunner.userName} is running {remoteRunner.fileName}…
+                    </span>
+                  </div>
+                )}
+
                 {isRunning ? (
                   <div className="flex items-center gap-2.5 text-[var(--text-secondary)]">
                     <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-primary)]" />
@@ -287,6 +296,11 @@ export function ExecutionPanel({
                   </p>
                 ) : (
                   <div className="space-y-3">
+                    {latestFallback && (
+                      <div className="px-3 py-1.5 rounded-md bg-[var(--state-warning-bg)] border border-[var(--state-warning-border)] text-[11px] text-[#fde047]">
+                        Fallback active: {latestFallback.message}
+                      </div>
+                    )}
                     <div className="flex flex-wrap items-center gap-3 pb-2.5 border-b border-[var(--border-hairline)] text-[11px]">
                       <StatusChip tone={mapStatusTone(latestExecution.status)}>
                         {latestExecution.status === 'success' ? (
@@ -299,9 +313,20 @@ export function ExecutionPanel({
                       <span className="text-[var(--text-primary)]">
                         {getLanguageMeta(latestExecution.language as SupportedLanguage).label}
                       </span>
+                      {latestExecution.backend && (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--surface-elevated)] border border-[var(--border-hairline)] text-[10px] text-[var(--text-secondary)]">
+                          {latestExecution.backend === 'environment' ? 'Container' : 'Judge0'}
+                        </span>
+                      )}
                       <span className="inline-flex items-center gap-1 text-[var(--text-secondary)]">
                         <Clock className="w-3 h-3" />
-                        <span>{formatDuration(latestExecution.time)}</span>
+                        <span>
+                          {latestExecution.time != null
+                            ? formatDuration(latestExecution.time)
+                            : latestExecution.durationMs != null
+                              ? `${latestExecution.durationMs}ms`
+                              : '—'}
+                        </span>
                       </span>
                       {latestExecution.memory != null && (
                         <span className="text-[var(--text-muted)]">
@@ -354,7 +379,10 @@ export function ExecutionPanel({
                   <select
                     aria-label="Filter history by file"
                     value={fileFilter}
-                    onChange={(e) => setFileFilter(e.target.value)}
+                    onChange={(e) => {
+                      setFileFilter(e.target.value);
+                      setPageOffset(0);
+                    }}
                     className="rounded bg-[var(--surface-base)] border border-[var(--border-hairline)] px-2 py-1 text-[12px] font-mono text-[var(--text-primary)]"
                   >
                     <option value="all">All files</option>
@@ -368,25 +396,41 @@ export function ExecutionPanel({
                   <select
                     aria-label="Filter history by status"
                     value={statusFilter}
-                    onChange={(e) =>
-                      setStatusFilter(e.target.value as 'all' | 'success' | 'error')
-                    }
+                    onChange={(e) => {
+                      setStatusFilter(
+                        e.target.value as
+                          | 'all'
+                          | 'success'
+                          | 'errors'
+                          | 'timeout'
+                          | 'compilation_error'
+                          | 'error'
+                      );
+                      setPageOffset(0);
+                    }}
                     className="rounded bg-[var(--surface-base)] border border-[var(--border-hairline)] px-2 py-1 text-[12px] text-[var(--text-primary)]"
                   >
                     <option value="all">All statuses</option>
                     <option value="success">Success</option>
-                    <option value="error">Errors &amp; Timeouts</option>
+                    <option value="errors">Errors &amp; Timeouts</option>
+                    <option value="compilation_error">Compile Errors</option>
+                    <option value="timeout">Timeouts</option>
+                    <option value="error">Runtime Errors</option>
                   </select>
 
                   <select
                     aria-label="Filter history by date"
                     value={dateFilter}
-                    onChange={(e) => setDateFilter(e.target.value as 'all' | 'today' | '7d')}
+                    onChange={(e) => {
+                      setDateFilter(e.target.value as 'all' | 'today' | '7d' | '30d');
+                      setPageOffset(0);
+                    }}
                     className="rounded bg-[var(--surface-base)] border border-[var(--border-hairline)] px-2 py-1 text-[12px] text-[var(--text-primary)]"
                   >
                     <option value="all">All time</option>
                     <option value="today">Last 24h</option>
                     <option value="7d">Last 7 days</option>
+                    <option value="30d">Last 30 days</option>
                   </select>
                 </div>
 
@@ -479,7 +523,7 @@ export function ExecutionPanel({
                               {formatTimestamp(rec.createdAt)}
                             </td>
                             <td className="py-2 px-4 text-[var(--text-primary)]">
-                              {rec.file?.name ?? 'Deleted file'}
+                              {rec.file?.name ?? rec.fileName ?? 'Deleted file'}
                               {!fileExists && (
                                 <span className="ml-2 text-[10px] text-[var(--text-muted)]">
                                   (deleted)
@@ -507,22 +551,25 @@ export function ExecutionPanel({
             </div>
           )}
 
-          {/* Terminal Tab */}
-          {activeTab === 'terminal' &&
-            (terminalSlot ?? (
+          {/* Terminal Tab (kept mounted while panel is hidden or collapsed to preserve terminal session) */}
+          <div
+            className={activeTab === 'terminal' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}
+            aria-hidden={activeTab !== 'terminal'}
+          >
+            {terminalSlot ?? (
               <div className="flex-1 flex items-center justify-center p-6 text-center">
                 <EmptyState
                   title="Integrated Terminal"
                   description={
                     permissions.canUseTerminal
-                      ? 'Interactive workspace shell initializes in Phase 6.'
+                      ? 'Interactive workspace terminal connects over Socket.IO.'
                       : permissions.denialReason('useTerminal')
                   }
                 />
               </div>
-            ))}
+            )}
+          </div>
         </div>
-      )}
 
       {/* Execution Detail Dialog */}
       <Dialog
@@ -571,9 +618,9 @@ export function ExecutionPanel({
             <div
               role="tablist"
               aria-label="Execution detail sections"
-              className="flex items-center gap-1 p-1 rounded-lg bg-[var(--surface-base)] border border-[var(--border-hairline)] w-fit"
+              className="flex items-center gap-1 p-1 rounded-lg bg-[var(--surface-base)] border border-[var(--border-hairline)] w-fit flex-wrap"
             >
-              {(['stdout', 'stderr', 'meta'] as const).map((t) => (
+              {(['stdout', 'stderr', 'source', 'stdin', 'meta'] as const).map((t) => (
                 <button
                   key={t}
                   type="button"
@@ -586,7 +633,15 @@ export function ExecutionPanel({
                       : 'text-[var(--text-secondary)]'
                   }`}
                 >
-                  {t === 'stdout' ? 'stdout' : t === 'stderr' ? 'stderr / compile' : 'metadata'}
+                  {t === 'stdout'
+                    ? 'stdout'
+                    : t === 'stderr'
+                      ? 'stderr / compile'
+                      : t === 'source'
+                        ? 'Source'
+                        : t === 'stdin'
+                          ? 'stdin'
+                          : 'metadata'}
                 </button>
               ))}
             </div>
@@ -610,17 +665,57 @@ export function ExecutionPanel({
                   </pre>
                 </div>
               )}
+              {detailTab === 'source' && (
+                <div className="space-y-2">
+                  {(selectedDetail.file?.path || selectedDetail.filePath || selectedDetail.file?.name || selectedDetail.fileName) && (
+                    <p className="text-[11px] text-[var(--text-muted)] border-b border-[var(--border-hairline)] pb-1.5">
+                      {selectedDetail.file?.path ||
+                        selectedDetail.filePath ||
+                        selectedDetail.file?.name ||
+                        selectedDetail.fileName}
+                    </p>
+                  )}
+                  <pre className="whitespace-pre-wrap text-[var(--text-primary)]">
+                    {selectedDetail.sourceCode ?? '(Source snapshot unavailable)'}
+                  </pre>
+                </div>
+              )}
+              {detailTab === 'stdin' && (
+                <pre className="whitespace-pre-wrap text-[var(--text-primary)]">
+                  {selectedDetail.stdin ? selectedDetail.stdin : '(No standard input provided)'}
+                </pre>
+              )}
               {detailTab === 'meta' && (
                 <dl className="grid grid-cols-2 gap-2 text-[12px]">
                   <dt className="text-[var(--text-muted)]">Execution ID</dt>
                   <dd className="text-[var(--text-primary)] truncate">{selectedDetail.id}</dd>
+                  <dt className="text-[var(--text-muted)]">Backend</dt>
+                  <dd className="text-[var(--text-primary)]">
+                    {selectedDetail.backend === 'environment' ? 'Project Container' : 'Judge0 Sandbox'}
+                  </dd>
+                  <dt className="text-[var(--text-muted)]">File Snapshot</dt>
+                  <dd className="text-[var(--text-primary)] truncate">
+                    {selectedDetail.file?.path ||
+                      selectedDetail.filePath ||
+                      selectedDetail.file?.name ||
+                      selectedDetail.fileName ||
+                      '—'}
+                  </dd>
                   <dt className="text-[var(--text-muted)]">Triggered By</dt>
                   <dd className="text-[var(--text-primary)]">
                     {selectedDetail.user?.name ?? selectedDetail.userId}
                   </dd>
+                  <dt className="text-[var(--text-muted)]">Exit Code</dt>
+                  <dd className="text-[var(--text-primary)]">
+                    {selectedDetail.exitCode != null ? selectedDetail.exitCode : '—'}
+                  </dd>
                   <dt className="text-[var(--text-muted)]">Time</dt>
                   <dd className="text-[var(--text-primary)]">
-                    {formatDuration(selectedDetail.time)}
+                    {selectedDetail.time != null
+                      ? formatDuration(selectedDetail.time)
+                      : selectedDetail.durationMs != null
+                        ? `${selectedDetail.durationMs}ms`
+                        : '—'}
                   </dd>
                   <dt className="text-[var(--text-muted)]">Memory</dt>
                   <dd className="text-[var(--text-primary)]">

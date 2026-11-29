@@ -110,6 +110,9 @@ export const updateContentSchema = z.object({
     content: z
       .string({ required_error: 'content is required' })
       .max(LIMITS.FILE_CONTENT_MAX_BYTES, { message: 'File content cannot exceed 1 MB' }),
+    clientSeq: z.number().int().nonnegative().optional(),
+    clientSessionId: z.string().trim().min(1).max(128).optional(),
+    baseUpdatedAt: z.string().datetime().optional(),
   }),
 });
 

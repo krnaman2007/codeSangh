@@ -12,10 +12,44 @@ import {
   setAccessToken,
   setUnauthorizedHandler,
 } from '../api/client';
-import type { ApiUser } from '../api/types';
+import { ApiClientError } from '../api/errors';
+import type { ApiUser, UserPreferences } from '../api/types';
 import { queryClient } from '../lib/queryClient';
 
 export type AuthStatus = 'bootstrapping' | 'authenticated' | 'unauthenticated';
+
+export interface LogoutResult {
+  serverRevoked: boolean;
+  error?: string;
+}
+
+export const DEFAULT_USER_PREFERENCES: UserPreferences = {
+  aiSuggestions: true,
+  suggestionDelayMs: 400,
+};
+
+export function normalizeUserPreferences(
+  raw: ApiUser['preferences'] | undefined
+): UserPreferences {
+  const prefs = typeof raw === 'object' && raw !== null ? raw : {};
+  const delayNum = Number((prefs as Record<string, unknown>).suggestionDelayMs);
+  return {
+    aiSuggestions:
+      typeof (prefs as Record<string, unknown>).aiSuggestions === 'boolean'
+        ? Boolean((prefs as Record<string, unknown>).aiSuggestions)
+        : DEFAULT_USER_PREFERENCES.aiSuggestions,
+    suggestionDelayMs: Number.isFinite(delayNum)
+      ? Math.min(2000, Math.max(200, Math.round(delayNum)))
+      : DEFAULT_USER_PREFERENCES.suggestionDelayMs,
+  };
+}
+
+export function normalizeAuthUser(user: ApiUser): ApiUser {
+  return {
+    ...user,
+    preferences: normalizeUserPreferences(user.preferences),
+  };
+}
 
 interface AuthContextValue {
   status: AuthStatus;
@@ -23,8 +57,9 @@ interface AuthContextValue {
   sessionExpired: boolean;
   login: (input: LoginInput) => Promise<ApiUser>;
   register: (input: RegisterInput) => Promise<ApiUser>;
-  logout: () => Promise<void>;
+  logout: () => Promise<LogoutResult>;
   refreshUser: () => Promise<ApiUser | null>;
+  updateCurrentUser: (nextUser: ApiUser) => void;
   clearSessionExpired: () => void;
 }
 
@@ -82,15 +117,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      if (refreshed.user) {
+        setUser(normalizeAuthUser(refreshed.user));
+        setStatus('authenticated');
+      }
+
       try {
         const meRes = await authApi.me(controller.signal);
         if (cancelled) return;
-        setUser(meRes.user);
+        setUser(normalizeAuthUser(meRes.user));
         setStatus('authenticated');
       } catch {
         if (cancelled) return;
-        setUser(refreshed.user ?? null);
-        setStatus(refreshed.user ? 'authenticated' : 'unauthenticated');
+        const fallbackUser = refreshed.user ? normalizeAuthUser(refreshed.user) : null;
+        setUser(fallbackUser);
+        setStatus(fallbackUser ? 'authenticated' : 'unauthenticated');
       }
     }
 
@@ -103,27 +144,36 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(async (input: LoginInput) => {
     const res = await authApi.login(input);
+    const normalized = normalizeAuthUser(res.user);
     setAccessToken(res.accessToken);
-    setUser(res.user);
+    setUser(normalized);
     setSessionExpired(false);
     setStatus('authenticated');
-    return res.user;
+    return normalized;
   }, []);
 
   const register = useCallback(async (input: RegisterInput) => {
     const res = await authApi.register(input);
+    const normalized = normalizeAuthUser(res.user);
     setAccessToken(res.accessToken);
-    setUser(res.user);
+    setUser(normalized);
     setSessionExpired(false);
     setStatus('authenticated');
-    return res.user;
+    return normalized;
   }, []);
 
-  const logout = useCallback(async () => {
+  const logout = useCallback(async (): Promise<LogoutResult> => {
+    let result: LogoutResult = { serverRevoked: true };
     try {
       await authApi.logout();
-    } catch {
-      // Clear local session state even if network logout fails
+    } catch (err) {
+      result = {
+        serverRevoked: false,
+        error:
+          err instanceof ApiClientError
+            ? err.userMessage
+            : 'Unable to revoke server session cleanly.',
+      };
     } finally {
       setAccessToken(null);
       setUser(null);
@@ -131,17 +181,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setStatus('unauthenticated');
       queryClient.clear();
     }
+    return result;
   }, []);
 
   const refreshUser = useCallback(async () => {
     try {
       const res = await authApi.me();
-      setUser(res.user);
+      const normalized = normalizeAuthUser(res.user);
+      setUser(normalized);
       setStatus('authenticated');
-      return res.user;
+      return normalized;
     } catch {
       return null;
     }
+  }, []);
+
+  const updateCurrentUser = useCallback((nextUser: ApiUser) => {
+    setUser(normalizeAuthUser(nextUser));
   }, []);
 
   const clearSessionExpired = useCallback(() => {
@@ -158,6 +214,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         register,
         logout,
         refreshUser,
+        updateCurrentUser,
         clearSessionExpired,
       }}
     >
@@ -169,7 +226,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 export function useAuth(): AuthContextValue {
   const ctx = useContext(AuthContext);
   if (!ctx) {
-    throw new Error('useAuth must be used within AuthProvider');
+    throw new Error('useAuth must be used inside an AuthProvider');
   }
   return ctx;
 }

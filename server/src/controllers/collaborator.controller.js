@@ -9,6 +9,11 @@ import {
 import { getProjectDetails } from '../repositories/project.repo.js';
 import { findUserByEmail } from '../repositories/user.repo.js';
 import { LIMITS } from '../constants/limits.js';
+import {
+  emitCollabChanged,
+  emitProjectAccessRevoked,
+  emitProjectRoleChanged,
+} from '../sockets/index.js';
 import { sendSuccess } from '../utils/respond.js';
 import ApiError from '../utils/ApiError.js';
 import asyncHandler from '../utils/asyncHandler.js';
@@ -82,6 +87,9 @@ export const inviteCollaborator = asyncHandler(async (req, res) => {
     invitedById: req.user.id,
   });
 
+  await emitProjectRoleChanged(projectId, targetUser.id, role, project.name);
+  emitCollabChanged(projectId, { action: 'added', userId: targetUser.id, collaborator });
+
   return sendSuccess(res, { collaborator }, 201);
 });
 
@@ -111,6 +119,8 @@ export const updateCollaborator = asyncHandler(async (req, res) => {
   }
 
   const collaborator = await updateCollaboratorRoleRepo(projectId, userId, role);
+  await emitProjectRoleChanged(projectId, userId, role, project.name);
+  emitCollabChanged(projectId, { action: 'updated', userId, collaborator });
 
   return sendSuccess(res, { collaborator }, 200);
 });
@@ -148,6 +158,8 @@ export const removeCollaborator = asyncHandler(async (req, res) => {
   }
 
   await removeCollaboratorRepo(projectId, userId);
+  await emitProjectAccessRevoked(projectId, userId, project.name);
+  emitCollabChanged(projectId, { action: 'removed', userId });
 
   return res.status(204).send();
 });

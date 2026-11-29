@@ -22,21 +22,88 @@ import {
   deleteUserConversation,
   getAiCompletion,
   completionCache,
+  setAiRepository,
 } from '../src/services/ai.service.js';
 import {
   getProjectSettings,
   updateProjectSettings,
+  setSettingsRepository,
 } from '../src/services/settings.service.js';
 import env from '../src/config/env.js';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const AI_STORAGE_DIR = path.resolve(__dirname, '../storage/ai');
+const mockSettingsStore = new Map();
+const mockSettingsRepo = {
+  async getProjectSettings(projectId) {
+    return mockSettingsStore.get(projectId) || {
+      aiEnabled: true,
+      updatedAt: new Date().toISOString(),
+    };
+  },
+  async upsertProjectSettings(projectId, { aiEnabled }) {
+    const rec = { aiEnabled: Boolean(aiEnabled), updatedAt: new Date().toISOString() };
+    mockSettingsStore.set(projectId, rec);
+    return rec;
+  },
+};
+
+const mockAiConvsStore = new Map();
+const mockAiRepo = {
+  async listConversations({ projectId, userId, page = 1, limit = 20 }) {
+    const items = Array.from(mockAiConvsStore.values())
+      .filter((c) => c.projectId === projectId && c.userId === userId)
+      .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+    const p = Math.max(1, parseInt(page, 10) || 1);
+    const l = Math.min(50, Math.max(1, parseInt(limit, 10) || 20));
+    const sliced = items.slice((p - 1) * l, p * l);
+    return {
+      items: sliced.map((c) => ({ id: c.id, title: c.title, updatedAt: c.updatedAt })),
+      page: p,
+      limit: l,
+      total: items.length,
+    };
+  },
+  async findConversationWithMessages({ projectId, userId, conversationId }) {
+    const c = mockAiConvsStore.get(conversationId);
+    if (!c || c.projectId !== projectId || c.userId !== userId) return null;
+    return c;
+  },
+  async createConversation({ id, projectId, userId, title }) {
+    const cid = id || crypto.randomUUID();
+    const conv = {
+      id: cid,
+      projectId,
+      userId,
+      title,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      messages: [],
+    };
+    mockAiConvsStore.set(cid, conv);
+    return conv;
+  },
+  async appendMessages({ conversationId, messages }) {
+    const conv = mockAiConvsStore.get(conversationId);
+    if (!conv) return [];
+    conv.messages.push(...messages);
+    conv.updatedAt = new Date().toISOString();
+    return messages;
+  },
+  async deleteConversation({ projectId, userId, conversationId }) {
+    const c = mockAiConvsStore.get(conversationId);
+    if (!c || c.projectId !== projectId || c.userId !== userId) return false;
+    return mockAiConvsStore.delete(conversationId);
+  },
+};
 
 test('AI Coding Assistant Module (Endpoint #63 - Mastermind M5)', async (t) => {
+  setSettingsRepository(mockSettingsRepo);
+  setAiRepository(mockAiRepo);
+  t.after(() => {
+    setSettingsRepository(null);
+    setAiRepository(null);
+    mockSettingsStore.clear();
+    mockAiConvsStore.clear();
+  });
   const testProjectId = '99999999-9999-4999-a999-999999999999';
   const testUserId = 'u9999999-9999-4999-a999-999999999999';
 
@@ -159,12 +226,7 @@ test('AI Coding Assistant Module (Endpoint #63 - Mastermind M5)', async (t) => {
   await t.test('Endpoints #64-#66: Conversations List, Get & Delete (Mastermind M5)', async () => {
     const userA = 'user-a-1111-4111-a111-111111111111';
     const userB = 'user-b-2222-4222-b222-222222222222';
-    const convDir = path.join(AI_STORAGE_DIR, testProjectId);
-
-    // Clean up test data
-    if (fs.existsSync(convDir)) {
-      await fs.promises.rm(convDir, { recursive: true, force: true });
-    }
+    mockAiConvsStore.clear();
 
     // 1. Initial conversations list should be empty
     const initial = await getUserConversations({
@@ -176,41 +238,34 @@ test('AI Coding Assistant Module (Endpoint #63 - Mastermind M5)', async (t) => {
     assert.equal(initial.total, 0);
     assert.deepEqual(initial.items, []);
 
-    // 2. Mock create conversations for User A
-    const userAFile = path.join(convDir, `${userA}.json`);
-    await fs.promises.mkdir(convDir, { recursive: true });
-
+    // 2. Seed conversations for User A in in-memory repository
     const conv1Id = 'cccc1111-1111-4111-a111-111111111111';
     const conv2Id = 'cccc2222-2222-4222-a222-222222222222';
 
-    const testConversations = [
-      {
-        id: conv1Id,
-        projectId: testProjectId,
-        userId: userA,
-        title: 'Older conversation about JavaScript loops',
-        createdAt: '2026-11-28T09:00:00.000Z',
-        updatedAt: '2026-11-28T09:00:00.000Z',
-        messages: [
-          { id: 'm1', role: 'user', content: 'How do loops work?' },
-          { id: 'm2', role: 'assistant', content: 'Loops in JS...' },
-        ],
-      },
-      {
-        id: conv2Id,
-        projectId: testProjectId,
-        userId: userA,
-        title: 'Newer conversation about Docker',
-        createdAt: '2026-11-28T10:00:00.000Z',
-        updatedAt: '2026-11-28T10:30:00.000Z',
-        messages: [
-          { id: 'm3', role: 'user', content: 'What is Docker?' },
-          { id: 'm4', role: 'assistant', content: 'Docker is a container platform...' },
-        ],
-      },
-    ];
-
-    await fs.promises.writeFile(userAFile, JSON.stringify(testConversations, null, 2), 'utf8');
+    mockAiConvsStore.set(conv1Id, {
+      id: conv1Id,
+      projectId: testProjectId,
+      userId: userA,
+      title: 'Older conversation about JavaScript loops',
+      createdAt: '2026-11-28T09:00:00.000Z',
+      updatedAt: '2026-11-28T09:00:00.000Z',
+      messages: [
+        { id: 'm1', role: 'user', content: 'How do loops work?' },
+        { id: 'm2', role: 'assistant', content: 'Loops in JS...' },
+      ],
+    });
+    mockAiConvsStore.set(conv2Id, {
+      id: conv2Id,
+      projectId: testProjectId,
+      userId: userA,
+      title: 'Newer conversation about Docker',
+      createdAt: '2026-11-28T10:00:00.000Z',
+      updatedAt: '2026-11-28T10:30:00.000Z',
+      messages: [
+        { id: 'm3', role: 'user', content: 'What is Docker?' },
+        { id: 'm4', role: 'assistant', content: 'Docker is a container platform...' },
+      ],
+    });
 
     // 3. Endpoint #64: List conversations - sorted newest first
     const listResult = await getUserConversations({
@@ -284,10 +339,7 @@ test('AI Coding Assistant Module (Endpoint #63 - Mastermind M5)', async (t) => {
     assert.equal(postDeleteList.total, 1);
     assert.equal(postDeleteList.items[0].id, conv2Id);
 
-    // Cleanup
-    if (fs.existsSync(convDir)) {
-      await fs.promises.rm(convDir, { recursive: true, force: true });
-    }
+    mockAiConvsStore.clear();
   });
 
   await t.test('Endpoint #67: aiCompleteSchema validation (Blueprint Page 35)', () => {
@@ -426,11 +478,7 @@ test('AI Coding Assistant Module (Endpoint #63 - Mastermind M5)', async (t) => {
 
   await t.test('Endpoint #68: Project settings and AI_DISABLED (403) enforcement', async () => {
     // 1. Initial settings defaults to aiEnabled: true
-    const settingsDir = path.resolve(__dirname, '../storage/settings');
-    const settingsFile = path.join(settingsDir, `${testProjectId}.json`);
-    if (fs.existsSync(settingsFile)) {
-      await fs.promises.unlink(settingsFile);
-    }
+    mockSettingsStore.delete(testProjectId);
 
     const initial = await getProjectSettings(testProjectId);
     assert.equal(initial.aiEnabled, true);
@@ -467,10 +515,7 @@ test('AI Coding Assistant Module (Endpoint #63 - Mastermind M5)', async (t) => {
     const reEnabled = await getProjectSettings(testProjectId);
     assert.equal(reEnabled.aiEnabled, true);
 
-    // Cleanup
-    if (fs.existsSync(settingsFile)) {
-      await fs.promises.unlink(settingsFile);
-    }
+    mockSettingsStore.delete(testProjectId);
   });
 
   await t.test('Endpoints #67 & #68: Role Permissions Matrix (Blueprint Page 19 & 35)', () => {

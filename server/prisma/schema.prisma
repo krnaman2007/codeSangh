@@ -21,43 +21,79 @@ enum NodeType {
   file
 }
 
+enum ExecBackend {
+  judge0
+  environment
+}
+
+enum ExecMode {
+  environment
+  judge0
+}
+
+enum EnvStatus {
+  draft
+  building
+  ready
+  failed
+}
+
+enum DebugStatus {
+  starting
+  running
+  paused
+  ended
+  failed
+}
+
+enum AiRole {
+  user
+  assistant
+}
+
 // 5.1 users (Blueprint Section 5.1)
 model User {
-  id            String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  name          String          @db.VarChar(50)
-  email         String          @unique @db.VarChar(254) // lowercase in zod: .toLowerCase()
-  passwordHash  String          @map("password_hash")
-  avatarColor   String          @map("avatar_color") @db.VarChar(7)
-  preferences   Json            @default("{\"aiSuggestions\":true,\"suggestionDelayMs\":400}")
-  lastLoginAt   DateTime?       @map("last_login_at") @db.Timestamptz
-  createdAt     DateTime        @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt     DateTime        @updatedAt @map("updated_at") @db.Timestamptz
+  id            String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name          String               @db.VarChar(50)
+  email         String               @unique @db.VarChar(254) // lowercase in zod: .toLowerCase()
+  passwordHash  String               @map("password_hash")
+  avatarColor   String               @map("avatar_color") @db.VarChar(7)
+  preferences   Json                 @default("{\"aiSuggestions\":true,\"suggestionDelayMs\":400}")
+  lastLoginAt   DateTime?            @map("last_login_at") @db.Timestamptz
+  createdAt     DateTime             @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime             @updatedAt @map("updated_at") @db.Timestamptz
 
-  sessions      Session[]
-  ownedProjects Project[]       @relation("ProjectOwner")
-  memberships   ProjectMember[] @relation("MemberUser")
-  invitesSent   ProjectMember[] @relation("MemberInviter")
-  nodesCreated  FileNode[]      @relation("NodeCreator")
-  nodesModified FileNode[]      @relation("NodeModifier")
-  executions    Execution[]     @relation("UserExecutions")
-  debugSessions DebugSession[]  @relation("UserDebugSessions")
+  sessions        Session[]
+  ownedProjects   Project[]            @relation("ProjectOwner")
+  memberships     ProjectMember[]      @relation("MemberUser")
+  invitesSent     ProjectMember[]      @relation("MemberInviter")
+  nodesCreated    FileNode[]           @relation("NodeCreator")
+  nodesModified   FileNode[]           @relation("NodeModifier")
+  executions      Execution[]          @relation("UserExecutions")
+  envUpdates      ProjectEnvironment[]
+  debugSessions   DebugSession[]       @relation("UserDebugSessions")
+  breakpoints     DebugBreakpoint[]
+  gitRepos        GitRepo[]
+  gitCredentials  GitCredential[]
+  gitCommits      GitCommit[]
+  aiConversations AiConversation[]
 
   @@map("users")
 }
 
 // 5.2 sessions / refresh tokens (Blueprint Section 5.2)
 model Session {
-  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId     String    @map("user_id") @db.Uuid
-  tokenHash  String    @unique @map("token_hash") @db.Char(64)
-  userAgent  String?   @map("user_agent")
-  ip         String?   // was INET
-  expiresAt  DateTime  @map("expires_at") @db.Timestamptz
-  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz
-  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt  DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash") @db.Char(64)
+  userAgent String?   @map("user_agent")
+  ip        String?
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime  @updatedAt @map("updated_at") @db.Timestamptz
 
-  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
   @@index([expiresAt])
@@ -66,18 +102,25 @@ model Session {
 
 // 5.3 projects (Blueprint Section 5.3)
 model Project {
-  id            String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  name          String          @db.VarChar(100)
-  nameLower     String          @map("name_lower") @db.VarChar(100) // set in repository: name.toLowerCase()
-  ownerId       String          @map("owner_id") @db.Uuid
-  createdAt     DateTime        @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt     DateTime        @updatedAt @map("updated_at") @db.Timestamptz
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name      String   @db.VarChar(100)
+  nameLower String   @map("name_lower") @db.VarChar(100) // set in repository: name.toLowerCase()
+  ownerId   String   @map("owner_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
 
-  owner         User            @relation("ProjectOwner", fields: [ownerId], references: [id], onDelete: Cascade)
-  members       ProjectMember[]
-  nodes         FileNode[]
-  executions    Execution[]
-  debugSessions DebugSession[]
+  owner            User                @relation("ProjectOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  members          ProjectMember[]
+  nodes            FileNode[]
+  executions       Execution[]
+  settings         ProjectSettings?
+  environment      ProjectEnvironment?
+  debugSessions    DebugSession[]
+  debugBreakpoints DebugBreakpoint[]
+  gitRepo          GitRepo?
+  gitCredential    GitCredential?
+  gitCommits       GitCommit[]
+  aiConversations  AiConversation[]
 
   @@unique([ownerId, nameLower])
   @@index([ownerId])
@@ -94,9 +137,9 @@ model ProjectMember {
   createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz
   updatedAt   DateTime   @updatedAt @map("updated_at") @db.Timestamptz
 
-  project     Project    @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  user        User       @relation("MemberUser", fields: [userId], references: [id], onDelete: Cascade)
-  invitedBy   User       @relation("MemberInviter", fields: [invitedById], references: [id])
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  user      User    @relation("MemberUser", fields: [userId], references: [id], onDelete: Cascade)
+  invitedBy User    @relation("MemberInviter", fields: [invitedById], references: [id], onDelete: Cascade)
 
   @@unique([projectId, userId])
   @@index([userId])
@@ -105,78 +148,231 @@ model ProjectMember {
 
 // 5.5 file_nodes (Blueprint Section 5.5)
 model FileNode {
-  id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  projectId        String         @map("project_id") @db.Uuid
-  parentId         String?        @map("parent_id") @db.Uuid
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  projectId        String   @map("project_id") @db.Uuid
+  parentId         String?  @map("parent_id") @db.Uuid
   type             NodeType
-  name             String         @db.VarChar(100)
-  nameLower        String         @map("name_lower") @db.VarChar(100)
-  language         String?        @db.VarChar(20)
-  content          String         @default("")
-  yjsState         Bytes?         @map("yjs_state")
-  size             Int            @default(0)
-  breakpoints      Json           @default("[]")
-  createdById      String?        @map("created_by") @db.Uuid
-  lastModifiedById String?        @map("last_modified_by") @db.Uuid
-  createdAt        DateTime       @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt        DateTime       @updatedAt @map("updated_at") @db.Timestamptz
+  name             String   @db.VarChar(100)
+  nameLower        String   @map("name_lower") @db.VarChar(100)
+  language         String?  @db.VarChar(20)
+  content          String   @default("")
+  yjsState         Bytes?   @map("yjs_state")
+  size             Int      @default(0)
+  breakpoints      Json     @default("[]")
+  createdById      String?  @map("created_by") @db.Uuid
+  lastModifiedById String?  @map("last_modified_by") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz
 
-  project          Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  parent           FileNode?      @relation("NodeTree", fields: [parentId], references: [id], onDelete: Cascade)
-  children         FileNode[]     @relation("NodeTree")
-  createdBy        User?          @relation("NodeCreator", fields: [createdById], references: [id], onDelete: SetNull)
-  lastModifiedBy   User?          @relation("NodeModifier", fields: [lastModifiedById], references: [id], onDelete: SetNull)
-  executions       Execution[]
+  project          Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  parent           FileNode?         @relation("NodeTree", fields: [parentId], references: [id], onDelete: Cascade)
+  children         FileNode[]        @relation("NodeTree")
+  createdBy        User?             @relation("NodeCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  lastModifiedBy   User?             @relation("NodeModifier", fields: [lastModifiedById], references: [id], onDelete: SetNull)
   debugSessions    DebugSession[]
+  debugBreakpoints DebugBreakpoint[]
 
   @@index([projectId])
   @@index([parentId])
   @@map("file_nodes")
 }
 
-// 5.6 executions (Blueprint Section 5.6)
+// 5.6 executions (Blueprint Section 5.6 - Immutable Execution Snapshots)
 model Execution {
-  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  projectId     String    @map("project_id") @db.Uuid
-  fileId        String?   @map("file_id") @db.Uuid
-  userId        String    @map("user_id") @db.Uuid
-  language      String    @db.VarChar(20)
-  status        String    @db.VarChar(50) // 'success' | 'error' | 'timeout' | 'compilation_error'
-  stdout        String?
-  stderr        String?
-  compileOutput String?   @map("compile_output")
-  time          Float?
-  memory        Int?
-  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  id                String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  projectId         String      @map("project_id") @db.Uuid
+  fileId            String      @map("file_id") @db.Uuid // NO FK relation on purpose: survives file deletion
+  userId            String      @map("user_id") @db.Uuid
+  fileName          String?     @map("file_name")
+  filePath          String?     @map("file_path")
+  language          String?     @db.VarChar(20)
+  languageId        Int?        @map("language_id")
+  backend           ExecBackend @default(judge0)
+  status            String?     @db.VarChar(50)
+  sourceCode        String?     @map("source_code")
+  stdin             String?
+  stdout            String?
+  stderr            String?
+  compileOutput     String?     @map("compile_output")
+  statusId          Int?        @map("status_id")
+  statusDescription String?     @map("status_description")
+  exitCode          Int?        @map("exit_code")
+  time              Decimal?    @db.Decimal(8, 3)
+  memory            Int?
+  durationMs        Int?        @map("duration_ms")
+  judge0Token       String?     @map("judge0_token")
+  createdAt         DateTime    @default(now()) @map("created_at") @db.Timestamptz
 
-  project       Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  file          FileNode? @relation(fields: [fileId], references: [id], onDelete: SetNull)
-  user          User      @relation("UserExecutions", fields: [userId], references: [id], onDelete: Cascade)
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  user    User    @relation("UserExecutions", fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([projectId, createdAt(sort: Desc)])
+  @@index([fileId, createdAt(sort: Desc)])
   @@map("executions")
 }
 
-// 5.7 debug_sessions (Mastermind Feature M1 - Blueprint & Section 4.1)
-model DebugSession {
-  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  projectId    String    @map("project_id") @db.Uuid
-  fileId       String    @map("file_id") @db.Uuid
-  startedById  String    @map("started_by") @db.Uuid
-  language     String    @db.VarChar(20)
-  debugAdapter String    @map("debug_adapter") @db.VarChar(50)
-  status       String    @default("active") @db.VarChar(20) // 'active' | 'paused' | 'stopped'
-  breakpoints  Json      @default("[]")
-  currentLine  Int?      @map("current_line")
-  variables    Json      @default("{}")
-  callStack    Json      @default("[]")
-  startedAt    DateTime  @default(now()) @map("started_at") @db.Timestamptz
-  stoppedAt    DateTime? @map("stopped_at") @db.Timestamptz
+// 5.8 Mastermind tables (Blueprint Section 5.8)
 
-  project      Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  file         FileNode  @relation(fields: [fileId], references: [id], onDelete: Cascade)
-  startedBy    User      @relation("UserDebugSessions", fields: [startedById], references: [id], onDelete: Cascade)
+model ProjectSettings {
+  projectId String   @id @map("project_id") @db.Uuid
+  aiEnabled Boolean  @default(true) @map("ai_enabled")
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@map("project_settings")
+}
+
+model ProjectEnvironment {
+  projectId      String    @id @map("project_id") @db.Uuid
+  runtime        String    @db.VarChar(20)
+  runtimeVersion String    @map("runtime_version") @db.VarChar(20)
+  dependencies   Json      @default("[]")
+  envVars        Json      @default("{}") @map("env_vars") // NON-secret values only
+  setupCommand   String?   @map("setup_command")
+  runCommand     String?   @map("run_command")
+  executionMode  ExecMode  @default(environment) @map("execution_mode")
+  configHash     String?   @map("config_hash") @db.Char(64)
+  imageTag       String?   @map("image_tag")
+  status         EnvStatus @default(draft)
+  buildLog       String?   @map("build_log")
+  builtAt        DateTime? @map("built_at") @db.Timestamptz
+  updatedById    String?   @map("updated_by") @db.Uuid
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  updatedBy User?   @relation(fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@map("project_environments")
+}
+
+model DebugSession {
+  id          String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  projectId   String      @map("project_id") @db.Uuid
+  fileId      String      @map("file_id") @db.Uuid
+  language    String      @db.VarChar(20)
+  adapter     String      @db.VarChar(50)
+  startedById String      @map("started_by") @db.Uuid
+  status      DebugStatus @default(running)
+  stopReason  String?     @map("stop_reason")
+  breakpoints Json        @default("[]")
+  currentLine Int?        @map("current_line")
+  variables   Json        @default("{}")
+  callStack   Json        @default("[]") @map("call_stack")
+  startedAt   DateTime    @default(now()) @map("started_at") @db.Timestamptz
+  endedAt     DateTime?   @map("ended_at") @db.Timestamptz
+
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  file      FileNode @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  startedBy User     @relation("UserDebugSessions", fields: [startedById], references: [id], onDelete: Cascade)
 
   @@index([projectId, status])
   @@map("debug_sessions")
+}
+
+model DebugBreakpoint {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  projectId   String   @map("project_id") @db.Uuid
+  fileId      String   @map("file_id") @db.Uuid
+  line        Int
+  condition   String?
+  logMessage  String?  @map("log_message")
+  enabled     Boolean  @default(true)
+  createdById String?  @map("created_by") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  file      FileNode @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  createdBy User?    @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@unique([fileId, line])
+  @@index([projectId, fileId])
+  @@map("debug_breakpoints")
+}
+
+model GitRepo {
+  projectId     String    @id @map("project_id") @db.Uuid
+  defaultBranch String    @default("main") @map("default_branch") @db.VarChar(100)
+  currentBranch String    @default("main") @map("current_branch") @db.VarChar(100)
+  remoteName    String    @default("origin") @map("remote_name") @db.VarChar(50)
+  remoteUrl     String?   @map("remote_url")
+  skippedPaths  String[]  @default([]) @map("skipped_paths")
+  lastFetchAt   DateTime? @map("last_fetch_at") @db.Timestamptz
+  createdById   String?   @map("created_by") @db.Uuid
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz
+
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  createdBy User?   @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@map("git_repos")
+}
+
+model GitCredential {
+  projectId   String   @id @map("project_id") @db.Uuid
+  username    String   @db.VarChar(100)
+  tokenEnc    Bytes    @map("token_enc")
+  iv          Bytes
+  authTag     Bytes    @map("auth_tag") // AES-256-GCM
+  createdById String?  @map("created_by") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  createdBy User?   @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@map("git_credentials")
+}
+
+model GitCommit {
+  projectId    String   @map("project_id") @db.Uuid
+  sha          String   @db.Char(40)
+  branch       String   @db.VarChar(100)
+  message      String
+  parents      String[] @default([])
+  authorUserId String?  @map("author_user_id") @db.Uuid
+  authorName   String   @map("author_name") @db.VarChar(100)
+  authorEmail  String   @map("author_email") @db.VarChar(254)
+  committedAt  DateTime @map("committed_at") @db.Timestamptz
+
+  project    Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  authorUser User?   @relation(fields: [authorUserId], references: [id], onDelete: SetNull)
+
+  @@id([projectId, sha, branch])
+  @@index([projectId, branch, committedAt(sort: Desc)])
+  @@map("git_commits")
+}
+
+model AiConversation {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  projectId String   @map("project_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  title     String?  @db.VarChar(120)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  project  Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  user     User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages AiMessage[]
+
+  @@index([projectId, userId, updatedAt(sort: Desc)])
+  @@map("ai_conversations")
+}
+
+model AiMessage {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  conversationId String   @map("conversation_id") @db.Uuid
+  role           AiRole
+  content        String
+  context        Json?
+  model          String?
+  inputTokens    Int?     @map("input_tokens")
+  outputTokens   Int?     @map("output_tokens")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  conversation AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("ai_messages")
 }

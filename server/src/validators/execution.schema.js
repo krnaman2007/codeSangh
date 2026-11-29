@@ -39,5 +39,12 @@ export const listExecutionsSchema = z.object({
   query: z.object({
     limit: z.coerce.number().int().min(1).max(100).optional().default(50),
     offset: z.coerce.number().int().min(0).optional().default(0),
+    fileId: z.string().regex(uuidRegex, { message: 'Invalid fileId format' }).optional(),
+    status: z
+      .enum(['all', 'success', 'error', 'errors', 'timeout', 'compilation_error'])
+      .optional(),
+    range: z.enum(['all', 'today', '24h', '7d', '30d']).optional(),
+    from: z.string().datetime().optional(),
+    to: z.string().datetime().optional(),
   }),
 });

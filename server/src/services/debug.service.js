@@ -1,24 +1,175 @@
-/**
- * Debug Service (Mastermind Feature M1 - Collaborative Debugging)
- * Manages DAP session initialization, breakpoint resolution, and execution frames.
- */
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import prisma from '../db/prisma.js';
+import { docker, isDockerRunning } from '../config/docker.js';
+import { RUNTIMES } from '../constants/runtimes.js';
+import { getLanguageByKey } from '../constants/languages.js';
+import { LIMITS } from '../constants/limits.js';
+import { findNodeById, getFileBreakpoints } from '../repositories/node.repo.js';
+import {
+  createDebugSession as createDebugSessionRepo,
+  getActiveDebugSession,
+  stopDebugSession as stopDebugSessionRepo,
+  updateDebugSessionState,
+  markInterruptedDebugSessionsFailed,
+} from '../repositories/debug.repo.js';
+import { markInterruptedEnvBuildsFailed } from '../repositories/environment.repo.js';
+import { getProjectEnvironment } from './environment.service.js';
+import {
+  syncProjectWorkspace,
+  ensureIsolatedProjectContainer,
+  touchProjectContainerActivity,
+} from './containerRunner.service.js';
+import { yjsManager } from '../sockets/yjsManager.js';
+import { computeNodePath } from '../utils/treeUtils.js';
+import ApiError from '../utils/ApiError.js';
+
+export const WHITELISTED_DAP_COMMANDS = new Set([
+  'continue',
+  'next',
+  'stepIn',
+  'stepOut',
+  'pause',
+  'stackTrace',
+  'scopes',
+  'variables',
+  'evaluate',
+  'restart',
+  'terminate',
+]);
+
+/** @type {Map<string, any>} sessionId -> DapRuntime */
+export const dapRuntimes = new Map();
+
+/** @type {Map<string, string>} projectId -> active sessionId */
+const projectToSession = new Map();
+
+const defaultDeps = {
+  docker,
+  isDockerRunning,
+  getProjectEnvironment,
+  syncProjectWorkspace,
+  ensureIsolatedProjectContainer,
+  yjsManager,
+  getMaxDurationMs: () => {
+    const parsed = parseInt(process.env.DEBUG_MAX_MS, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : LIMITS.DEBUG_MAX_DURATION_MS;
+  },
+  getIdleTimeoutMs: () => {
+    const parsed = parseInt(process.env.DEBUG_IDLE_MS, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : LIMITS.DEBUG_IDLE_TIMEOUT_MS;
+  },
+  getRequestTimeoutMs: () => {
+    const parsed = parseInt(process.env.DAP_REQUEST_TIMEOUT_MS, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 8000;
+  },
+};
+
+let activeDeps = { ...defaultDeps };
+
+export function setDebugDependencies(overrides) {
+  activeDeps = overrides ? { ...defaultDeps, ...overrides } : { ...defaultDeps };
+}
+
+function shellQuote(arg) {
+  return `'${String(arg).replace(/'/g, `'\\''`)}'`;
+}
+
+function truncateString(val, maxBytes = LIMITS.DEBUG_MAX_VALUE_BYTES) {
+  const s = String(val ?? '');
+  const buf = Buffer.from(s, 'utf8');
+  if (buf.length <= maxBytes) return s;
+  return `${buf.subarray(0, maxBytes).toString('utf8')}… [truncated]`;
+}
+
+function appendCappedOutput(existing, incoming) {
+  const combined = existing + incoming;
+  const buf = Buffer.from(combined, 'utf8');
+  if (buf.length <= LIMITS.DEBUG_MAX_OUTPUT_BYTES) return combined;
+  return buf.subarray(buf.length - LIMITS.DEBUG_MAX_OUTPUT_BYTES).toString('utf8');
+}
 
 /**
- * Normalizes breakpoints input to a consistent structure
- * Supports both array of numbers `[10, 20]` and array of objects `[{ line: 10 }]`
+ * Encodes a DAP JSON message with Content-Length framing (Blueprint Section 9.5)
  */
-export function normalizeBreakpoints(rawBreakpoints = [], totalLines = 100) {
+export function encodeDapMessage(payload) {
+  const body = JSON.stringify(payload);
+  const byteLen = Buffer.byteLength(body, 'utf8');
+  return Buffer.from(`Content-Length: ${byteLen}\r\n\r\n${body}`, 'utf8');
+}
+
+/**
+ * Streaming Content-Length DAP frame parser
+ */
+export class DapMessageParser {
+  constructor(onMessage) {
+    this.buffer = Buffer.alloc(0);
+    this.onMessage = onMessage;
+  }
+
+  push(chunk) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+    this.buffer = Buffer.concat([this.buffer, buf]);
+
+    while (true) {
+      let sepIndex = this.buffer.indexOf('\r\n\r\n');
+      let sepLength = 4;
+      if (sepIndex === -1) {
+        sepIndex = this.buffer.indexOf('\n\n');
+        sepLength = 2;
+      }
+      if (sepIndex === -1) break;
+
+      const headerStr = this.buffer.subarray(0, sepIndex).toString('utf8');
+      const lenMatch = headerStr.match(/Content-Length:\s*(\d+)/i);
+      if (!lenMatch) {
+        // Discard corrupted header prefix
+        this.buffer = this.buffer.subarray(sepIndex + sepLength);
+        continue;
+      }
+
+      const contentLength = parseInt(lenMatch[1], 10);
+      const bodyStart = sepIndex + sepLength;
+      if (this.buffer.length < bodyStart + contentLength) break;
+
+      const bodyBuf = this.buffer.subarray(bodyStart, bodyStart + contentLength);
+      this.buffer = this.buffer.subarray(bodyStart + contentLength);
+
+      try {
+        const msg = JSON.parse(bodyBuf.toString('utf8'));
+        this.onMessage(msg);
+      } catch {
+        // Ignore malformed JSON frame
+      }
+    }
+  }
+}
+
+/**
+ * Normalizes breakpoints input to structured breakpoint records (Blueprint Section 7.8 & 13.1).
+ * Preserves condition, logMessage, enabled, verified.
+ */
+export function normalizeBreakpoints(rawBreakpoints = [], totalLines = 1000) {
   if (!Array.isArray(rawBreakpoints)) return [];
 
   return rawBreakpoints
+    .slice(0, LIMITS.DEBUG_MAX_BREAKPOINTS_PER_FILE)
     .map((bp) => {
       if (typeof bp === 'number') {
-        return { line: Math.max(1, Math.min(bp, totalLines)), verified: true };
+        return {
+          line: Math.max(1, Math.min(bp, totalLines)),
+          condition: null,
+          logMessage: null,
+          enabled: true,
+          verified: true,
+        };
       }
       if (typeof bp === 'object' && bp !== null && typeof bp.line === 'number') {
         return {
           line: Math.max(1, Math.min(bp.line, totalLines)),
           condition: bp.condition || null,
+          logMessage: bp.logMessage || null,
+          enabled: bp.enabled !== false,
           verified: true,
         };
       }
@@ -28,45 +179,24 @@ export function normalizeBreakpoints(rawBreakpoints = [], totalLines = 100) {
 }
 
 /**
- * Initializes debugging session state based on source code and breakpoints
+ * Retained helper for baseline unit compatibility (static extraction when needed).
  */
 export function initializeDebugSession({ sourceCode, fileName, breakpoints = [] }) {
   const lines = (sourceCode || '').split(/\r?\n/);
   const totalLines = Math.max(1, lines.length);
-
   const normalizedBp = normalizeBreakpoints(breakpoints, totalLines);
-
-  // Initial paused line: first breakpoint line, or line 1
-  const firstBp = normalizedBp[0];
+  const firstBp = normalizedBp.find((b) => b.enabled !== false) || normalizedBp[0];
   const currentLine = firstBp ? firstBp.line : 1;
 
-  // Extract initial declared variables in scope (basic static analysis)
-  const variables = {
-    scope: 'local',
-  };
-
-  const declaredVars = [];
+  const variables = { scope: 'local' };
   lines.forEach((lineText, idx) => {
-    if (idx + 1 > currentLine) return; // only variables up to current paused line
+    if (idx + 1 > currentLine) return;
     const match = lineText.match(/(?:const|let|var|def|\$)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/);
-    if (match && match[1]) {
-      declaredVars.push(match[1]);
-    }
+    if (match?.[1]) variables[match[1]] = 'undefined';
   });
 
-  declaredVars.forEach((v) => {
-    variables[v] = 'undefined';
-  });
-
-  // Call stack frame
   const callStack = [
-    {
-      id: 1,
-      name: '<module>',
-      file: fileName,
-      line: currentLine,
-      column: 1,
-    },
+    { id: 1, name: '<module>', file: fileName, line: currentLine, column: 1 },
   ];
 
   return {
@@ -75,4 +205,1004 @@ export function initializeDebugSession({ sourceCode, fileName, breakpoints = [] 
     variables,
     callStack,
   };
+}
+
+/**
+ * Resolves DAP adapter binary + launch configuration inside the isolated container (Blueprint Section 9.5)
+ */
+export function getDapAdapterPlan({ language, relPath, args = [], stopOnEntry = true }) {
+  const argsList = Array.isArray(args) ? args : args ? [String(args)] : [];
+  const workspaceProgram = `/workspace/${relPath}`;
+
+  switch (language) {
+    case 'javascript':
+      return {
+        adapterId: 'pwa-node',
+        adapterLabel: 'js-debug',
+        preCompileCmd: null,
+        adapterCmd: ['node', '/opt/devsync/dap/js-debug/src/dapDebugServer.js'],
+        launchArgs: {
+          type: 'pwa-node',
+          request: 'launch',
+          name: 'DevSync JS',
+          program: workspaceProgram,
+          cwd: '/workspace',
+          sourceMaps: false,
+          stopOnEntry: Boolean(stopOnEntry),
+          args: argsList,
+          console: 'internalConsole',
+        },
+      };
+    case 'python':
+      return {
+        adapterId: 'debugpy',
+        adapterLabel: 'debugpy',
+        preCompileCmd: null,
+        adapterCmd: ['python3', '-m', 'debugpy.adapter'],
+        launchArgs: {
+          type: 'python',
+          request: 'launch',
+          name: 'DevSync Python',
+          program: workspaceProgram,
+          cwd: '/workspace',
+          justMyCode: true,
+          stopOnEntry: Boolean(stopOnEntry),
+          args: argsList,
+          console: 'internalConsole',
+        },
+      };
+    case 'java':
+      return {
+        adapterId: 'java',
+        adapterLabel: 'java-debug',
+        preCompileCmd: ['sh', '-c', `mkdir -p /tmp/debug-out && javac -g -d /tmp/debug-out ${shellQuote(relPath)}`],
+        adapterCmd: ['java', '-jar', '/opt/devsync/dap/java-debug.jar'],
+        launchArgs: {
+          type: 'java',
+          request: 'launch',
+          name: 'DevSync Java',
+          mainClass: 'Main',
+          classPaths: ['/tmp/debug-out'],
+          cwd: '/workspace',
+          stopOnEntry: Boolean(stopOnEntry),
+          args: argsList,
+        },
+      };
+    case 'cpp':
+      return {
+        adapterId: 'cppdbg',
+        adapterLabel: 'GDB DAP',
+        preCompileCmd: ['sh', '-c', `g++ -g -O0 ${shellQuote(relPath)} -o /tmp/a.out`],
+        adapterCmd: ['gdb', '--interpreter=dap'],
+        launchArgs: {
+          type: 'cppdbg',
+          request: 'launch',
+          name: 'DevSync C++',
+          program: '/tmp/a.out',
+          cwd: '/workspace',
+          stopAtEntry: Boolean(stopOnEntry),
+          args: argsList,
+        },
+      };
+    default:
+      throw new ApiError(
+        400,
+        'LANGUAGE_NOT_DEBUGGABLE',
+        `Language '${language}' does not support debugging`
+      );
+  }
+}
+
+function getDefaultDebugImage(language) {
+  const lang = getLanguageByKey(language);
+  const rt = lang?.envRuntime ? RUNTIMES[lang.envRuntime] : null;
+  if (!rt) return 'node:20-bookworm-slim';
+  return rt.image(rt.defaultVersion);
+}
+
+function emitToDebugRoom(io, sessionId, projectId, event, payload) {
+  const emitter = io || global.io;
+  if (!emitter) return;
+  if (event === 'debug:started') {
+    emitter.to(`project:${projectId}`).emit(event, { projectId, ...payload });
+  } else if (event === 'debug:ended') {
+    emitter.to(`project:${projectId}`).emit(event, { projectId, ...payload });
+    emitter.to(`debug:${sessionId}`).emit(event, { projectId, ...payload });
+  } else {
+    emitter.to(`debug:${sessionId}`).emit(event, { projectId, ...payload });
+  }
+}
+
+function sendDapRawRequest(runtime, command, args = {}) {
+  return new Promise((resolve, reject) => {
+    if (runtime.ended) {
+      return reject(new ApiError(404, 'NOT_FOUND', 'Debug session has already ended'));
+    }
+
+    const seq = ++runtime.seq;
+    const timeoutMs = activeDeps.getRequestTimeoutMs();
+    const timer = setTimeout(() => {
+      runtime.pendingRequests.delete(seq);
+      reject(new ApiError(504, 'EXECUTION_FAILED', `DAP request '${command}' timed out.`));
+    }, timeoutMs);
+    timer.unref?.();
+
+    runtime.pendingRequests.set(seq, { resolve, reject, timer, command });
+
+    try {
+      const frame = encodeDapMessage({
+        seq,
+        type: 'request',
+        command,
+        arguments: args,
+      });
+      runtime.stream.write(frame);
+    } catch (err) {
+      clearTimeout(timer);
+      runtime.pendingRequests.delete(seq);
+      reject(new ApiError(503, 'DOCKER_UNAVAILABLE', `Failed to write to DAP adapter: ${err.message}`));
+    }
+  });
+}
+
+async function runPreCompileStep(container, preCompileCmd, envList) {
+  const exec = await container.exec({
+    Cmd: preCompileCmd,
+    AttachStdout: true,
+    AttachStderr: true,
+    Tty: false,
+    User: 'dev',
+    WorkingDir: '/workspace',
+    Env: envList,
+  });
+  const stream = await exec.start({ hijack: false });
+
+  let errOut = '';
+  const outPass = new PassThrough();
+  const errPass = new PassThrough();
+  outPass.on('data', (d) => {
+    errOut += d.toString('utf8');
+  });
+  errPass.on('data', (d) => {
+    errOut += d.toString('utf8');
+  });
+
+  if (activeDeps.docker.modem?.demuxStream) {
+    activeDeps.docker.modem.demuxStream(stream, outPass, errPass);
+  } else {
+    stream.on('data', (d) => {
+      errOut += d.toString('utf8');
+    });
+  }
+
+  await new Promise((resolve) => {
+    stream.on('end', resolve);
+    stream.on('close', resolve);
+    stream.on('error', resolve);
+  });
+
+  let exitCode = 0;
+  try {
+    const info = await exec.inspect();
+    exitCode = info?.ExitCode ?? 0;
+  } catch {
+    exitCode = 0;
+  }
+
+  if (exitCode !== 0) {
+    throw new ApiError(
+      400,
+      'EXECUTION_FAILED',
+      `Debug build failed with exit code ${exitCode}: ${errOut.trim() || 'compilation error'}`
+    );
+  }
+}
+
+async function refreshStoppedInspection(runtime, threadId = 1) {
+  const stackRes = await sendDapRawRequest(runtime, 'stackTrace', {
+    threadId,
+    startFrame: 0,
+    levels: 20,
+  }).catch(() => null);
+
+  const rawFrames = stackRes?.body?.stackFrames || [];
+  const callStack = rawFrames.map((f) => ({
+    id: f.id,
+    name: f.name || '<anonymous>',
+    file: f.source?.name || (f.source?.path ? path.basename(f.source.path) : path.basename(runtime.filePath)),
+    path: f.source?.path || `/workspace/${runtime.relPath}`,
+    line: f.line || runtime.state.currentLine || 1,
+    column: f.column || 1,
+  }));
+
+  if (callStack[0]?.line) {
+    runtime.state.currentLine = callStack[0].line;
+  }
+  runtime.state.callStack = callStack;
+
+  const variables = {};
+  const scopesList = [];
+  const topFrameId = callStack[0]?.id;
+
+  if (topFrameId !== undefined) {
+    const scopesRes = await sendDapRawRequest(runtime, 'scopes', { frameId: topFrameId }).catch(() => null);
+    const scopes = scopesRes?.body?.scopes || [];
+
+    for (const sc of scopes.slice(0, 3)) {
+      scopesList.push({
+        name: sc.name,
+        variablesReference: sc.variablesReference,
+        expensive: Boolean(sc.expensive),
+      });
+
+      if (sc.variablesReference && !sc.expensive) {
+        const varsRes = await sendDapRawRequest(runtime, 'variables', {
+          variablesReference: sc.variablesReference,
+          count: 200,
+        }).catch(() => null);
+        const items = (varsRes?.body?.variables || []).slice(0, 200);
+        for (const v of items) {
+          variables[v.name] = truncateString(v.value ?? '');
+        }
+      }
+    }
+  }
+
+  // Re-evaluate shared watch expressions cleanly
+  const watchResults = {};
+  for (const expr of runtime.state.watchExpressions) {
+    const evalRes = await sendDapRawRequest(runtime, 'evaluate', {
+      expression: expr,
+      frameId: topFrameId,
+      context: 'watch',
+    }).catch(() => null);
+    if (evalRes?.success !== false && evalRes?.body) {
+      watchResults[expr] = truncateString(evalRes.body.result ?? '');
+    } else if (evalRes?.message) {
+      watchResults[expr] = `Error: ${truncateString(evalRes.message)}`;
+    }
+  }
+
+  runtime.state.scopes = scopesList;
+  runtime.state.variables = variables;
+  runtime.state.watchResults = watchResults;
+  runtime.state.status = 'paused';
+
+  await updateDebugSessionState(runtime.sessionId, runtime.projectId, {
+    status: 'paused',
+    currentLine: runtime.state.currentLine,
+    variables,
+    callStack,
+  }).catch(() => {});
+}
+
+function handleInboundDapMessage(runtime, msg) {
+  if (!msg || typeof msg !== 'object') return;
+
+  if (msg.type === 'response') {
+    const pending = runtime.pendingRequests.get(msg.request_seq);
+    if (pending) {
+      clearTimeout(pending.timer);
+      runtime.pendingRequests.delete(msg.request_seq);
+      pending.resolve(msg);
+    }
+    return;
+  }
+
+  if (msg.type !== 'event') return;
+
+  const { event, body } = msg;
+  if (event === 'output') {
+    const text = String(body?.output || '');
+    runtime.state.outputTail = appendCappedOutput(runtime.state.outputTail, text);
+    emitToDebugRoom(null, runtime.sessionId, runtime.projectId, 'debug:event', {
+      sessionId: runtime.sessionId,
+      event: 'output',
+      body: {
+        category: body?.category || 'stdout',
+        output: text,
+      },
+    });
+    return;
+  }
+
+  if (event === 'stopped') {
+    const threadId = body?.threadId || 1;
+    runtime.state.activeThreadId = threadId;
+    runtime.commandQueue = runtime.commandQueue.then(async () => {
+      if (runtime.ended) return;
+      await refreshStoppedInspection(runtime, threadId);
+      emitToDebugRoom(null, runtime.sessionId, runtime.projectId, 'debug:event', {
+        sessionId: runtime.sessionId,
+        event: 'stopped',
+        body: {
+          reason: body?.reason || 'breakpoint',
+          threadId,
+          line: runtime.state.currentLine,
+          callStack: runtime.state.callStack,
+          scopes: runtime.state.scopes,
+          variables: runtime.state.variables,
+          watchResults: runtime.state.watchResults,
+        },
+        by: runtime.lastActorName || null,
+      });
+    });
+    return;
+  }
+
+  if (event === 'continued') {
+    runtime.state.status = 'running';
+    updateDebugSessionState(runtime.sessionId, runtime.projectId, { status: 'running' }).catch(() => {});
+    emitToDebugRoom(null, runtime.sessionId, runtime.projectId, 'debug:event', {
+      sessionId: runtime.sessionId,
+      event: 'continued',
+      body: body || {},
+      by: runtime.lastActorName || null,
+    });
+    return;
+  }
+
+  if (event === 'thread') {
+    emitToDebugRoom(null, runtime.sessionId, runtime.projectId, 'debug:event', {
+      sessionId: runtime.sessionId,
+      event: 'thread',
+      body: body || {},
+    });
+    return;
+  }
+
+  if (event === 'terminated' || event === 'exited') {
+    const exitCode = body?.exitCode ?? 0;
+    void stopDapSession(runtime.sessionId, runtime.projectId, {
+      reason: event,
+      exitCode,
+      failed: false,
+    });
+  }
+}
+
+async function spawnAdapterStream(runtime) {
+  const workspaceDir = await activeDeps.syncProjectWorkspace(runtime.projectId);
+  const container = await activeDeps.ensureIsolatedProjectContainer(
+    runtime.projectId,
+    { imageTag: runtime.imageTag, envVars: runtime.envVars },
+    workspaceDir
+  );
+  runtime.container = container;
+
+  if (runtime.plan.preCompileCmd) {
+    await runPreCompileStep(container, runtime.plan.preCompileCmd, runtime.envList);
+  }
+
+  const exec = await container.exec({
+    Cmd: runtime.plan.adapterCmd,
+    AttachStdin: true,
+    AttachStdout: true,
+    AttachStderr: true,
+    Tty: false,
+    User: 'dev',
+    WorkingDir: '/workspace',
+    Env: runtime.envList,
+  });
+  const stream = await exec.start({ hijack: true, stdin: true, Tty: false });
+
+  runtime.exec = exec;
+  runtime.stream = stream;
+
+  const parser = new DapMessageParser((msg) => handleInboundDapMessage(runtime, msg));
+  runtime.parser = parser;
+
+  const stdoutPass = new PassThrough();
+  const stderrPass = new PassThrough();
+  stdoutPass.on('data', (chunk) => parser.push(chunk));
+  stderrPass.on('data', (chunk) => {
+    const text = chunk.toString('utf8');
+    runtime.state.outputTail = appendCappedOutput(runtime.state.outputTail, text);
+    emitToDebugRoom(null, runtime.sessionId, runtime.projectId, 'debug:event', {
+      sessionId: runtime.sessionId,
+      event: 'output',
+      body: { category: 'stderr', output: text },
+    });
+  });
+
+  if (activeDeps.docker.modem?.demuxStream) {
+    activeDeps.docker.modem.demuxStream(stream, stdoutPass, stderrPass);
+  } else {
+    stream.on('data', (chunk) => parser.push(chunk));
+  }
+
+  stream.on('end', () => {
+    if (!runtime.ended && !runtime.restarting) {
+      void stopDapSession(runtime.sessionId, runtime.projectId, {
+        reason: 'exited',
+        exitCode: 0,
+        failed: false,
+      });
+    }
+  });
+}
+
+function resetDebugIdleTimer(runtime) {
+  if (runtime.idleTimer) {
+    clearTimeout(runtime.idleTimer);
+    runtime.idleTimer = null;
+  }
+  touchProjectContainerActivity(runtime.projectId);
+  const idleMs = activeDeps.getIdleTimeoutMs();
+  runtime.idleTimer = setTimeout(() => {
+    if (!runtime.ended && runtime.participantCount === 0) {
+      void stopDapSession(runtime.sessionId, runtime.projectId, {
+        reason: 'idle_timeout',
+        exitCode: null,
+        failed: false,
+      });
+    }
+  }, idleMs);
+  runtime.idleTimer.unref?.();
+}
+
+/**
+ * Starts a real DAP session inside the isolated project container (Blueprint Section 7.8 & 9.5).
+ */
+export async function startDapSession({
+  projectId,
+  file,
+  startedBy,
+  breakpoints = [],
+  args = [],
+  stdin = '',
+  stopOnEntry = true,
+}) {
+  const langConfig = getLanguageByKey(file.language);
+  if (!langConfig || !langConfig.debug) {
+    throw new ApiError(
+      400,
+      'LANGUAGE_NOT_DEBUGGABLE',
+      `Language '${file.language}' does not support debugging`
+    );
+  }
+
+  // Enforce 1 active session per project BEFORE launching container process
+  const existing = await getActiveDebugSession(projectId);
+  if (existing) {
+    throw new ApiError(
+      409,
+      'DEBUG_SESSION_ACTIVE',
+      'A debug session is already active for this project',
+      [{ field: 'sessionId', activeSessionId: existing.id }]
+    );
+  }
+
+  const projectEnv = await activeDeps.getProjectEnvironment(projectId);
+  if (projectEnv?.configured && projectEnv.status === 'building') {
+    throw new ApiError(
+      409,
+      'ENVIRONMENT_BUILDING',
+      'Cannot start debugging while the project environment is building.'
+    );
+  }
+
+  const dockerAvailable = await activeDeps.isDockerRunning();
+  if (!dockerAvailable) {
+    throw new ApiError(
+      503,
+      'DOCKER_UNAVAILABLE',
+      'Docker daemon is unavailable. Collaborative DAP debugging requires a running Docker host.'
+    );
+  }
+
+  // Flush any dirty Yjs buffer to DB so workspace sync writes live code
+  if (activeDeps.yjsManager.docs?.has(file.id)) {
+    await activeDeps.yjsManager.persistNow(file.id, startedBy.id);
+  }
+
+  const relPath = (await computeNodePath(file, findNodeById)).replace(/^\/+/, '');
+  const liveContent = activeDeps.yjsManager.getLiveContent(file.id);
+  const effectiveSource = liveContent !== null ? liveContent : file.content || '';
+  const totalLines = Math.max(1, effectiveSource.split(/\r?\n/).length);
+
+  // Merge stored file breakpoints with any provided on start request
+  const storedBps = (await getFileBreakpoints(file.id, projectId)) || [];
+  const effectiveBps =
+    Array.isArray(breakpoints) && breakpoints.length > 0
+      ? normalizeBreakpoints(breakpoints, totalLines)
+      : storedBps;
+
+  const plan = getDapAdapterPlan({
+    language: file.language,
+    relPath,
+    args,
+    stopOnEntry,
+  });
+
+  const imageTag =
+    projectEnv?.configured && projectEnv.status === 'ready' && projectEnv.imageTag
+      ? projectEnv.imageTag
+      : getDefaultDebugImage(file.language);
+  const envVars = projectEnv?.configured ? projectEnv.envVars || {} : {};
+  const envList = Object.entries(envVars).map(([k, v]) => `${k}=${String(v)}`);
+
+  // Create DB row first (enforces partial unique index `debug_one_active_idx`)
+  const dbSession = await createDebugSessionRepo({
+    projectId,
+    fileId: file.id,
+    startedById: startedBy.id,
+    language: file.language,
+    debugAdapter: langConfig.debugAdapter || plan.adapterLabel,
+    breakpoints: effectiveBps,
+    currentLine: null,
+    variables: {},
+    callStack: [],
+  });
+
+  const runtime = {
+    sessionId: dbSession.id,
+    projectId,
+    fileId: file.id,
+    filePath: `/${relPath}`,
+    relPath,
+    language: file.language,
+    adapter: langConfig.debugAdapter || plan.adapterLabel,
+    startedById: startedBy.id,
+    startedByName: startedBy.name,
+    imageTag,
+    envVars,
+    envList,
+    plan,
+    stdin,
+    stopOnEntry,
+    seq: 0,
+    pendingRequests: new Map(),
+    commandQueue: Promise.resolve(),
+    configured: false,
+    configuringPromise: null,
+    ended: false,
+    restarting: false,
+    participantCount: 0,
+    lastActorName: startedBy.name,
+    state: {
+      status: 'starting',
+      currentLine: null,
+      activeThreadId: 1,
+      callStack: [],
+      scopes: [],
+      variables: {},
+      watchExpressions: [],
+      watchResults: {},
+      outputTail: '',
+      staleCode: false,
+    },
+    container: null,
+    exec: null,
+    stream: null,
+    parser: null,
+    maxTimer: null,
+    idleTimer: null,
+  };
+
+  dapRuntimes.set(dbSession.id, runtime);
+  projectToSession.set(projectId, dbSession.id);
+
+  try {
+    await spawnAdapterStream(runtime);
+  } catch (err) {
+    dapRuntimes.delete(dbSession.id);
+    projectToSession.delete(projectId);
+    await stopDebugSessionRepo(dbSession.id, projectId, 'start_failed', 'failed').catch(() => {});
+    throw err;
+  }
+
+  // Max duration cap (30 min) and initial idle timeout (10 min until joined)
+  const maxMs = activeDeps.getMaxDurationMs();
+  runtime.maxTimer = setTimeout(() => {
+    void stopDapSession(runtime.sessionId, runtime.projectId, {
+      reason: 'max_duration',
+      exitCode: null,
+      failed: false,
+    });
+  }, maxMs);
+  runtime.maxTimer.unref?.();
+  resetDebugIdleTimer(runtime);
+
+  emitToDebugRoom(null, dbSession.id, projectId, 'debug:started', {
+    session: {
+      ...dbSession,
+      staleCode: false,
+      outputTail: '',
+    },
+  });
+
+  return dbSession;
+}
+
+async function applyAllProjectBreakpointsToDap(runtime) {
+  const allBps = await prisma.debugBreakpoint.findMany({
+    where: { projectId: runtime.projectId },
+    orderBy: { line: 'asc' },
+  });
+
+  const grouped = new Map();
+  for (const bp of allBps) {
+    if (!bp.enabled) continue;
+    if (!grouped.has(bp.fileId)) grouped.set(bp.fileId, []);
+    grouped.get(bp.fileId).push({
+      line: bp.line,
+      ...(bp.condition ? { condition: bp.condition } : {}),
+      ...(bp.logMessage ? { logMessage: bp.logMessage } : {}),
+    });
+  }
+
+  // Ensure the launched file breakpoints are sent even if only passed inline at session start
+  if (!grouped.has(runtime.fileId)) {
+    grouped.set(runtime.fileId, []);
+  }
+
+  for (const [fid, bps] of grouped.entries()) {
+    const node = await findNodeById(fid);
+    if (!node) continue;
+    const rel = (await computeNodePath(node, findNodeById)).replace(/^\/+/, '');
+    await sendDapRawRequest(runtime, 'setBreakpoints', {
+      source: { name: node.name, path: `/workspace/${rel}` },
+      breakpoints: bps,
+    }).catch(() => {});
+  }
+}
+
+/**
+ * Runs DAP initialize -> setBreakpoints -> configurationDone -> launch on first join.
+ */
+export async function ensureDapConfigured(sessionId) {
+  const runtime = dapRuntimes.get(sessionId);
+  if (!runtime || runtime.ended) return null;
+  if (runtime.configured) return runtime;
+
+  if (!runtime.configuringPromise) {
+    runtime.configuringPromise = (async () => {
+      await sendDapRawRequest(runtime, 'initialize', {
+        clientID: 'devsync',
+        adapterID: runtime.plan.adapterId,
+        pathFormat: 'path',
+        linesStartAt1: true,
+        columnsStartAt1: true,
+        supportsVariableType: true,
+      });
+
+      await applyAllProjectBreakpointsToDap(runtime);
+      await sendDapRawRequest(runtime, 'configurationDone', {}).catch(() => {});
+      await sendDapRawRequest(runtime, 'launch', runtime.plan.launchArgs);
+
+      runtime.configured = true;
+      if (runtime.state.status === 'starting') {
+        runtime.state.status = 'running';
+        await updateDebugSessionState(runtime.sessionId, runtime.projectId, {
+          status: 'running',
+        }).catch(() => {});
+      }
+    })().catch((err) => {
+      runtime.configuringPromise = null;
+      throw err;
+    });
+  }
+
+  await runtime.configuringPromise;
+  return runtime;
+}
+
+/**
+ * Serializes whitelisted DAP commands per session across collaborative controllers.
+ */
+export async function sendSerializedDapCommand(sessionId, { command, arguments: args = {}, userName }) {
+  if (!WHITELISTED_DAP_COMMANDS.has(command)) {
+    throw new ApiError(403, 'FORBIDDEN', `Unsupported debug command: ${command}`);
+  }
+
+  const runtime = dapRuntimes.get(sessionId);
+  if (!runtime || runtime.ended) {
+    throw new ApiError(404, 'NOT_FOUND', 'Live DAP adapter process is not attached to this session.');
+  }
+
+  resetDebugIdleTimer(runtime);
+
+  let resultPayload = null;
+  runtime.commandQueue = runtime.commandQueue.then(async () => {
+    if (runtime.ended) {
+      throw new ApiError(404, 'NOT_FOUND', 'Debug session has ended.');
+    }
+
+    await ensureDapConfigured(sessionId);
+    runtime.lastActorName = userName || runtime.startedByName;
+
+    if (command === 'terminate') {
+      await stopDapSession(sessionId, runtime.projectId, {
+        reason: 'terminated',
+        exitCode: 0,
+        by: userName,
+      });
+      resultPayload = { terminated: true };
+      return;
+    }
+
+    if (command === 'restart') {
+      runtime.restarting = true;
+      await activeDeps.syncProjectWorkspace(runtime.projectId);
+      await sendDapRawRequest(runtime, 'restart', {}).catch(async () => {
+        // Adapter without restart capability -> terminate stream cleanly & respawn
+        try {
+          runtime.stream?.end?.();
+          runtime.stream?.destroy?.();
+        } catch {
+          // Ignore
+        }
+        runtime.configured = false;
+        runtime.configuringPromise = null;
+        await spawnAdapterStream(runtime);
+        await ensureDapConfigured(sessionId);
+      });
+      runtime.restarting = false;
+      runtime.state.staleCode = false;
+      runtime.state.status = 'running';
+      await updateDebugSessionState(sessionId, runtime.projectId, {
+        status: 'running',
+      }).catch(() => {});
+      emitToDebugRoom(null, sessionId, runtime.projectId, 'debug:event', {
+        sessionId,
+        event: 'restarted',
+        body: { staleCode: false },
+        by: userName,
+      });
+      resultPayload = { restarted: true, staleCode: false };
+      return;
+    }
+
+    const threadId = args.threadId || runtime.state.activeThreadId || 1;
+
+    if (command === 'continue' || command === 'next' || command === 'stepIn' || command === 'stepOut' || command === 'pause') {
+      const resp = await sendDapRawRequest(runtime, command, { ...args, threadId });
+      if (resp?.success === false) {
+        throw new ApiError(502, 'EXECUTION_FAILED', resp.message || `DAP '${command}' failed`);
+      }
+      if (command === 'continue') {
+        runtime.state.status = 'running';
+        emitToDebugRoom(null, sessionId, runtime.projectId, 'debug:event', {
+          sessionId,
+          event: 'continued',
+          body: { allThreadsContinued: true },
+          by: userName,
+        });
+      }
+      resultPayload = resp?.body || { accepted: true, by: userName };
+      return;
+    }
+
+    if (command === 'stackTrace') {
+      const resp = await sendDapRawRequest(runtime, 'stackTrace', {
+        threadId,
+        startFrame: args.startFrame ?? 0,
+        levels: Math.min(50, args.levels ?? 20),
+      });
+      resultPayload = resp?.body || { stackFrames: runtime.state.callStack };
+      return;
+    }
+
+    if (command === 'scopes') {
+      const frameId = args.frameId ?? runtime.state.callStack[0]?.id ?? 1;
+      const resp = await sendDapRawRequest(runtime, 'scopes', { frameId });
+      resultPayload = resp?.body || { scopes: runtime.state.scopes };
+      return;
+    }
+
+    if (command === 'variables') {
+      const resp = await sendDapRawRequest(runtime, 'variables', {
+        variablesReference: args.variablesReference ?? 1,
+        count: Math.min(200, args.count ?? 200),
+      });
+      const vars = (resp?.body?.variables || []).slice(0, 200).map((v) => ({
+        ...v,
+        value: truncateString(v.value),
+      }));
+      resultPayload = { variables: vars };
+      return;
+    }
+
+    if (command === 'evaluate') {
+      const expr = String(args.expression || '').trim();
+      if (!expr) {
+        throw new ApiError(422, 'VALIDATION_ERROR', 'Evaluation expression is required');
+      }
+      const watchAction = args.watchAction;
+      if (watchAction === 'remove') {
+        runtime.state.watchExpressions = runtime.state.watchExpressions.filter((w) => w !== expr);
+        delete runtime.state.watchResults[expr];
+        emitToDebugRoom(null, sessionId, runtime.projectId, 'debug:event', {
+          sessionId,
+          event: 'watch-updated',
+          body: {
+            watchExpressions: runtime.state.watchExpressions,
+            watchResults: runtime.state.watchResults,
+          },
+          by: userName,
+        });
+        resultPayload = { watchExpressions: runtime.state.watchExpressions };
+        return;
+      }
+
+      const resp = await sendDapRawRequest(runtime, 'evaluate', {
+        expression: expr,
+        frameId: args.frameId ?? runtime.state.callStack[0]?.id,
+        context: args.context || 'repl',
+      });
+      if (resp?.success === false) {
+        throw new ApiError(400, 'EXECUTION_FAILED', resp.message || 'Evaluation failed');
+      }
+
+      const formatted = truncateString(resp?.body?.result ?? '');
+      if (watchAction === 'add' || args.context === 'watch') {
+        if (!runtime.state.watchExpressions.includes(expr)) {
+          runtime.state.watchExpressions.push(expr);
+        }
+        runtime.state.watchResults[expr] = formatted;
+        emitToDebugRoom(null, sessionId, runtime.projectId, 'debug:event', {
+          sessionId,
+          event: 'watch-updated',
+          body: {
+            watchExpressions: runtime.state.watchExpressions,
+            watchResults: runtime.state.watchResults,
+          },
+          by: userName,
+        });
+      }
+
+      resultPayload = {
+        result: formatted,
+        type: resp?.body?.type || null,
+        variablesReference: resp?.body?.variablesReference || 0,
+      };
+    }
+  });
+
+  await runtime.commandQueue;
+  return resultPayload;
+}
+
+export async function syncLiveBreakpoints(projectId, fileId, breakpoints = []) {
+  const sessionId = projectToSession.get(projectId);
+  if (!sessionId) return;
+  const runtime = dapRuntimes.get(sessionId);
+  if (!runtime || runtime.ended || !runtime.configured) return;
+
+  const node = await findNodeById(fileId);
+  if (!node) return;
+  const rel = (await computeNodePath(node, findNodeById)).replace(/^\/+/, '');
+  const enabledBps = (breakpoints || [])
+    .filter((b) => b.enabled !== false)
+    .map((b) => ({
+      line: b.line,
+      ...(b.condition ? { condition: b.condition } : {}),
+      ...(b.logMessage ? { logMessage: b.logMessage } : {}),
+    }));
+
+  await sendDapRawRequest(runtime, 'setBreakpoints', {
+    source: { name: node.name, path: `/workspace/${rel}` },
+    breakpoints: enabledBps,
+  }).catch(() => {});
+}
+
+export function notifyDebugCodeChanged(projectId, fileId) {
+  const sessionId = projectToSession.get(projectId);
+  if (!sessionId) return;
+  const runtime = dapRuntimes.get(sessionId);
+  if (!runtime || runtime.ended) return;
+
+  if (!runtime.state.staleCode) {
+    runtime.state.staleCode = true;
+    emitToDebugRoom(null, sessionId, projectId, 'debug:event', {
+      sessionId,
+      event: 'stale',
+      body: {
+        fileId,
+        staleCode: true,
+        message: 'Code changed since the session started — Restart to debug the new code',
+      },
+    });
+  }
+}
+
+export function notifyDebugParticipantJoined(sessionId, count) {
+  const runtime = dapRuntimes.get(sessionId);
+  if (!runtime || runtime.ended) return;
+  runtime.participantCount = count;
+  if (runtime.idleTimer) {
+    clearTimeout(runtime.idleTimer);
+    runtime.idleTimer = null;
+  }
+}
+
+export function notifyDebugRoomEmpty(sessionId) {
+  const runtime = dapRuntimes.get(sessionId);
+  if (!runtime || runtime.ended) return;
+  runtime.participantCount = 0;
+  resetDebugIdleTimer(runtime);
+}
+
+export function getDapRuntimeSnapshot(sessionId) {
+  const runtime = dapRuntimes.get(sessionId);
+  if (!runtime) return null;
+  return {
+    ...runtime.state,
+  };
+}
+
+export async function stopDapSession(
+  sessionId,
+  projectId,
+  { reason = 'stopped', exitCode = null, failed = false, by = null } = {}
+) {
+  const runtime = dapRuntimes.get(sessionId);
+  if (runtime) {
+    if (runtime.ended) return;
+    runtime.ended = true;
+
+    if (runtime.maxTimer) clearTimeout(runtime.maxTimer);
+    if (runtime.idleTimer) clearTimeout(runtime.idleTimer);
+
+    for (const pending of runtime.pendingRequests.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new ApiError(404, 'NOT_FOUND', 'Debug session terminated'));
+    }
+    runtime.pendingRequests.clear();
+
+    try {
+      const disconnectFrame = encodeDapMessage({
+        seq: ++runtime.seq,
+        type: 'request',
+        command: 'disconnect',
+        arguments: { terminateDebuggee: true },
+      });
+      runtime.stream?.write?.(disconnectFrame);
+      runtime.stream?.end?.();
+      runtime.stream?.destroy?.();
+    } catch {
+      // Ignore cleanup stream error
+    }
+
+    dapRuntimes.delete(sessionId);
+    if (projectToSession.get(projectId) === sessionId) {
+      projectToSession.delete(projectId);
+    }
+  }
+
+  await stopDebugSessionRepo(sessionId, projectId, reason, failed ? 'failed' : 'ended').catch(() => {});
+  emitToDebugRoom(null, sessionId, projectId, 'debug:ended', {
+    sessionId,
+    reason,
+    ...(exitCode !== null ? { exitCode } : {}),
+    ...(by ? { by } : {}),
+  });
+}
+
+export async function stopProjectDebugRuntimes(projectId, reason = 'deleted') {
+  const sessionId = projectToSession.get(projectId);
+  if (sessionId) {
+    await stopDapSession(sessionId, projectId, { reason });
+  }
+}
+
+/**
+ * Boot-time recovery (Blueprint Section 8.6):
+ * Mark interrupted debug sessions and in-flight environment builds as failed so owners/editors can restart cleanly.
+ */
+export async function recoverInterruptedRuntimeState() {
+  await Promise.all([
+    markInterruptedDebugSessionsFailed().catch(() => {}),
+    markInterruptedEnvBuildsFailed().catch(() => {}),
+  ]);
+}
+
+export async function shutdownAllDebugRuntimes() {
+  const entries = Array.from(activeRuntimes.entries());
+  await Promise.all(
+    entries.map(([sid, runtime]) =>
+      stopDapSession(sid, runtime.projectId, { reason: 'server_shutdown' }).catch(() => {})
+    )
+  );
 }

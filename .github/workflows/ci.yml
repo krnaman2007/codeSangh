@@ -1,0 +1,74 @@
+name: DevSync CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  server:
+    name: Server API, Prisma & Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: devsync_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/devsync_ci?sslmode=disable
+      DIRECT_URL: postgresql://postgres:postgres@localhost:5432/devsync_ci?sslmode=disable
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      JWT_ACCESS_SECRET: ci-access-secret-minimum-length-32-chars
+      JWT_REFRESH_SECRET: ci-refresh-secret-minimum-length-32-chars
+      GIT_CRED_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - name: Install server dependencies
+        working-directory: server
+        run: npm ci
+      - name: Generate Prisma client & run migrations
+        working-directory: server
+        run: npx prisma generate && npx prisma migrate deploy
+      - name: Run server unit & integration suite
+        working-directory: server
+        run: npm test
+
+  client:
+    name: Client Typecheck, Tests & Production Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package.json
+      - name: Install client dependencies
+        working-directory: client
+        run: npm ci
+      - name: Typecheck
+        working-directory: client
+        run: npm run lint
+      - name: Run client unit & integration suite
+        working-directory: client
+        run: npm test
+      - name: Build production bundle
+        working-directory: client
+        run: npm run build

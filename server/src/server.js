@@ -2,11 +2,17 @@ import http from 'http';
 import app from './app.js';
 import env from './config/env.js';
 import { connectDB, disconnectDB } from './config/prisma.js';
+import { startSessionCleanupJob } from './jobs/sessionCleanup.js';
+import { initSocketServer } from './sockets/index.js';
+import { yjsManager } from './sockets/yjsManager.js';
+import { recoverInterruptedRuntimeState, shutdownAllDebugRuntimes } from './services/debug.service.js';
 
 const PORT = env.PORT || 5000;
 
-// Create HTTP server instance
+// Create HTTP server instance & attach Socket.IO
 const server = http.createServer(app);
+initSocketServer(server);
+const sessionCleanupJob = startSessionCleanupJob();
 
 // Start server and connect to database
 async function startServer() {
@@ -19,6 +25,7 @@ async function startServer() {
   // Attempt database connection
   try {
     await connectDB();
+    await recoverInterruptedRuntimeState();
   } catch (error) {
     console.warn(`⚠️ Warning: Database connection failed on startup: ${error.message}`);
     console.warn('⚠️ Health check and in-memory endpoints remain operational while database retries.');
@@ -28,6 +35,14 @@ async function startServer() {
 // Graceful shutdown handlers
 async function gracefulShutdown(signal) {
   console.log(`\nReceived ${signal}. Shutting down gracefully...`);
+  sessionCleanupJob.stop();
+  try {
+    await shutdownAllDebugRuntimes();
+    await yjsManager.flushAll();
+    yjsManager.destroyAll();
+  } catch (err) {
+    console.error('Error flushing live Yjs documents during shutdown:', err);
+  }
   server.close(async () => {
     console.log('HTTP server closed.');
     try {

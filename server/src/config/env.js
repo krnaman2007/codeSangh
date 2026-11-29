@@ -35,6 +35,7 @@ const env = {
   ENV_IDLE_MINUTES: parseInt(process.env.ENV_IDLE_MINUTES, 10) || 10,
   ENV_BUILD_TIMEOUT_SEC: parseInt(process.env.ENV_BUILD_TIMEOUT_SEC, 10) || 300,
   GIT_DATA_DIR: process.env.GIT_DATA_DIR || 'storage/git',
+  GIT_CRED_KEY: process.env.GIT_CRED_KEY || '',
 
   // Real-Time Voice WebRTC Configuration (M4 - Blueprint Section 4.1 & Page 8)
   STUN_URLS: process.env.STUN_URLS || 'stun:stun.l.google.com:19302',

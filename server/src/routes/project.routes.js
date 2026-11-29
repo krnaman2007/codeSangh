@@ -77,7 +77,7 @@ import {
   updateSettings,
   getSettings,
 } from '../controllers/settings.controller.js';
-import { aiCompleteRateLimiter } from '../middleware/rateLimiter.js';
+import { aiChatRateLimiter, aiCompleteRateLimiter } from '../middleware/rateLimiter.js';
 import validate from '../middleware/validate.js';
 import authenticate from '../middleware/auth.js';
 import { requireRole } from '../middleware/projectAccess.js';
@@ -540,6 +540,7 @@ router.post(
   authenticate,
   validate(aiChatSchema),
   requireRole('viewer'),
+  aiChatRateLimiter,
   chatWithAi
 );
 

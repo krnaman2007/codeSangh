@@ -34,10 +34,26 @@ export const nodesApi = {
   getFile: (projectId: string, fileId: string, signal?: AbortSignal) =>
     apiClient.get<{ file: ApiFileDetail }>(`/projects/${projectId}/files/${fileId}`, { signal }),
 
-  updateContent: (projectId: string, fileId: string, content: string) =>
-    apiClient.put<{ file: { id: string; size: number; updatedAt: string } }>(
+  updateContent: (
+    projectId: string,
+    fileId: string,
+    content: string,
+    options?: {
+      clientSeq?: number;
+      clientSessionId?: string;
+      baseUpdatedAt?: string;
+      signal?: AbortSignal;
+    }
+  ) =>
+    apiClient.put<{ file: { id: string; size: number; updatedAt: string }; clientSeq?: number }>(
       `/projects/${projectId}/files/${fileId}/content`,
-      { content }
+      {
+        content,
+        ...(options?.clientSeq !== undefined ? { clientSeq: options.clientSeq } : {}),
+        ...(options?.clientSessionId ? { clientSessionId: options.clientSessionId } : {}),
+        ...(options?.baseUpdatedAt ? { baseUpdatedAt: options.baseUpdatedAt } : {}),
+      },
+      { signal: options?.signal }
     ),
 
   renameNode: (projectId: string, nodeId: string, name: string) =>
