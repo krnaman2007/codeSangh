@@ -43,7 +43,7 @@ export function createWorkspaceSocket(): Socket {
     reconnectionDelay: 1200,
     reconnectionDelayMax: 8000,
     timeout: 6000,
-    transports: ['websocket', 'polling'],
+    transports: ['polling', 'websocket'],
     auth: (cb) => {
       cb({ token: getAccessToken() });
     },
