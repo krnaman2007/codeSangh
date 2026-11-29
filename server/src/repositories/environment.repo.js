@@ -154,3 +154,13 @@ export async function deleteProjectEnvironmentRecord(projectId) {
     where: { projectId },
   });
 }
+
+export async function markInterruptedEnvBuildsFailed() {
+  return prisma.$executeRaw`
+    UPDATE project_environments
+    SET status = 'failed',
+        build_log = right(COALESCE(build_log, '') || E'\n[Build failed] Server restarted while environment build was in progress.\n', ${MAX_BUILD_LOG_BYTES}::int),
+        updated_at = now()
+    WHERE status = 'building'
+  `;
+}

@@ -42,17 +42,26 @@ export interface AiCompleteResponse {
     id: string;
     text: string;
   } | null;
+  provider?: string;
+  model?: string;
 }
 
 export interface AiStreamCallbacks {
   signal?: AbortSignal;
-  onMeta?: (meta: { conversationId: string; messageId: string }) => void;
+  onMeta?: (meta: {
+    conversationId: string;
+    messageId: string;
+    provider?: string;
+    model?: string;
+  }) => void;
   onDelta?: (text: string) => void;
   onDone?: (done: {
     messageId: string;
+    provider?: string;
+    model?: string;
     usage?: { inputTokens: number; outputTokens: number };
   }) => void;
-  onError?: (err: { code: string; message: string }) => void;
+  onError?: (err: { code: string; message: string; partialSaved?: boolean }) => void;
 }
 
 async function openChatStream(
@@ -163,6 +172,7 @@ export const aiApi = {
         callbacks.onError?.({
           code: parsed?.code || 'AI_UNAVAILABLE',
           message: parsed?.message || 'AI generation failed.',
+          partialSaved: Boolean(parsed?.partialSaved),
         });
       }
     };

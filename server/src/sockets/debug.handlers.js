@@ -1,5 +1,12 @@
 import { findDebugSessionById } from '../repositories/debug.repo.js';
-import { isDockerRunning } from '../config/docker.js';
+import {
+  WHITELISTED_DAP_COMMANDS,
+  ensureDapConfigured,
+  getDapRuntimeSnapshot,
+  notifyDebugParticipantJoined,
+  notifyDebugRoomEmpty,
+  sendSerializedDapCommand,
+} from '../services/debug.service.js';
 import {
   SOCKET_EVENTS,
   SOCKET_SCHEMAS,
@@ -8,20 +15,6 @@ import {
   validateSocketPayload,
 } from './contracts.js';
 
-const WHITELISTED_DAP_COMMANDS = new Set([
-  'continue',
-  'next',
-  'stepIn',
-  'stepOut',
-  'pause',
-  'stackTrace',
-  'scopes',
-  'variables',
-  'evaluate',
-  'restart',
-  'terminate',
-]);
-
 /** @type {Map<string, Map<string, { socketId: string, userId: string, name: string, role: string, projectId: string }>>} */
 export const debugRooms = new Map();
 const debugRequestThrottle = createSocketThrottle(30, 1000);
@@ -29,11 +22,15 @@ const debugRequestThrottle = createSocketThrottle(30, 1000);
 function serializeParticipants(sessionId) {
   const room = debugRooms.get(sessionId);
   if (!room) return [];
-  return Array.from(room.values()).map((u) => ({
-    userId: u.userId,
-    name: u.name,
-    role: u.role,
-  }));
+  const byUser = new Map();
+  for (const u of room.values()) {
+    byUser.set(u.userId, {
+      userId: u.userId,
+      name: u.name,
+      role: u.role,
+    });
+  }
+  return Array.from(byUser.values());
 }
 
 export function leaveDebugRoomsForSocket(io, socket, filterProjectId = null) {
@@ -49,7 +46,9 @@ export function leaveDebugRoomsForSocket(io, socket, filterProjectId = null) {
 
     if (room.size === 0) {
       debugRooms.delete(sessionId);
+      notifyDebugRoomEmpty(sessionId);
     } else {
+      notifyDebugParticipantJoined(sessionId, room.size);
       io.to(`debug:${sessionId}`).emit(SOCKET_EVENTS.DEBUG_PARTICIPANTS, {
         sessionId,
         users: serializeParticipants(sessionId),
@@ -105,7 +104,7 @@ export function registerDebugHandlers(io, socket, resolveSocketRole) {
     }
 
     const session = await findDebugSessionById(sessionId, projectId);
-    if (!session) {
+    if (!session || !['starting', 'running', 'paused'].includes(session.status)) {
       return ack?.({ ok: false, code: 'NOT_FOUND', message: 'Debug session not found' });
     }
 
@@ -115,7 +114,8 @@ export function registerDebugHandlers(io, socket, resolveSocketRole) {
     if (!debugRooms.has(sessionId)) {
       debugRooms.set(sessionId, new Map());
     }
-    debugRooms.get(sessionId).set(socket.id, {
+    const room = debugRooms.get(sessionId);
+    room.set(socket.id, {
       socketId: socket.id,
       userId: socket.data.user.id,
       name: socket.data.user.name,
@@ -123,20 +123,42 @@ export function registerDebugHandlers(io, socket, resolveSocketRole) {
       projectId,
     });
 
+    notifyDebugParticipantJoined(sessionId, room.size);
+
+    try {
+      await ensureDapConfigured(sessionId);
+    } catch (err) {
+      return ack?.({
+        ok: false,
+        code: err?.code || 'DOCKER_UNAVAILABLE',
+        message: err?.message || 'Failed to initialize DAP adapter',
+      });
+    }
+
+    const users = serializeParticipants(sessionId);
     io.to(`debug:${sessionId}`).emit(SOCKET_EVENTS.DEBUG_PARTICIPANTS, {
       sessionId,
-      users: serializeParticipants(sessionId),
+      users,
     });
+
+    const live = getDapRuntimeSnapshot(sessionId);
 
     return ack?.({
       ok: true,
       role,
+      participants: users,
       state: {
         id: session.id,
-        status: session.status,
-        currentLine: session.currentLine,
-        variables: session.variables,
-        callStack: session.callStack,
+        fileId: session.fileId,
+        status: live?.status ?? session.status,
+        currentLine: live?.currentLine ?? session.currentLine,
+        variables: live?.variables ?? session.variables,
+        scopes: live?.scopes ?? [],
+        callStack: live?.callStack ?? session.callStack,
+        watchExpressions: live?.watchExpressions ?? [],
+        watchResults: live?.watchResults ?? {},
+        outputTail: live?.outputTail ?? '',
+        staleCode: live?.staleCode ?? false,
         breakpoints: session.breakpoints,
       },
     });
@@ -154,7 +176,9 @@ export function registerDebugHandlers(io, socket, resolveSocketRole) {
       if (room?.delete(socket.id)) {
         if (room.size === 0) {
           debugRooms.delete(sessionId);
+          notifyDebugRoomEmpty(sessionId);
         } else {
+          notifyDebugParticipantJoined(sessionId, room.size);
           io.to(`debug:${sessionId}`).emit(SOCKET_EVENTS.DEBUG_PARTICIPANTS, {
             sessionId,
             users: serializeParticipants(sessionId),
@@ -177,7 +201,7 @@ export function registerDebugHandlers(io, socket, resolveSocketRole) {
       });
     }
 
-    const { sessionId, command } = validated.data;
+    const { sessionId, command, arguments: commandArgs } = validated.data;
     if (!WHITELISTED_DAP_COMMANDS.has(command)) {
       return ack?.({ ok: false, code: 'FORBIDDEN', message: `Unsupported debug command: ${command}` });
     }
@@ -204,19 +228,19 @@ export function registerDebugHandlers(io, socket, resolveSocketRole) {
       return ack?.({ ok: false, code: 'NOT_FOUND', message: 'No active debug session found' });
     }
 
-    const dockerAvailable = await isDockerRunning();
-    if (!dockerAvailable) {
+    try {
+      const result = await sendSerializedDapCommand(sessionId, {
+        command,
+        arguments: commandArgs || {},
+        userName: socket.data.user.name,
+      });
+      return ack?.({ ok: true, result, by: socket.data.user.name });
+    } catch (err) {
       return ack?.({
         ok: false,
-        code: 'DOCKER_UNAVAILABLE',
-        message: 'Docker daemon is unavailable. Live DAP stepping requires a running container runtime.',
+        code: err?.code || 'DOCKER_UNAVAILABLE',
+        message: err?.message || 'Live DAP adapter error.',
       });
     }
-
-    return ack?.({
-      ok: false,
-      code: 'DOCKER_UNAVAILABLE',
-      message: 'Live DAP adapter process is not attached to this session.',
-    });
   });
 }

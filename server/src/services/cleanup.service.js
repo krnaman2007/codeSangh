@@ -6,6 +6,8 @@ import { docker, isDockerRunning } from '../config/docker.js';
 import { yjsManager } from '../sockets/yjsManager.js';
 import { projectPresence } from '../sockets/index.js';
 import { voiceRooms } from './voice.service.js';
+import { getActiveDebugSession } from '../repositories/debug.repo.js';
+import { stopDapSession, stopProjectDebugRuntimes } from './debug.service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,6 +31,11 @@ async function removePathIfExists(targetPath) {
  * Cleans up in-memory collaboration docs and file rooms after node/subtree deletion.
  */
 export async function cleanupDeletedNodes(projectId, deletedIds = []) {
+  const activeDebug = await getActiveDebugSession(projectId).catch(() => null);
+  if (activeDebug && deletedIds.includes(activeDebug.fileId)) {
+    await stopDapSession(activeDebug.id, projectId, { reason: 'file_deleted' }).catch(() => {});
+  }
+
   for (const id of deletedIds) {
     try {
       yjsManager.destroyFile(id);
@@ -71,6 +78,7 @@ export async function cleanupProjectResources(
 
   projectPresence.delete(projectId);
   voiceRooms.delete(projectId);
+  await stopProjectDebugRuntimes(projectId, 'project_deleted').catch(() => {});
 
   // 2. Yjs in-memory docs cleanup
   await cleanupDeletedNodes(projectId, fileIds);

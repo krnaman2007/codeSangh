@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Bug,
@@ -20,10 +21,13 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
+import { nodesApi } from '../api/nodes.api';
 import { ApiClientError } from '../api/errors';
 import type { ApiExecutionFallback, ApiExecutionRecord } from '../api/types';
 import { featureFlags } from '../config/features';
 import { useActiveDebugSessionQuery, useBreakpointsQuery, useDebugMutations } from '../hooks/useDebugAndGit';
+import { useGitRepoQuery, useGitStatusQuery } from '../hooks/useDebugAndGit';
+import { queryKeys } from '../lib/queryClient';
 import { useRunFileMutation } from '../hooks/useExecutions';
 import { usePermissions } from '../hooks/usePermissions';
 import { useFileDetailQuery, useLanguagesQuery, useNodeMutations, useProjectTreeQuery } from '../hooks/useProjectNodes';
@@ -38,7 +42,8 @@ import {
 import { getInitials, useAuth } from '../state/authStore';
 import { useUiStore } from '../state/uiStore';
 import type { FileNode, Project, SupportedLanguage } from '../types/devsync';
-import { getNodeBreadcrumb, getSortedChildren } from '../utils/fileTree';
+import { getNodeBreadcrumb, getNodePath, getSortedChildren } from '../utils/fileTree';
+import { extractHtmlAssetRefs } from '../utils/htmlPreview';
 import { detectPlatform, matchWorkspaceShortcut } from '../utils/shortcuts';
 import { BrandLogo } from './BrandMark';
 import { AccountSettingsDialog } from './AccountSettingsDialog';
@@ -61,9 +66,18 @@ type SideRailPanel = 'explorer' | 'git' | 'debug' | 'env' | 'ai';
 export function WorkspacePage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
+  const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { user, logout } = useAuth();
   const { pushToast, commandPaletteOpen, setCommandPaletteOpen } = useUiStore();
 
+  const initialDeepLinkRef = useRef({
+    fileId: searchParams.get('file'),
+    panel: searchParams.get('panel') || location.hash.replace('#', ''),
+    tab: searchParams.get('tab') || (location.hash === '#history' ? 'history' : ''),
+  });
+
+  const qc = useQueryClient();
   const projectQuery = useProjectDetailsQuery(projectId);
   const treeQuery = useProjectTreeQuery(projectId);
   const languagesQuery = useLanguagesQuery();
@@ -73,11 +87,17 @@ export function WorkspacePage() {
   const nodeMutations = useNodeMutations(projectId);
   const runFileMutation = useRunFileMutation(projectId);
 
-  const [activeSidePanel, setActiveSidePanel] = useState<SideRailPanel>('explorer');
+  const [activeSidePanel, setActiveSidePanel] = useState<SideRailPanel>(() => {
+    const p = initialDeepLinkRef.current.panel;
+    return p === 'git' || p === 'debug' || p === 'env' || p === 'ai' ? p : 'explorer';
+  });
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
   );
-  const [bottomTab, setBottomTab] = useState<WorkspaceBottomTab>('output');
+  const [bottomTab, setBottomTab] = useState<WorkspaceBottomTab>(() => {
+    const t = initialDeepLinkRef.current.tab;
+    return t === 'history' || t === 'terminal' ? t : 'output';
+  });
   const [bottomPanelVisible, setBottomPanelVisible] = useState(true);
   const [openTabIds, setOpenTabIds] = useState<string[]>([]);
   const [activeFileId, setActiveFileId] = useState<string | null>(null);
@@ -112,6 +132,20 @@ export function WorkspacePage() {
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
+  const [editorSelection, setEditorSelection] = useState<{
+    fileId: string;
+    startLine: number;
+    endLine: number;
+    text: string;
+  } | null>(null);
+  const editorActionsRef = useRef<{
+    applyContent: (fileId: string, nextContent: string) => boolean;
+    insertAtCursor: (fileId: string, text: string) => boolean;
+    undo: (fileId: string) => boolean;
+    getCurrentLine: () => number | null;
+  } | null>(null);
+  const [compactViewportNoticeDismissed] = useState(false);
+  void compactViewportNoticeDismissed;
 
   const saveTimersRef = useRef<Record<string, number>>({});
   const draftsRef = useRef(drafts);
@@ -169,8 +203,13 @@ export function WorkspacePage() {
 
   useEffect(() => {
     if (openTabIds.length === 0 && treeNodes.length > 0 && !activeFileId) {
+      const deepFileId = searchParams.get('file');
+      const requestedFile = deepFileId
+        ? treeNodes.find((n) => n.id === deepFileId && n.type === 'file')
+        : null;
       const sortedRoot = getSortedChildren(treeNodes, null);
       const firstFile =
+        requestedFile ??
         sortedRoot.find((n) => n.type === 'file') ??
         treeNodes.find((n) => n.type === 'file');
       if (firstFile) {
@@ -178,7 +217,32 @@ export function WorkspacePage() {
         setActiveFileId(firstFile.id);
       }
     }
-  }, [treeNodes, openTabIds.length, activeFileId]);
+  }, [treeNodes, openTabIds.length, activeFileId, searchParams]);
+
+  // Respond cleanly to URL deep-link hash/query changes (#history, ?file=...)
+  useEffect(() => {
+    const deepFile = searchParams.get('file');
+    if (deepFile && treeNodes.some((n) => n.id === deepFile && n.type === 'file')) {
+      setOpenTabIds((prev) => (prev.includes(deepFile) ? prev : [...prev, deepFile]));
+      setActiveFileId((prev) => (prev === deepFile ? prev : deepFile));
+    }
+    if (location.hash === '#history' || searchParams.get('tab') === 'history') {
+      setBottomPanelVisible(true);
+      setBottomTab('history');
+    } else if (location.hash === '#terminal' || searchParams.get('tab') === 'terminal') {
+      setBottomPanelVisible(true);
+      setBottomTab('terminal');
+    }
+  }, [location.hash, searchParams, treeNodes]);
+
+  // Sync active file into ?file= deep link without spamming history stack
+  useEffect(() => {
+    if (!activeFileId) return;
+    if (searchParams.get('file') === activeFileId) return;
+    const next = new URLSearchParams(searchParams);
+    next.set('file', activeFileId);
+    setSearchParams(next, { replace: true });
+  }, [activeFileId, searchParams, setSearchParams]);
 
   useEffect(() => {
     if (!treeQuery.data?.nodes) return;
@@ -201,6 +265,12 @@ export function WorkspacePage() {
   permsRef.current = perms;
   const projectName = projectQuery.data?.project.name ?? '';
   const languages = languagesQuery.data?.languages ?? [];
+
+  const gitRepoQuery = useGitRepoQuery(projectId, Boolean(projectQuery.data) && !accessRevoked);
+  const gitInitialized = Boolean(gitRepoQuery.data?.initialized);
+  const gitStatusQuery = useGitStatusQuery(projectId, gitInitialized);
+  const gitInitializedRef = useRef(gitInitialized);
+  gitInitializedRef.current = gitInitialized;
 
   const realtime = useRealtimeWorkspace({
     projectId,
@@ -289,6 +359,9 @@ export function WorkspacePage() {
       savedRevRef.current[fid] = docRevRef.current[fid] ?? 0;
       setSaveStates((prev) => ({ ...prev, [fid]: 'saved' }));
       realtime.clearOfflineEdits();
+      if (gitInitializedRef.current) {
+        void qc.invalidateQueries({ queryKey: queryKeys.gitStatus(projectId) });
+      }
     },
     onProjectRenamed: (nextName) => {
       pushToast(`Project renamed to "${nextName}"`, 'info');
@@ -456,6 +529,9 @@ export function WorkspacePage() {
           realtime.clearOfflineEdits();
         }
         setSaveStates((prev) => ({ ...prev, [fileId]: completion.nextSaveState! }));
+        if (gitInitializedRef.current) {
+          void qc.invalidateQueries({ queryKey: queryKeys.gitStatus(projectId) });
+        }
       } catch (err) {
         if (!shouldAcceptSaveFailure({ saveSeq: seq, latestSaveSeq: saveSeqRef.current[fileId] ?? seq })) {
           return;
@@ -598,6 +674,23 @@ export function WorkspacePage() {
     [activeBreakpointLines, debugMutations.replaceBreakpoints, perms, pushToast]
   );
 
+  const handleUpdateBreakpoints = useCallback(
+    async (fileId: string, nextBreakpoints: Array<{ line: number; condition?: string | null; logMessage?: string | null; enabled?: boolean }>) => {
+      if (!perms.canDebug) return;
+      try {
+        await debugMutations.replaceBreakpoints.mutateAsync({
+          fileId,
+          breakpoints: nextBreakpoints,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof ApiClientError ? err.userMessage : 'Could not update breakpoints.';
+        pushToast('Breakpoint error', 'error', msg);
+      }
+    },
+    [debugMutations.replaceBreakpoints, perms, pushToast]
+  );
+
   useEffect(() => {
     const platform = detectPlatform();
     const onKeyDown = (e: KeyboardEvent) => {
@@ -663,20 +756,155 @@ export function WorkspacePage() {
           e.preventDefault();
           void handleRunActiveFile();
           break;
+        case 'panel-explorer':
+          e.preventDefault();
+          setSidebarOpen(true);
+          setActiveSidePanel('explorer');
+          break;
+        case 'panel-git':
+          e.preventDefault();
+          setSidebarOpen(true);
+          setActiveSidePanel('git');
+          break;
+        case 'panel-debug':
+          e.preventDefault();
+          setSidebarOpen(true);
+          setActiveSidePanel('debug');
+          break;
+        case 'panel-ai':
+          e.preventDefault();
+          setSidebarOpen(true);
+          setActiveSidePanel('ai');
+          break;
+        case 'toggle-history':
+          e.preventDefault();
+          setBottomPanelVisible((prev) => !prev || bottomTab !== 'history');
+          setBottomTab('history');
+          break;
+        case 'debug-toggle-breakpoint': {
+          e.preventDefault();
+          const line = editorActionsRef.current?.getCurrentLine();
+          if (activeFileId && line) {
+            void handleToggleBreakpoint(activeFileId, line);
+          }
+          break;
+        }
+        case 'debug-continue':
+        case 'debug-stop':
+        case 'debug-step-over':
+        case 'debug-step-into':
+        case 'debug-step-out': {
+          e.preventDefault();
+          const activeDbg = activeDebugQuery.data?.session;
+          const sock = realtime.socketRef.current;
+          if (action === 'debug-continue' && !activeDbg && activeFileId && perms.canDebug) {
+            setSidebarOpen(true);
+            setActiveSidePanel('debug');
+            void debugMutations.startSession
+              .mutateAsync({ fileId: activeFileId, breakpoints: activeBreakpointLines })
+              .catch(() => {});
+            break;
+          }
+          if (!activeDbg || !sock?.connected || !perms.canDebug) break;
+          if (action === 'debug-stop') {
+            void debugMutations.stopSession.mutateAsync(activeDbg.id).catch(() => {});
+            break;
+          }
+          const cmd =
+            action === 'debug-continue'
+              ? 'continue'
+              : action === 'debug-step-over'
+              ? 'next'
+              : action === 'debug-step-into'
+              ? 'stepIn'
+              : 'stepOut';
+          sock.emit('debug:request', { sessionId: activeDbg.id, command: cmd });
+          break;
+        }
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    activeBreakpointLines,
+    activeDebugQuery.data?.session,
     activeFileId,
+    bottomTab,
+    debugMutations.startSession,
+    debugMutations.stopSession,
     explorerFocused,
     handleRunActiveFile,
+    handleToggleBreakpoint,
+    perms.canDebug,
     perms.canEditCode,
     perms.canManageFiles,
+    realtime.socketRef,
     saveFileNow,
     setCommandPaletteOpen,
   ]);
+
+  const treePathToNodeId = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const node of treeNodes) {
+      if (node.type === 'file') {
+        map[getNodePath(treeNodes, node.id)] = node.id;
+      }
+    }
+    return map;
+  }, [treeNodes]);
+
+  const previewAssetFiles = useMemo(() => {
+    const out: Record<string, string | undefined> = {};
+    for (const [nodePath, fid] of Object.entries(treePathToNodeId)) {
+      const content = resolveCurrentDocumentContent({
+        fileId: fid,
+        yjsContent: realtime.yjsManager.getContent(fid),
+        drafts,
+        loadedContents,
+      });
+      if (drafts[fid] !== undefined || loadedContents[fid] !== undefined || realtime.yjsManager.getContent(fid) !== null) {
+        out[nodePath] = content;
+      }
+    }
+    return out;
+  }, [drafts, loadedContents, realtime.yjsManager, treePathToNodeId]);
+
+  useEffect(() => {
+    if (!projectId || !activeNode || activeNode.language !== 'html') return;
+    const htmlText = resolveCurrentDocumentContent({
+      fileId: activeNode.id,
+      yjsContent: realtime.yjsManager.getContent(activeNode.id),
+      drafts: draftsRef.current,
+      loadedContents: loadedContentsRef.current,
+    });
+    const activePath = getNodePath(treeNodes, activeNode.id);
+    const refs = extractHtmlAssetRefs(htmlText, activePath);
+    let cancelled = false;
+    for (const refPath of refs) {
+      const targetId = treePathToNodeId[refPath];
+      if (!targetId) continue;
+      if (
+        draftsRef.current[targetId] !== undefined ||
+        loadedContentsRef.current[targetId] !== undefined
+      ) {
+        continue;
+      }
+      void nodesApi
+        .getFile(projectId, targetId)
+        .then((res) => {
+          if (!cancelled && res?.file) {
+            setLoadedContents((prev) =>
+              prev[targetId] !== undefined ? prev : { ...prev, [targetId]: res.file.content }
+            );
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [activeNode, projectId, realtime.yjsManager, treeNodes, treePathToNodeId]);
 
   if (projectQuery.isLoading) {
     return (
@@ -733,6 +961,7 @@ export function WorkspacePage() {
       return {
         id: node.id,
         name: node.name,
+        path: getNodePath(treeNodes, node.id),
         language: node.language ?? 'text',
         content: resolveCurrentDocumentContent({
           fileId: id,
@@ -824,8 +1053,8 @@ export function WorkspacePage() {
   const activePaletteProject: Project = {
     id: projectId,
     name: projectName,
-    ownerId: projectQuery.data.owner.id,
-    ownerName: projectQuery.data.owner.name,
+    ownerId: projectQuery.data.owner?.id ?? '',
+    ownerName: projectQuery.data.owner?.name ?? 'Owner',
     currentUserRole: role,
     updatedAt: new Date().toISOString(),
     lastOpenedAt: new Date().toISOString(),
@@ -1001,13 +1230,16 @@ export function WorkspacePage() {
                 <WifiOff className="w-3 h-3" strokeWidth={1.75} />
                 <span>Offline</span>
               </>
-            ) : realtime.connectionState === 'reconnecting' ? (
+            ) : realtime.connectionState === 'reconnecting' ||
+              realtime.connectionState === 'connecting' ? (
               <>
                 <RefreshCw className="w-3 h-3 animate-spin" strokeWidth={1.75} />
-                <span>Reconnecting…</span>
+                <span>
+                  {realtime.connectionState === 'connecting' ? 'Connecting…' : 'Reconnecting…'}
+                </span>
               </>
             ) : (
-              <span className="hidden sm:inline">REST Sync</span>
+              <span className="hidden sm:inline">Disconnected</span>
             )}
           </StatusChip>
 
@@ -1084,7 +1316,7 @@ export function WorkspacePage() {
             </button>
           )}
         </div>
-      </header>
+        </header>
 
       {/* Main IDE Body */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
@@ -1133,6 +1365,7 @@ export function WorkspacePage() {
             activeFileId={activeFileId}
             canManageFiles={perms.canManageFiles}
             isLoading={treeQuery.isLoading}
+            gitStatusMap={gitStatusQuery.data?.fileStatuses}
             onSelectFile={openFile}
             onCreateFolder={async (name, parentId) => {
               try {
@@ -1251,9 +1484,12 @@ export function WorkspacePage() {
                     }
                   : null
               }
-              breakpoints={activeBreakpointLines}
+              breakpoints={breakpointsQuery.data?.breakpoints ?? []}
               onToggleBreakpoint={(line) => {
                 if (activeFileId) void handleToggleBreakpoint(activeFileId, line);
+              }}
+              onUpdateBreakpoints={(next) => {
+                if (activeFileId) return handleUpdateBreakpoints(activeFileId, next);
               }}
               permissions={perms}
               socket={realtime.socketRef.current}
@@ -1283,17 +1519,55 @@ export function WorkspacePage() {
                     }
                   : null
               }
+              activeSelection={editorSelection}
               latestExecution={latestExecution}
               permissions={perms}
               inlineSuggestionsEnabled={inlineSuggestionsEnabled}
               onToggleInlineSuggestions={setInlineSuggestionsEnabled}
               onApplyCodeToActiveFile={(fileId, nextContent) => {
-                if (realtime.yjsManager.getDocIfLoaded(fileId)) {
-                  realtime.yjsManager.replaceContent(fileId, nextContent, 'ai-apply');
-                } else {
-                  handleContentEdit(fileId, nextContent);
+                const appliedViaMonaco = editorActionsRef.current?.applyContent(fileId, nextContent);
+                if (!appliedViaMonaco) {
+                  if (realtime.yjsManager.getDocIfLoaded(fileId)) {
+                    realtime.yjsManager.replaceContent(fileId, nextContent, 'ai-apply');
+                  } else {
+                    handleContentEdit(fileId, nextContent);
+                  }
                 }
                 void saveFileNow(fileId);
+              }}
+              onInsertCodeAtCursor={(fileId, text) => {
+                const insertedViaMonaco = editorActionsRef.current?.insertAtCursor(fileId, text);
+                if (!insertedViaMonaco) {
+                  const base = draftsRef.current[fileId] ?? loadedContentsRef.current[fileId] ?? '';
+                  const combined = base ? `${base}\n${text}` : text;
+                  if (realtime.yjsManager.getDocIfLoaded(fileId)) {
+                    realtime.yjsManager.replaceContent(fileId, combined, 'ai-insert');
+                  } else {
+                    handleContentEdit(fileId, combined);
+                  }
+                }
+                void saveFileNow(fileId);
+              }}
+              onCreateFileFromAi={async (name, language, content) => {
+                try {
+                  const created = await nodeMutations.createFile.mutateAsync({
+                    name,
+                    language,
+                    parentId: null,
+                  });
+                  realtime.markLocalTreeMutation('node:created', created.node.id);
+                  await nodeMutations.updateContent.mutateAsync({
+                    fileId: created.node.id,
+                    content,
+                  });
+                  setLoadedContents((prev) => ({ ...prev, [created.node.id]: content }));
+                  openFile(created.node.id);
+                  pushToast(`Created ${created.node.name}`, 'success');
+                } catch (err) {
+                  const msg =
+                    err instanceof ApiClientError ? err.userMessage : 'Could not create file.';
+                  pushToast('File creation failed', 'error', msg);
+                }
               }}
             />
           </aside>
@@ -1319,6 +1593,11 @@ export function WorkspacePage() {
             onChangeContent={handleContentEdit}
             onSaveFile={(fileId) => saveFileNow(fileId)}
             onModelAttached={handleModelAttached}
+            onSelectionChange={setEditorSelection}
+            onRegisterEditorActions={(acts) => {
+              editorActionsRef.current = acts;
+            }}
+            previewAssetFiles={previewAssetFiles}
             onGutterMouseDown={(fileId, line) => void handleToggleBreakpoint(fileId, line)}
             breakpoints={activeBreakpointLines}
             activeDebugLine={
@@ -1342,7 +1621,7 @@ export function WorkspacePage() {
             }}
           />
 
-          {bottomPanelVisible && (
+          <div className={bottomPanelVisible ? 'contents' : 'hidden'} aria-hidden={!bottomPanelVisible}>
             <ExecutionPanel
               projectId={projectId}
               nodes={treeNodes}
@@ -1369,15 +1648,14 @@ export function WorkspacePage() {
                 <XtermTerminalPanel
                   projectId={projectId}
                   projectName={projectName}
-                  nodes={treeNodes}
-                  userName={user?.name ?? 'Developer'}
                   permissions={perms}
                   socket={realtime.socketRef.current}
                   socketConnected={realtime.connectionState === 'connected'}
+                  isVisible={bottomPanelVisible && bottomTab === 'terminal'}
                 />
               }
             />
-          )}
+          </div>
         </div>
       </div>
 

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { debugApi } from '../api/debug.api';
+import { debugApi, type DebugBreakpoint } from '../api/debug.api';
 import { gitApi } from '../api/git.api';
 import { queryKeys } from '../lib/queryClient';
 
@@ -32,7 +32,7 @@ export function useDebugMutations(projectId: string) {
       breakpoints,
     }: {
       fileId: string;
-      breakpoints?: Array<number | { line: number; condition?: string }>;
+      breakpoints?: Array<number | DebugBreakpoint>;
     }) => debugApi.startSession(projectId, fileId, breakpoints),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: queryKeys.debugActive(projectId) });
@@ -52,7 +52,7 @@ export function useDebugMutations(projectId: string) {
       breakpoints,
     }: {
       fileId: string;
-      breakpoints: Array<number | { line: number; condition?: string }>;
+      breakpoints: Array<number | DebugBreakpoint>;
     }) => debugApi.replaceBreakpoints(projectId, fileId, breakpoints),
     onSuccess: (_data, { fileId }) => {
       void qc.invalidateQueries({ queryKey: queryKeys.breakpoints(projectId, fileId) });
@@ -116,8 +116,12 @@ export function useGitMutations(projectId: string) {
   });
 
   const setRemote = useMutation({
-    mutationFn: (input: { url: string; token?: string; name?: string }) =>
-      gitApi.setRemote(projectId, input),
+    mutationFn: (input: {
+      url: string;
+      token?: string | null;
+      removeToken?: boolean;
+      name?: string;
+    }) => gitApi.setRemote(projectId, input),
     onSuccess: invalidateGit,
   });
 

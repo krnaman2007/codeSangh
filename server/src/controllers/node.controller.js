@@ -15,6 +15,7 @@ import { getLanguageByKey, isValidLanguageKey } from '../constants/languages.js'
 import { emitTreeEvent } from '../sockets/index.js';
 import { yjsManager } from '../sockets/yjsManager.js';
 import { cleanupDeletedNodes } from '../services/cleanup.service.js';
+import { notifyDebugCodeChanged } from '../services/debug.service.js';
 import { computeNodePath } from '../utils/treeUtils.js';
 import { sendSuccess } from '../utils/respond.js';
 import ApiError from '../utils/ApiError.js';
@@ -194,6 +195,7 @@ export const updateFileContent = asyncHandler(async (req, res) => {
     }
   }
 
+  notifyDebugCodeChanged(projectId, fileId);
   return sendSuccess(res, { file, ...(clientSeq !== undefined ? { clientSeq } : {}) }, 200);
 });
 

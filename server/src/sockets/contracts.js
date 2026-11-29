@@ -121,6 +121,7 @@ export const SOCKET_SCHEMAS = {
     projectId: idString,
     cols: z.number().int().min(10).max(500).optional().default(80),
     rows: z.number().int().min(5).max(200).optional().default(24),
+    mode: z.enum(['auto', 'virtual', 'container', 'pty']).optional().default('auto'),
   }),
   [SOCKET_EVENTS.TERMINAL_INPUT]: z.object({
     projectId: idString.optional(),

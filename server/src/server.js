@@ -5,6 +5,7 @@ import { connectDB, disconnectDB } from './config/prisma.js';
 import { startSessionCleanupJob } from './jobs/sessionCleanup.js';
 import { initSocketServer } from './sockets/index.js';
 import { yjsManager } from './sockets/yjsManager.js';
+import { recoverInterruptedRuntimeState, shutdownAllDebugRuntimes } from './services/debug.service.js';
 
 const PORT = env.PORT || 5000;
 
@@ -24,6 +25,7 @@ async function startServer() {
   // Attempt database connection
   try {
     await connectDB();
+    await recoverInterruptedRuntimeState();
   } catch (error) {
     console.warn(`⚠️ Warning: Database connection failed on startup: ${error.message}`);
     console.warn('⚠️ Health check and in-memory endpoints remain operational while database retries.');
@@ -35,6 +37,7 @@ async function gracefulShutdown(signal) {
   console.log(`\nReceived ${signal}. Shutting down gracefully...`);
   sessionCleanupJob.stop();
   try {
+    await shutdownAllDebugRuntimes();
     await yjsManager.flushAll();
     yjsManager.destroyAll();
   } catch (err) {

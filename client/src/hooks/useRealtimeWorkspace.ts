@@ -256,11 +256,19 @@ export function useRealtimeWorkspace({
       void qc.invalidateQueries({ queryKey: queryKeys.project(projectId) });
     });
 
-    socket.on(SOCKET_EVENTS.GIT_CHANGED, () => {
+    socket.on(SOCKET_EVENTS.GIT_CHANGED, (payload?: { reason?: string }) => {
       void qc.invalidateQueries({ queryKey: queryKeys.gitInfo(projectId) });
       void qc.invalidateQueries({ queryKey: queryKeys.gitStatus(projectId) });
       void qc.invalidateQueries({ queryKey: ['project', projectId, 'git', 'log'] });
       void qc.invalidateQueries({ queryKey: queryKeys.gitBranches(projectId) });
+      if (
+        payload?.reason === 'checkout' ||
+        payload?.reason === 'pull' ||
+        payload?.reason === 'discard' ||
+        payload?.reason === 'clone'
+      ) {
+        void qc.invalidateQueries({ queryKey: queryKeys.tree(projectId) });
+      }
     });
 
     socket.on(SOCKET_EVENTS.ENVIRONMENT_STATUS, () => {

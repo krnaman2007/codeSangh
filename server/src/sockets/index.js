@@ -25,6 +25,7 @@ import {
   updateDebugParticipantRole,
   clearDebugThrottle,
 } from './debug.handlers.js';
+import { notifyDebugCodeChanged } from '../services/debug.service.js';
 import {
   SOCKET_EVENTS,
   SOCKET_SCHEMAS,
@@ -348,6 +349,7 @@ export function initSocketServer(httpServer) {
           update: Array.isArray(update) ? update : Array.from(new Uint8Array(update)),
         });
         yjsManager.schedulePersist(fileId, user.id);
+        notifyDebugCodeChanged(pid, fileId);
       }
       return ack?.({ ok: true, changed: Boolean(result.changed) });
     }

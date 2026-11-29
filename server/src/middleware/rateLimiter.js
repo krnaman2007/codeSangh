@@ -6,13 +6,13 @@ import ApiError from '../utils/ApiError.js';
 
 const stores = [];
 
-function createLimiter({ windowMs, max, keyGenerator, message }) {
+function createLimiter({ windowMs, max, limit, keyGenerator, message }) {
   const store = new MemoryStore();
   stores.push(store);
 
   return rateLimit({
     windowMs,
-    max,
+    ...(limit !== undefined ? { limit } : { max }),
     store,
     keyGenerator,
     handler: (req, res, next) => {
@@ -58,11 +58,21 @@ export const userSearchRateLimiter = createLimiter({
 });
 
 /**
+ * AI chat SSE rate limiter: 20 requests per minute per user (Blueprint Section 13.2)
+ */
+export const aiChatRateLimiter = createLimiter({
+  windowMs: 60 * 1000,
+  limit: () => parseInt(process.env.AI_CHAT_RATE_LIMIT, 10) || 20,
+  keyGenerator: (req) => req.user?.id || ipKey(req),
+  message: 'Too many AI chat requests. Please wait a minute before trying again.',
+});
+
+/**
  * AI inline completion rate limiter: 60 requests per minute per user (Blueprint Page 35)
  */
 export const aiCompleteRateLimiter = createLimiter({
   windowMs: 60 * 1000,
-  max: 60,
+  limit: () => parseInt(process.env.AI_COMPLETE_RATE_LIMIT, 10) || 60,
   keyGenerator: (req) => req.user?.id || ipKey(req),
   message: 'Too many code completion requests. Limit is 60 per minute.',
 });

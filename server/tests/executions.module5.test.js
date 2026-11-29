@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { PassThrough } from 'node:stream';
+import { Duplex } from 'node:stream';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -97,8 +97,8 @@ test('Module 5: Isolated & Judge0 Execution, Bounded Polling, Fallbacks, Snapsho
           stdout: b64(sc.stdout ?? null),
           stderr: b64(sc.stderr ?? null),
           compile_output: b64(sc.compileOutput ?? null),
-          time: sc.time ?? '0.024',
-          memory: sc.memory ?? 8192,
+          time: 'time' in sc ? sc.time : '0.024',
+          memory: 'memory' in sc ? sc.memory : 8192,
           exit_code: sc.exitCode ?? (sc.statusId === 3 || !sc.statusId ? 0 : 1),
         })
       );
@@ -324,11 +324,16 @@ test('Module 5: Isolated & Judge0 Execution, Bounded Polling, Fallbacks, Snapsho
           },
           exec: async () => ({
             start: async () => {
-              const s = new PassThrough();
+              const s = new Duplex({
+                write(_chunk, _enc, cb) {
+                  cb();
+                },
+                read() {},
+              });
               setImmediate(() => {
                 if (!fakeTimeoutMode) {
-                  s.write(Buffer.from('CONTAINER_OK\n'));
-                  s.end();
+                  s.push(Buffer.from('CONTAINER_OK\n'));
+                  s.push(null);
                 }
               });
               return s;
@@ -342,11 +347,16 @@ test('Module 5: Isolated & Judge0 Execution, Bounded Polling, Fallbacks, Snapsho
             start: async () => {},
             exec: async () => ({
               start: async () => {
-                const s = new PassThrough();
+                const s = new Duplex({
+                  write(_chunk, _enc, cb) {
+                    cb();
+                  },
+                  read() {},
+                });
                 setImmediate(() => {
                   if (!fakeTimeoutMode) {
-                    s.write(Buffer.from('CONTAINER_OK\n'));
-                    s.end();
+                    s.push(Buffer.from('CONTAINER_OK\n'));
+                    s.push(null);
                   }
                 });
                 return s;

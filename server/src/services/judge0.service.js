@@ -7,7 +7,7 @@ const MAX_OUTPUT_BYTES = 100 * 1024; // 100 KB per stream (Blueprint Section 5.6
 function getJudge0Settings() {
   const apiUrl = (process.env.JUDGE0_API_URL || env.JUDGE0_API_URL || '').trim().replace(/\/+$/, '');
   const apiKey = (process.env.JUDGE0_API_KEY !== undefined ? process.env.JUDGE0_API_KEY : env.JUDGE0_API_KEY || '').trim();
-  const apiHost = (process.env.JUDGE0_API_HOST || env.JUDGE0_API_HOST || '').trim();
+  const apiHost = (process.env.JUDGE0_API_HOST !== undefined ? process.env.JUDGE0_API_HOST : env.JUDGE0_API_HOST || '').trim();
   const requestTimeoutMs =
     parseInt(process.env.JUDGE0_REQUEST_TIMEOUT_MS, 10) || 5000;
   const pollIntervalMs =
@@ -15,9 +15,7 @@ function getJudge0Settings() {
   const pollTimeoutMs =
     parseInt(process.env.JUDGE0_POLL_TIMEOUT_MS, 10) || 15_000;
 
-  const isRapidApi =
-    apiUrl.toLowerCase().includes('rapidapi') ||
-    apiHost.toLowerCase().includes('rapidapi');
+  const isRapidApi = apiUrl.toLowerCase().includes('rapidapi');
 
   return {
     apiUrl,

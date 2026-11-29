@@ -308,7 +308,7 @@ test('Module 1: Versioned Migrations, Constraints, Repositories, Import & Cascad
       breakpoints: bps,
       currentLine: 1,
     });
-    assert.equal(session1.status, 'running');
+    assert.equal(session1.status, 'starting');
     assert.equal(session1.adapter, 'js-debug');
     assert.equal(session1.debugAdapter, 'js-debug');
 
@@ -356,7 +356,7 @@ test('Module 1: Versioned Migrations, Constraints, Repositories, Import & Cascad
       language: 'javascript',
       debugAdapter: 'js-debug',
     });
-    assert.equal(session2.status, 'running');
+    assert.equal(session2.status, 'starting');
   });
 
   await t.test('6. Immutable execution snapshots survive folder/file deletion', async () => {

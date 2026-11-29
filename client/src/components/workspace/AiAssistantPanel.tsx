@@ -3,16 +3,19 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  FilePlus2,
   History,
   Plus,
+  RotateCw,
   Send,
   Sparkles,
   Square,
+  TextCursorInput,
   Trash2,
   Wand2,
 } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { aiApi, type AiChatMode, type AiConversationSummary } from '../../api/ai.api';
+import { aiApi, type AiChatContext, type AiChatMode, type AiConversationSummary } from '../../api/ai.api';
 import { apiClient } from '../../api/client';
 import { ApiClientError } from '../../api/errors';
 import type { ApiExecutionRecord } from '../../api/types';
@@ -20,26 +23,55 @@ import type { WorkspaceCapabilities } from '../../hooks/usePermissions';
 import { queryKeys } from '../../lib/queryClient';
 import { useAuth } from '../../state/authStore';
 import { useUiStore } from '../../state/uiStore';
-import { extractFirstCodeBlock, renderSanitizedAiMarkdown } from '../../utils/aiMarkdown';
-import { Dialog, GlassButton, StatusChip, Tooltip } from '../ui';
+import type { SupportedLanguage } from '../../types/devsync';
+import { extractFirstCodeBlockInfo, renderSanitizedAiMarkdown } from '../../utils/aiMarkdown';
+import { Dialog, FormField, GlassButton, StatusChip, TextInput, Tooltip } from '../ui';
+import { MonacoDiffSurface } from './DiffViewerDialog';
 
 interface AiMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   incomplete?: boolean;
+  model?: string;
+  inputTokens?: number;
+  outputTokens?: number;
 }
 
 interface AiAssistantPanelProps {
   projectId: string;
   aiEnabled: boolean;
   activeFile: { id: string; name: string; language: string; content: string } | null;
+  activeSelection?: { fileId: string; startLine: number; endLine: number; text: string } | null;
   latestExecution: ApiExecutionRecord | null;
   permissions: WorkspaceCapabilities;
   inlineSuggestionsEnabled: boolean;
   onToggleInlineSuggestions: (enabled: boolean) => void;
   onApplyCodeToActiveFile: (fileId: string, nextContent: string) => void;
+  onInsertCodeAtCursor?: (fileId: string, text: string) => void;
+  onCreateFileFromAi?: (
+    name: string,
+    language: SupportedLanguage,
+    content: string
+  ) => Promise<void> | void;
 }
+
+const LANG_EXT_MAP: Record<string, { ext: string; language: SupportedLanguage }> = {
+  js: { ext: 'js', language: 'javascript' },
+  javascript: { ext: 'js', language: 'javascript' },
+  ts: { ext: 'ts', language: 'text' },
+  typescript: { ext: 'ts', language: 'text' },
+  py: { ext: 'py', language: 'python' },
+  python: { ext: 'py', language: 'python' },
+  java: { ext: 'java', language: 'java' },
+  cpp: { ext: 'cpp', language: 'cpp' },
+  'c++': { ext: 'cpp', language: 'cpp' },
+  html: { ext: 'html', language: 'html' },
+  css: { ext: 'css', language: 'css' },
+  json: { ext: 'json', language: 'text' },
+  md: { ext: 'md', language: 'text' },
+  markdown: { ext: 'md', language: 'text' },
+};
 
 const CHAT_MODES: Array<{ id: AiChatMode; label: string }> = [
   { id: 'ask', label: 'Ask' },
@@ -52,11 +84,14 @@ export function AiAssistantPanel({
   projectId,
   aiEnabled,
   activeFile,
+  activeSelection,
   latestExecution,
   permissions,
   inlineSuggestionsEnabled,
   onToggleInlineSuggestions,
   onApplyCodeToActiveFile,
+  onInsertCodeAtCursor,
+  onCreateFileFromAi,
 }: AiAssistantPanelProps) {
   const { user, refreshUser, updateCurrentUser } = useAuth();
   const { pushToast } = useUiStore();
@@ -67,15 +102,28 @@ export function AiAssistantPanel({
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(false);
   const [includeFileContext, setIncludeFileContext] = useState(true);
+  const [includeSelectionContext, setIncludeSelectionContext] = useState(true);
   const [includeErrorContext, setIncludeErrorContext] = useState(true);
   const [streaming, setStreaming] = useState(false);
   const [streamError, setStreamError] = useState<{ code: string; message: string } | null>(null);
+  const [providerModel, setProviderModel] = useState('gemini-2.5-flash');
   const [togglingProjectAi, setTogglingProjectAi] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pendingApplyCode, setPendingApplyCode] = useState<string | null>(null);
+  const [pendingCreateFile, setPendingCreateFile] = useState<{
+    name: string;
+    language: SupportedLanguage;
+    content: string;
+  } | null>(null);
+  const [creatingFile, setCreatingFile] = useState(false);
   const [messages, setMessages] = useState<AiMessage[]>([]);
 
   const abortRef = useRef<AbortController | null>(null);
+  const lastSubmittedRef = useRef<{
+    text: string;
+    mode: AiChatMode;
+    context: AiChatContext;
+  } | null>(null);
 
   const conversationsQuery = useQuery({
     queryKey: queryKeys.aiConversations(projectId),
@@ -144,6 +192,9 @@ export function AiAssistantPanel({
           id: m.id,
           role: m.role,
           content: m.content,
+          model: m.model,
+          inputTokens: m.inputTokens,
+          outputTokens: m.outputTokens,
         }))
       );
       setShowHistory(false);
@@ -169,10 +220,13 @@ export function AiAssistantPanel({
     }
   };
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    const trimmed = prompt.trim();
+  const runChatRequest = async (
+    trimmed: string,
+    requestMode: AiChatMode,
+    requestContext: AiChatContext
+  ) => {
     if (!trimmed || streaming || !aiEnabled) return;
+    lastSubmittedRef.current = { text: trimmed, mode: requestMode, context: requestContext };
 
     const userMsg: AiMessage = {
       id: `u-${Date.now()}`,
@@ -194,19 +248,17 @@ export function AiAssistantPanel({
         {
           conversationId,
           message: trimmed,
-          mode,
-          context: {
-            fileId: includeFileContext && activeFile ? activeFile.id : undefined,
-            includeLastError: Boolean(
-              includeErrorContext && (latestExecution?.stderr || latestExecution?.compileOutput)
-            ),
-          },
+          mode: requestMode,
+          context: requestContext,
         },
         {
           signal: controller.signal,
           onMeta: (meta) => {
             if (meta.conversationId) {
               setConversationId(meta.conversationId);
+            }
+            if (meta.model) {
+              setProviderModel(meta.model);
             }
           },
           onDelta: (deltaText) => {
@@ -216,14 +268,32 @@ export function AiAssistantPanel({
               )
             );
           },
-          onDone: () => {
+          onDone: (done) => {
+            if (done.model) {
+              setProviderModel(done.model);
+            }
+            if (done.usage) {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantId
+                    ? {
+                        ...m,
+                        model: done.model ?? providerModel,
+                        inputTokens: done.usage?.inputTokens,
+                        outputTokens: done.usage?.outputTokens,
+                      }
+                    : m
+                )
+              );
+            }
             void qc.invalidateQueries({ queryKey: queryKeys.aiConversations(projectId) });
           },
           onError: (err) => {
-            setStreamError(err);
+            setStreamError({ code: err.code, message: err.message });
             setMessages((prev) =>
               prev.map((m) => (m.id === assistantId ? { ...m, incomplete: true } : m))
             );
+            void qc.invalidateQueries({ queryKey: queryKeys.aiConversations(projectId) });
           },
         }
       );
@@ -232,6 +302,7 @@ export function AiAssistantPanel({
         setMessages((prev) =>
           prev.map((m) => (m.id === assistantId ? { ...m, incomplete: true } : m))
         );
+        void qc.invalidateQueries({ queryKey: queryKeys.aiConversations(projectId) });
       } else {
         const apiErr = err instanceof ApiClientError ? err : null;
         const code = apiErr?.code || 'AI_UNAVAILABLE';
@@ -243,6 +314,31 @@ export function AiAssistantPanel({
       abortRef.current = null;
       setStreaming(false);
     }
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = prompt.trim();
+    if (!trimmed || streaming || !aiEnabled) return;
+
+    const matchingSelection =
+      includeSelectionContext &&
+      activeSelection &&
+      activeFile &&
+      activeSelection.fileId === activeFile.id
+        ? {
+            startLine: activeSelection.startLine,
+            endLine: activeSelection.endLine,
+          }
+        : undefined;
+
+    await runChatRequest(trimmed, mode, {
+      fileId: includeFileContext && activeFile ? activeFile.id : undefined,
+      selection: matchingSelection,
+      includeLastError: Boolean(
+        includeErrorContext && (latestExecution?.stderr || latestExecution?.compileOutput)
+      ),
+    });
   };
 
   return (
@@ -350,6 +446,20 @@ export function AiAssistantPanel({
             @{activeFile.name}
           </button>
         )}
+        {activeSelection && activeFile && activeSelection.fileId === activeFile.id && (
+          <button
+            type="button"
+            aria-pressed={includeSelectionContext}
+            onClick={() => setIncludeSelectionContext((p) => !p)}
+            className={`px-2 py-0.5 rounded-full border font-mono cursor-pointer ${
+              includeSelectionContext
+                ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
+                : 'border-[var(--border-hairline)] text-[var(--text-muted)]'
+            }`}
+          >
+            @L{activeSelection.startLine}-{activeSelection.endLine}
+          </button>
+        )}
         {(latestExecution?.stderr || latestExecution?.compileOutput) && (
           <button
             type="button"
@@ -364,6 +474,12 @@ export function AiAssistantPanel({
             @latest-error
           </button>
         )}
+      </div>
+
+      {/* Provider Disclosure Bar */}
+      <div className="px-3 py-1 border-b border-[var(--border-hairline)] bg-[#060609] flex items-center justify-between gap-2 text-[10px] font-mono text-[var(--text-muted)] shrink-0">
+        <span className="truncate">Provider: Google Gemini · {providerModel}</span>
+        <span>Private history</span>
       </div>
 
       {/* Project AI Disabled Banner */}
@@ -431,8 +547,9 @@ export function AiAssistantPanel({
         )}
 
         {messages.map((msg) => {
-          const codeBlock =
-            msg.role === 'assistant' ? extractFirstCodeBlock(msg.content) : null;
+          const codeInfo =
+            msg.role === 'assistant' ? extractFirstCodeBlockInfo(msg.content) : null;
+          const codeBlock = codeInfo?.code ?? null;
           return (
             <div
               key={msg.id}
@@ -442,13 +559,20 @@ export function AiAssistantPanel({
                   : 'bg-[#08080C] border border-[var(--border-hairline)]'
               }`}
             >
-              <div className="flex items-center justify-between mb-1">
+              <div className="flex items-center justify-between mb-1 gap-2">
                 <StatusChip tone={msg.role === 'user' ? 'accent' : 'neutral'}>
                   {msg.role === 'user' ? 'You' : 'DevSync AI'}
                 </StatusChip>
-                {msg.incomplete && (
-                  <span className="text-[10px] font-mono text-[#fde047]">Incomplete</span>
-                )}
+                <div className="flex items-center gap-1.5 text-[10px] font-mono text-[var(--text-muted)]">
+                  {typeof msg.inputTokens === 'number' && typeof msg.outputTokens === 'number' && (
+                    <span>
+                      {msg.inputTokens}↑/{msg.outputTokens}↓ tok
+                    </span>
+                  )}
+                  {msg.incomplete && (
+                    <span className="text-[#fde047]">Incomplete</span>
+                  )}
+                </div>
               </div>
               <div
                 className="prose prose-invert max-w-none text-[12px] leading-relaxed text-[var(--text-primary)] [&_pre]:mt-2 [&_pre]:p-2.5 [&_pre]:rounded [&_pre]:bg-[var(--surface-base)] [&_pre]:border [&_pre]:border-[var(--border-hairline)] [&_pre]:overflow-x-auto [&_code]:font-mono [&_code]:text-[11px]"
@@ -457,7 +581,7 @@ export function AiAssistantPanel({
                 }}
               />
               {codeBlock && !streaming && (
-                <div className="mt-2.5 pt-2 border-t border-[var(--border-hairline)] flex items-center gap-2">
+                <div className="mt-2.5 pt-2 border-t border-[var(--border-hairline)] flex flex-wrap items-center gap-1.5">
                   <GlassButton
                     size="sm"
                     variant="ghost"
@@ -478,7 +602,7 @@ export function AiAssistantPanel({
                   <Tooltip
                     label={
                       permissions.canApplyAiChanges
-                        ? 'Review and apply to active file'
+                        ? 'Preview diff and replace active file'
                         : permissions.denialReason('applyAiChanges') ?? 'Read-only mode'
                     }
                   >
@@ -489,9 +613,64 @@ export function AiAssistantPanel({
                       onClick={() => setPendingApplyCode(codeBlock)}
                     >
                       <Wand2 className="w-3 h-3" />
-                      <span>Apply to File</span>
+                      <span>Apply Diff</span>
                     </GlassButton>
                   </Tooltip>
+
+                  {onInsertCodeAtCursor && (
+                    <Tooltip
+                      label={
+                        permissions.canApplyAiChanges
+                          ? 'Insert snippet at editor cursor'
+                          : permissions.denialReason('applyAiChanges') ?? 'Read-only mode'
+                      }
+                    >
+                      <GlassButton
+                        size="sm"
+                        variant="ghost"
+                        disabled={!permissions.canApplyAiChanges || !activeFile}
+                        onClick={() => {
+                          if (activeFile) {
+                            onInsertCodeAtCursor(activeFile.id, codeBlock);
+                            pushToast(`Inserted snippet into ${activeFile.name}`, 'success');
+                          }
+                        }}
+                      >
+                        <TextCursorInput className="w-3 h-3" />
+                        <span>Insert</span>
+                      </GlassButton>
+                    </Tooltip>
+                  )}
+
+                  {onCreateFileFromAi && (
+                    <Tooltip
+                      label={
+                        permissions.canManageFiles
+                          ? 'Create a new workspace file with this snippet'
+                          : permissions.denialReason('manageFiles') ?? 'Read-only mode'
+                      }
+                    >
+                      <GlassButton
+                        size="sm"
+                        variant="ghost"
+                        disabled={!permissions.canManageFiles}
+                        onClick={() => {
+                          const mapped = LANG_EXT_MAP[codeInfo?.lang || ''] ?? {
+                            ext: 'txt',
+                            language: 'text' as SupportedLanguage,
+                          };
+                          setPendingCreateFile({
+                            name: `generated.${mapped.ext}`,
+                            language: mapped.language,
+                            content: codeBlock,
+                          });
+                        }}
+                      >
+                        <FilePlus2 className="w-3 h-3" />
+                        <span>New File</span>
+                      </GlassButton>
+                    </Tooltip>
+                  )}
                 </div>
               )}
             </div>
@@ -501,10 +680,27 @@ export function AiAssistantPanel({
         {streamError && (
           <div
             role="alert"
-            className="rounded-lg bg-[var(--state-danger-bg)] border border-[var(--state-danger-border)] p-3 text-[11px] text-[#fca5a5]"
+            className="rounded-lg bg-[var(--state-danger-bg)] border border-[var(--state-danger-border)] p-3 text-[11px] text-[#fca5a5] space-y-2"
           >
-            <p className="font-semibold font-mono">{streamError.code}</p>
-            <p className="mt-0.5 text-[var(--text-primary)]">{streamError.message}</p>
+            <div>
+              <p className="font-semibold font-mono">{streamError.code}</p>
+              <p className="mt-0.5 text-[var(--text-primary)]">{streamError.message}</p>
+            </div>
+            {lastSubmittedRef.current && aiEnabled && (
+              <GlassButton
+                size="sm"
+                variant="glass"
+                onClick={() => {
+                  const last = lastSubmittedRef.current;
+                  if (last) {
+                    void runChatRequest(last.text, last.mode, last.context);
+                  }
+                }}
+              >
+                <RotateCw className="w-3 h-3" />
+                <span>Retry</span>
+              </GlassButton>
+            )}
           </div>
         )}
       </div>
@@ -545,17 +741,25 @@ export function AiAssistantPanel({
         )}
       </form>
 
-      {/* Apply Diff Confirmation Dialog */}
+      {/* Apply Diff Confirmation Dialog with real Monaco Diff */}
       <Dialog
         open={Boolean(pendingApplyCode)}
         onClose={() => setPendingApplyCode(null)}
-        title={`Apply AI suggestion to ${activeFile?.name ?? 'file'}?`}
-        description="This replaces the active editor buffer with the suggested snippet."
-        maxWidthClass="max-w-[540px]"
+        title={`Review Diff for ${activeFile?.name ?? 'file'}`}
+        description="Applied via collaborative Yjs/Monaco edits (undoable with Ctrl/Cmd+Z)."
+        maxWidthClass="max-w-[900px]"
       >
-        <pre className="rounded-lg bg-[#050507] border border-[var(--border-hairline)] p-3 font-mono text-[11px] text-[var(--text-primary)] max-h-60 overflow-auto">
-          {pendingApplyCode}
-        </pre>
+        {pendingApplyCode !== null && activeFile && (
+          <MonacoDiffSurface
+            original={activeFile.content}
+            modified={pendingApplyCode}
+            language={activeFile.language}
+            sideBySide={true}
+            heightClass="h-[46vh] min-h-[260px]"
+            testId="ai-apply-diff-container"
+            ariaLabel={`AI diff preview for ${activeFile.name}`}
+          />
+        )}
         <div className="flex justify-end gap-2 pt-4">
           <GlassButton variant="ghost" autoFocus onClick={() => setPendingApplyCode(null)}>
             Cancel
@@ -573,6 +777,57 @@ export function AiAssistantPanel({
             Apply Suggestion
           </GlassButton>
         </div>
+      </Dialog>
+
+      {/* Create File From AI Dialog */}
+      <Dialog
+        open={Boolean(pendingCreateFile)}
+        onClose={() => setPendingCreateFile(null)}
+        title="Create File from AI Snippet"
+        description="Creates a new workspace file populated with the generated code."
+        maxWidthClass="max-w-[420px]"
+      >
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            if (!pendingCreateFile || !onCreateFileFromAi || !pendingCreateFile.name.trim()) return;
+            setCreatingFile(true);
+            try {
+              await onCreateFileFromAi(
+                pendingCreateFile.name.trim(),
+                pendingCreateFile.language,
+                pendingCreateFile.content
+              );
+              setPendingCreateFile(null);
+            } finally {
+              setCreatingFile(false);
+            }
+          }}
+          className="space-y-4"
+        >
+          <FormField id="ai-create-file-name" label="File Name" required>
+            <TextInput
+              id="ai-create-file-name"
+              type="text"
+              autoFocus
+              value={pendingCreateFile?.name ?? ''}
+              onChange={(e) =>
+                setPendingCreateFile((prev) =>
+                  prev ? { ...prev, name: e.target.value } : prev
+                )
+              }
+              className="font-mono"
+            />
+          </FormField>
+          <div className="flex justify-end gap-2">
+            <GlassButton variant="ghost" onClick={() => setPendingCreateFile(null)}>
+              Cancel
+            </GlassButton>
+            <GlassButton type="submit" variant="primary" loading={creatingFile}>
+              Create File
+            </GlassButton>
+          </div>
+        </form>
       </Dialog>
     </div>
   );

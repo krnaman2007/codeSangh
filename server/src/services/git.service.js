@@ -5,6 +5,7 @@ import git from 'isomorphic-git';
 import http from 'isomorphic-git/http/node';
 import env from '../config/env.js';
 import ApiError from '../utils/ApiError.js';
+import { LIMITS } from '../constants/limits.js';
 import { getLanguageByExt } from '../constants/languages.js';
 import {
   getGitRepoRecord,
@@ -13,8 +14,10 @@ import {
   upsertGitCredentialRecord,
   hasGitCredentialRecord,
   getDecryptedGitCredentialRecord,
+  deleteGitCredentialRecord,
   recordGitCommit,
   recordGitCommitsBatch,
+  deleteGitRepoRecords,
 } from '../repositories/git.repo.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -30,14 +33,41 @@ const defaultGitRepo = {
   upsertCredential: upsertGitCredentialRecord,
   hasCredential: hasGitCredentialRecord,
   getDecryptedCredential: getDecryptedGitCredentialRecord,
+  deleteCredential: deleteGitCredentialRecord,
   recordCommit: recordGitCommit,
   recordCommitsBatch: recordGitCommitsBatch,
+  deleteRepoRecords: deleteGitRepoRecords,
 };
 
 let activeGitRepo = defaultGitRepo;
 
 export function setGitRepository(repo) {
   activeGitRepo = repo || defaultGitRepo;
+}
+
+function validateSafeGitRemoteUrl(url) {
+  if (!url || /^https?:\/\/[^/@]+@/i.test(url)) {
+    throw new ApiError(
+      400,
+      'VALIDATION_ERROR',
+      'Remote URL must not embed plaintext credentials (provide token separately)'
+    );
+  }
+}
+
+async function getSkippedPathsSet(projectId) {
+  try {
+    const repoMeta = await activeGitRepo.getRepo?.(projectId);
+    return new Set(Array.isArray(repoMeta?.skippedPaths) ? repoMeta.skippedPaths : []);
+  } catch {
+    return new Set();
+  }
+}
+
+export async function rollbackClonedGitRepo(projectId) {
+  const dir = getProjectGitDir(projectId);
+  await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+  await activeGitRepo.deleteRepoRecords?.(projectId).catch(() => {});
 }
 
 /**
@@ -219,10 +249,12 @@ export async function setGitRemote({
   projectId,
   url,
   token,
+  removeToken = false,
   name = 'origin',
   username = 'x-access-token',
   userId = null,
 }) {
+  validateSafeGitRemoteUrl(url);
   const dir = getProjectGitDir(projectId);
 
   if (!isGitInitialized(projectId)) {
@@ -252,7 +284,9 @@ export async function setGitRemote({
       createdById: userId,
     });
 
-    if (token) {
+    if (removeToken || token === null) {
+      await activeGitRepo.deleteCredential?.(projectId);
+    } else if (typeof token === 'string' && token.length > 0) {
       await activeGitRepo.upsertCredential({
         projectId,
         username,
@@ -267,7 +301,7 @@ export async function setGitRemote({
       await fs.promises.unlink(legacyAuthFile).catch(() => {});
     }
 
-    const hasToken = token ? true : await activeGitRepo.hasCredential(projectId);
+    const hasToken = await activeGitRepo.hasCredential(projectId);
 
     return {
       name,
@@ -291,6 +325,7 @@ export async function cloneGitRepository({
   username = 'x-access-token',
   userId = null,
 }) {
+  validateSafeGitRemoteUrl(url);
   const dir = getProjectGitDir(projectId);
 
   if (isGitInitialized(projectId)) {
@@ -355,8 +390,9 @@ export async function cloneGitRepository({
       dir,
     };
   } catch (err) {
+    await rollbackClonedGitRepo(projectId);
     if (err instanceof ApiError) throw err;
-    throw new ApiError(500, 'GIT_CLONE_FAILED', `Failed to clone repository: ${err.message}`);
+    throw new ApiError(502, 'GIT_REMOTE_ERROR', `Failed to clone repository: ${err.message}`);
   }
 }
 
@@ -371,6 +407,7 @@ export async function getGitStatus(projectId) {
   }
 
   try {
+    const skippedSet = await getSkippedPathsSet(projectId);
     const currentBranch = await git.currentBranch({ fs, dir });
     const matrix = await git.statusMatrix({ fs, dir });
 
@@ -382,8 +419,8 @@ export async function getGitStatus(projectId) {
     for (const row of matrix) {
       const [filepath, head, workdir, stage] = row;
 
-      // Skip .git folder itself
-      if (filepath.startsWith('.git/')) continue;
+      // Skip .git folder and preserved non-editable binaries/skipped paths
+      if (filepath.startsWith('.git/') || skippedSet.has(filepath)) continue;
 
       // Untracked: not in HEAD, in WORKDIR, not in index
       if (head === 0 && workdir === 2 && stage === 0) {
@@ -401,7 +438,11 @@ export async function getGitStatus(projectId) {
       else if (head === 1 && workdir === 2 && stage === 2) {
         staged.push(filepath);
       }
-      // Deleted from workdir: in HEAD, workdir == 0
+      // Staged deleted: in HEAD, removed from workdir and index
+      else if (head === 1 && workdir === 0 && stage === 0) {
+        staged.push(filepath);
+      }
+      // Deleted from workdir (unstaged): in HEAD, workdir == 0
       else if (head === 1 && workdir === 0) {
         deleted.push(filepath);
       }
@@ -455,11 +496,12 @@ export async function stageGitPaths({ projectId, paths }) {
   return withGitLock(projectId, async () => {
     try {
       let stagedCount = 0;
+      const skippedSet = await getSkippedPathsSet(projectId);
 
       if (paths.includes('.')) {
         const matrix = await git.statusMatrix({ fs, dir });
         for (const [filepath, head, workdir] of matrix) {
-          if (filepath.startsWith('.git/')) continue;
+          if (filepath.startsWith('.git/') || skippedSet.has(filepath)) continue;
           if (workdir === 0 && head === 1) {
             // Deleted in workdir, remove from git index
             await git.remove({ fs, dir, filepath });
@@ -548,13 +590,14 @@ export async function discardGitChanges({ projectId, paths }) {
 
   return withGitLock(projectId, async () => {
     try {
+      const skippedSet = await getSkippedPathsSet(projectId);
       let discardedCount = 0;
       let targetPaths = [];
 
       if (paths.includes('.')) {
         const matrix = await git.statusMatrix({ fs, dir });
         for (const [filepath, head, workdir, stage] of matrix) {
-          if (filepath.startsWith('.git/')) continue;
+          if (filepath.startsWith('.git/') || skippedSet.has(filepath)) continue;
           if (head !== workdir || head !== stage) {
             targetPaths.push(filepath);
           }
@@ -724,6 +767,36 @@ export async function getGitLog({ projectId, branch, page = 1, limit = 20 }) {
     const startIndex = (pageNum - 1) * limitNum;
     const paginatedCommits = allCommits.slice(startIndex, startIndex + limitNum);
 
+    for (const commitItem of paginatedCommits) {
+      try {
+        const parentSha = commitItem.parents?.[0];
+        const trees = parentSha
+          ? [git.TREE({ ref: parentSha }), git.TREE({ ref: commitItem.sha })]
+          : [git.TREE({ ref: commitItem.sha })];
+        const changed = [];
+        await git.walk({
+          fs,
+          dir,
+          trees,
+          map: async (filepath, entries) => {
+            if (filepath === '.') return;
+            const [a, b] = parentSha ? entries : [null, entries[0]];
+            const typeA = await a?.type();
+            const typeB = await b?.type();
+            if (typeA === 'tree' || typeB === 'tree') return;
+            const oidA = await a?.oid();
+            const oidB = await b?.oid();
+            if (oidA !== oidB) {
+              changed.push(filepath);
+            }
+          },
+        });
+        commitItem.files = changed;
+      } catch {
+        commitItem.files = [];
+      }
+    }
+
     return {
       items: paginatedCommits,
       page: pageNum,
@@ -805,15 +878,47 @@ export async function getGitDiff({ projectId, path: rawPath, staged, commit }) {
         }
       }
 
-      // Modified side: working tree file on disk
-      if (fs.existsSync(targetPath)) {
+      // Modified side: staged index blob (when staged=true) or working tree file on disk
+      let readStaged = false;
+      if (staged === true || staged === 'true') {
         try {
-          modified = await fs.promises.readFile(targetPath, 'utf8');
+          let stageBuf = null;
+          await git.walk({
+            fs,
+            dir,
+            trees: [git.STAGE()],
+            map: async (filepath, [stageEntry]) => {
+              if (filepath === cleanPath && stageEntry) {
+                const raw = await stageEntry.content();
+                if (raw) stageBuf = Buffer.from(raw);
+              }
+              return undefined;
+            },
+          });
+          if (stageBuf !== null) {
+            modified = stageBuf.includes(0)
+              ? '[Binary file content omitted]'
+              : stageBuf.toString('utf8');
+            readStaged = true;
+          }
         } catch {
+          readStaged = false;
+        }
+      }
+
+      if (!readStaged) {
+        if (fs.existsSync(targetPath)) {
+          try {
+            const raw = await fs.promises.readFile(targetPath);
+            modified = raw.includes(0)
+              ? '[Binary file content omitted]'
+              : raw.toString('utf8');
+          } catch {
+            modified = '';
+          }
+        } else {
           modified = '';
         }
-      } else {
-        modified = '';
       }
 
       if (!original && !modified) {
@@ -1055,7 +1160,8 @@ export async function pullGitRepository({ projectId, branch, user }) {
     const token = credential?.token || null;
 
     try {
-      const pullResult = await git.pull({
+      const prevHead = await git.resolveRef({ fs, dir, ref: 'HEAD' }).catch(() => null);
+      await git.pull({
         fs,
         http,
         dir,
@@ -1067,6 +1173,7 @@ export async function pullGitRepository({ projectId, branch, user }) {
         },
         onAuth: () => (token ? { username: token } : undefined),
       });
+      const nextHead = await git.resolveRef({ fs, dir, ref: 'HEAD' }).catch(() => null);
 
       await activeGitRepo.updateRepoState(projectId, {
         currentBranch,
@@ -1092,7 +1199,8 @@ export async function pullGitRepository({ projectId, branch, user }) {
       }
 
       return {
-        result: pullResult || 'up-to-date',
+        result: prevHead && nextHead && prevHead === nextHead ? 'up-to-date' : 'fast-forward',
+        head: nextHead,
       };
     } catch (err) {
       if (err.name === 'MergeConflictError' || err.code === 'MergeConflictError') {

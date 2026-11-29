@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --import ./src/test/domSetup.ts --test src/utils/devsync.test.ts src/api/errors.test.ts src/utils/shortcuts.test.ts src/hooks/usePermissions.test.ts src/realtime/eventDedup.test.ts src/realtime/realtimeContracts.test.ts src/realtime/documentCoordinator.test.ts src/utils/aiMarkdown.test.ts src/components/ui/primitives.test.tsx src/integration/authAndProjects.test.tsx src/integration/accountAndAuthFlows.test.tsx src/integration/workspaceFlows.test.tsx src/integration/workspaceModules.test.tsx"
+    "test": "tsx --import ./src/test/domSetup.ts --test src/utils/devsync.test.ts src/api/errors.test.ts src/utils/shortcuts.test.ts src/hooks/usePermissions.test.ts src/realtime/eventDedup.test.ts src/realtime/realtimeContracts.test.ts src/realtime/documentCoordinator.test.ts src/utils/aiMarkdown.test.ts src/components/ui/primitives.test.tsx src/integration/authAndProjects.test.tsx src/integration/accountAndAuthFlows.test.tsx src/integration/workspaceFlows.test.tsx src/integration/workspaceModules.test.tsx src/integration/voicePeerManager.test.tsx src/integration/aiModule11.test.tsx src/integration/module12.test.tsx"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

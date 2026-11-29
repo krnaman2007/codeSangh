@@ -1,11 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, PhoneOff, Volume2 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import { ApiClientError } from '../../api/errors';
 import { voiceApi } from '../../api/voice.api';
+import { PeerManager, type VoiceConnectionStatus } from '../../realtime/peerManager';
 import { useAuth } from '../../state/authStore';
 import { useUiStore } from '../../state/uiStore';
-import { GlassButton, GlassPanel, Tooltip } from '../ui';
+import { GlassButton, GlassPanel, StatusChip, Tooltip } from '../ui';
 
 interface VoiceParticipant {
   userId: string;
@@ -21,14 +22,6 @@ interface VoiceControlProps {
   socketConnected: boolean;
 }
 
-interface PeerState {
-  pc: RTCPeerConnection;
-  polite: boolean;
-  makingOffer: boolean;
-  ignoreOffer: boolean;
-  audioEl?: HTMLAudioElement;
-}
-
 export function VoiceControl({ projectId, socket, socketConnected }: VoiceControlProps) {
   const { user } = useAuth();
   const { pushToast } = useUiStore();
@@ -37,35 +30,25 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
   const [joining, setJoining] = useState(false);
   const [listenOnly, setListenOnly] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [connectionStatus, setConnectionStatus] = useState<VoiceConnectionStatus>('disconnected');
   const [speakingUsers, setSpeakingUsers] = useState<Record<string, boolean>>({});
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [remoteParticipants, setRemoteParticipants] = useState<VoiceParticipant[]>([]);
 
+  const peerManagerRef = useRef<PeerManager | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const peersRef = useRef<Map<string, PeerState>>(new Map());
-  const iceServersRef = useRef<RTCIceServer[]>([]);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
+  const joinedRef = useRef(false);
+  joinedRef.current = joined;
+  const mutedRef = useRef(false);
+  mutedRef.current = muted;
+  const listenOnlyRef = useRef(false);
+  listenOnlyRef.current = listenOnly;
+  const socketRef = useRef<Socket | null>(socket);
+  socketRef.current = socket;
 
-  const cleanupPeer = (peerSocketId: string) => {
-    const entry = peersRef.current.get(peerSocketId);
-    if (!entry) return;
-    try {
-      entry.pc.close();
-    } catch {
-      // ignore
-    }
-    if (entry.audioEl) {
-      entry.audioEl.srcObject = null;
-      entry.audioEl.remove();
-    }
-    peersRef.current.delete(peerSocketId);
-  };
-
-  const cleanupAllPeersAndMedia = () => {
-    for (const peerSocketId of Array.from(peersRef.current.keys())) {
-      cleanupPeer(peerSocketId);
-    }
+  const stopSpeakingDetector = useCallback(() => {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -74,119 +57,78 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
       void audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
     }
-    if (streamRef.current) {
-      for (const track of streamRef.current.getTracks()) {
-        track.stop();
+  }, []);
+
+  const tearDownVoice = useCallback(
+    (emitLeave = false) => {
+      const wasJoined = joinedRef.current;
+      joinedRef.current = false;
+      stopSpeakingDetector();
+      if (peerManagerRef.current) {
+        peerManagerRef.current.destroy();
+        peerManagerRef.current = null;
+        streamRef.current = null;
+      } else if (streamRef.current) {
+        for (const track of streamRef.current.getTracks()) {
+          track.stop();
+        }
+        streamRef.current = null;
       }
-      streamRef.current = null;
-    }
-  };
-
-  const createPeerConnection = (peerSocketId: string, polite: boolean): PeerState | null => {
-    if (typeof RTCPeerConnection === 'undefined') return null;
-    cleanupPeer(peerSocketId);
-
-    const pc = new RTCPeerConnection({ iceServers: iceServersRef.current });
-    const state: PeerState = {
-      pc,
-      polite,
-      makingOffer: false,
-      ignoreOffer: false,
-    };
-
-    if (streamRef.current) {
-      for (const track of streamRef.current.getAudioTracks()) {
-        pc.addTrack(track, streamRef.current);
+      if (emitLeave && wasJoined && socketRef.current?.connected) {
+        socketRef.current.emit('voice:leave', { projectId });
       }
-    }
+      setJoined(false);
+      setJoining(false);
+      setMuted(false);
+      setListenOnly(false);
+      setPopoverOpen(false);
+      setConnectionStatus('disconnected');
+    },
+    [projectId, stopSpeakingDetector]
+  );
 
-    pc.ontrack = (event) => {
-      const remoteStream = event.streams[0];
-      if (!remoteStream || typeof document === 'undefined') return;
-      if (!state.audioEl) {
-        const audioEl = document.createElement('audio');
-        audioEl.autoplay = true;
-        audioEl.setAttribute('playsinline', 'true');
-        audioEl.style.display = 'none';
-        document.body.appendChild(audioEl);
-        state.audioEl = audioEl;
-      }
-      state.audioEl.srcObject = remoteStream;
-    };
-
-    pc.onicecandidate = (event) => {
-      if (event.candidate && socket?.connected) {
-        socket.emit('voice:ice-candidate', {
-          projectId,
-          to: peerSocketId,
-          candidate: event.candidate.toJSON(),
-        });
-      }
-    };
-
-    pc.onnegotiationneeded = async () => {
-      if (!socket?.connected) return;
+  const startSpeakingDetector = useCallback(
+    (stream: MediaStream) => {
+      stopSpeakingDetector();
+      if (typeof AudioContext === 'undefined') return;
       try {
-        state.makingOffer = true;
-        await pc.setLocalDescription();
-        if (pc.localDescription) {
-          socket.emit('voice:offer', {
-            projectId,
-            to: peerSocketId,
-            sdp: pc.localDescription,
-          });
-        }
-      } catch {
-        // Ignore transient negotiation errors
-      } finally {
-        state.makingOffer = false;
-      }
-    };
+        const ctx = new AudioContext();
+        const src = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        audioCtxRef.current = ctx;
 
-    pc.oniceconnectionstatechange = () => {
-      if (pc.iceConnectionState === 'failed') {
-        pc.restartIce?.();
-      }
-    };
+        const data = new Uint8Array(analyser.frequencyBinCount);
+        let lastSent = 0;
+        let prevSpeaking = false;
 
-    peersRef.current.set(peerSocketId, state);
-    return state;
-  };
-
-  const startSpeakingDetector = (stream: MediaStream) => {
-    if (typeof AudioContext === 'undefined') return;
-    try {
-      const ctx = new AudioContext();
-      const src = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      src.connect(analyser);
-      audioCtxRef.current = ctx;
-
-      const data = new Uint8Array(analyser.frequencyBinCount);
-      let lastSent = 0;
-      let prevSpeaking = false;
-
-      const tick = () => {
-        analyser.getByteFrequencyData(data);
-        const avg = data.reduce((sum, v) => sum + v, 0) / Math.max(1, data.length);
-        const isSpeakingNow = avg > 16;
-        const now = Date.now();
-        if (
-          socket?.connected &&
-          (isSpeakingNow !== prevSpeaking || now - lastSent > 400)
-        ) {
-          prevSpeaking = isSpeakingNow;
-          lastSent = now;
-          socket.emit('voice:speaking', { projectId, speaking: isSpeakingNow });
-        }
+        const tick = () => {
+          analyser.getByteFrequencyData(data);
+          const avg = data.reduce((sum, v) => sum + v, 0) / Math.max(1, data.length);
+          const isSpeakingNow = !mutedRef.current && avg > 16;
+          const now = Date.now();
+          if (
+            socketRef.current?.connected &&
+            joinedRef.current &&
+            (isSpeakingNow !== prevSpeaking || now - lastSent > 400)
+          ) {
+            prevSpeaking = isSpeakingNow;
+            lastSent = now;
+            socketRef.current.emit('voice:speaking', {
+              projectId,
+              speaking: isSpeakingNow,
+            });
+          }
+          rafRef.current = requestAnimationFrame(tick);
+        };
         rafRef.current = requestAnimationFrame(tick);
-      };
-      rafRef.current = requestAnimationFrame(tick);
-    } catch {
-      // Browser audio analyser unavailable
-    }
-  };
+      } catch {
+        // Browser AudioContext unavailable
+      }
+    },
+    [projectId, stopSpeakingDetector]
+  );
 
   // Load initial voice session occupancy before joining
   useEffect(() => {
@@ -203,60 +145,46 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
     };
   }, [projectId]);
 
+  // Tear down microphone, peers, and voice membership ONLY on unmount, project switch, or socket instance swap
   useEffect(() => {
     return () => {
-      cleanupAllPeersAndMedia();
-      if (socket?.connected && joined) {
-        socket.emit('voice:leave', { projectId });
-      }
+      tearDownVoice(true);
     };
-  }, [projectId, socket, joined]);
+  }, [projectId, socket, tearDownVoice]);
 
+  // Register voice signaling & revocation listeners
   useEffect(() => {
     if (!socket) return;
 
-    const handleParticipants = (payload: { participants?: VoiceParticipant[] }) => {
+    const handleParticipants = (payload: {
+      projectId?: string;
+      participants?: VoiceParticipant[];
+    }) => {
+      if (payload?.projectId && payload.projectId !== projectId) return;
       if (Array.isArray(payload?.participants)) {
         setRemoteParticipants(payload.participants);
       }
     };
 
-    const handleUserJoined = async (peer: { socketId: string }) => {
-      if (!joined || !peer?.socketId) return;
-      createPeerConnection(peer.socketId, false);
+    const handleUserJoined = (peer: { socketId: string }) => {
+      if (!joinedRef.current || !peer?.socketId) return;
+      peerManagerRef.current?.createPeer(peer.socketId, false);
     };
 
     const handleUserLeft = ({ socketId }: { socketId?: string }) => {
-      if (socketId) cleanupPeer(socketId);
-    };
-
-    const handleOffer = async ({ from, sdp }: { from: string; sdp: RTCSessionDescriptionInit }) => {
-      if (!joined || !from || !sdp) return;
-      const state = peersRef.current.get(from) ?? createPeerConnection(from, true);
-      if (!state) return;
-
-      const offerCollision =
-        sdp.type === 'offer' && (state.makingOffer || state.pc.signalingState !== 'stable');
-      state.ignoreOffer = !state.polite && offerCollision;
-      if (state.ignoreOffer) return;
-
-      await state.pc.setRemoteDescription(sdp);
-      if (sdp.type === 'offer') {
-        await state.pc.setLocalDescription();
-        if (state.pc.localDescription) {
-          socket.emit('voice:answer', {
-            projectId,
-            to: from,
-            sdp: state.pc.localDescription,
-          });
-        }
+      if (socketId) {
+        peerManagerRef.current?.removePeer(socketId);
       }
     };
 
+    const handleOffer = async ({ from, sdp }: { from: string; sdp: RTCSessionDescriptionInit }) => {
+      if (!joinedRef.current || !from || !sdp) return;
+      await peerManagerRef.current?.handleOffer(from, sdp);
+    };
+
     const handleAnswer = async ({ from, sdp }: { from: string; sdp: RTCSessionDescriptionInit }) => {
-      const state = peersRef.current.get(from);
-      if (!state || !sdp) return;
-      await state.pc.setRemoteDescription(sdp).catch(() => {});
+      if (!joinedRef.current || !from || !sdp) return;
+      await peerManagerRef.current?.handleAnswer(from, sdp);
     };
 
     const handleCandidate = async ({
@@ -266,18 +194,62 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
       from: string;
       candidate: RTCIceCandidateInit;
     }) => {
-      const state = peersRef.current.get(from);
-      if (!state || !candidate) return;
-      try {
-        await state.pc.addIceCandidate(candidate);
-      } catch {
-        // Ignore stale ICE candidates
-      }
+      if (!joinedRef.current || !from || !candidate) return;
+      await peerManagerRef.current?.handleCandidate(from, candidate);
     };
 
     const handleSpeaking = ({ userId, speaking }: { userId?: string; speaking?: boolean }) => {
       if (!userId) return;
       setSpeakingUsers((prev) => ({ ...prev, [userId]: Boolean(speaking) }));
+    };
+
+    const handleAccessRevoked = (payload: { projectId?: string }) => {
+      if (payload?.projectId && payload.projectId !== projectId) return;
+      if (joinedRef.current) {
+        tearDownVoice(false);
+        pushToast('Disconnected from voice', 'info', 'Project access was revoked.');
+      }
+    };
+
+    const handleDisconnect = (reason: string) => {
+      if (!joinedRef.current) return;
+      if (reason === 'io server disconnect' || reason === 'io client disconnect') {
+        tearDownVoice(false);
+      } else {
+        peerManagerRef.current?.closeAllPeers();
+        setConnectionStatus('reconnecting');
+      }
+    };
+
+    const handleReconnect = () => {
+      if (!joinedRef.current) return;
+      peerManagerRef.current?.updateSocket(socket);
+      setConnectionStatus('reconnecting');
+      socket.emit(
+        'voice:join',
+        { projectId, muted: mutedRef.current, listenOnly: listenOnlyRef.current },
+        (ack?: {
+          ok: boolean;
+          message?: string;
+          peers?: Array<{ socketId: string }>;
+          participants?: VoiceParticipant[];
+        }) => {
+          if (!ack?.ok) {
+            tearDownVoice(false);
+            pushToast('Could not rejoin voice', 'error', ack?.message || 'Session expired.');
+            return;
+          }
+          if (Array.isArray(ack.participants)) {
+            setRemoteParticipants(ack.participants);
+          }
+          const pm = peerManagerRef.current;
+          if (!pm) return;
+          for (const peer of ack.peers ?? []) {
+            pm.createPeer(peer.socketId, true);
+          }
+          pm.evaluateStatus();
+        }
+      );
     };
 
     socket.on('voice:participants', handleParticipants);
@@ -287,6 +259,9 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
     socket.on('voice:answer', handleAnswer);
     socket.on('voice:ice-candidate', handleCandidate);
     socket.on('voice:speaking', handleSpeaking);
+    socket.on('project:access-revoked', handleAccessRevoked);
+    socket.on('disconnect', handleDisconnect);
+    socket.on('connect', handleReconnect);
 
     return () => {
       socket.off('voice:participants', handleParticipants);
@@ -296,8 +271,11 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
       socket.off('voice:answer', handleAnswer);
       socket.off('voice:ice-candidate', handleCandidate);
       socket.off('voice:speaking', handleSpeaking);
+      socket.off('project:access-revoked', handleAccessRevoked);
+      socket.off('disconnect', handleDisconnect);
+      socket.off('connect', handleReconnect);
     };
-  }, [socket, joined, projectId]);
+  }, [socket, projectId, pushToast, tearDownVoice]);
 
   const handleJoin = async () => {
     if (!socket || !socketConnected) {
@@ -319,9 +297,9 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
     }
 
     setJoining(true);
+    setConnectionStatus('connecting');
     try {
       const iceConfig = await voiceApi.getIceServers(projectId);
-      iceServersRef.current = iceConfig.iceServers as RTCIceServer[];
 
       let isListenOnly = false;
       if (navigator.mediaDevices?.getUserMedia) {
@@ -350,7 +328,7 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
       socket.emit(
         'voice:join',
         { projectId, muted: isListenOnly, listenOnly: isListenOnly },
-        async (ack?: {
+        (ack?: {
           ok: boolean;
           code?: string;
           message?: string;
@@ -359,10 +337,22 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
         }) => {
           setJoining(false);
           if (!ack?.ok) {
-            cleanupAllPeersAndMedia();
+            tearDownVoice(false);
             pushToast('Could not join voice', 'error', ack?.message || 'Voice join failed.');
             return;
           }
+
+          const pm = new PeerManager({
+            projectId,
+            socket,
+            iceServers: iceConfig.iceServers as RTCIceServer[],
+            localStream: streamRef.current,
+            maxParticipants: iceConfig.maxParticipants ?? 8,
+            onStatusChange: setConnectionStatus,
+            onWarning: (msg) => pushToast('Voice notice', 'info', msg),
+          });
+          peerManagerRef.current = pm;
+          joinedRef.current = true;
           setJoined(true);
           setListenOnly(isListenOnly);
           setMuted(isListenOnly);
@@ -370,19 +360,15 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
             setRemoteParticipants(ack.participants);
           }
 
-          // Newcomer sends offers as polite side to existing peers
+          // Newcomer negotiates politely with all existing peers
           for (const peer of ack.peers ?? []) {
-            const state = createPeerConnection(peer.socketId, true);
-            if (state && !streamRef.current) {
-              // Listen-only needs recvonly transceiver to negotiate audio without mic track
-              state.pc.addTransceiver('audio', { direction: 'recvonly' });
-            }
+            pm.createPeer(peer.socketId, true);
           }
+          pm.evaluateStatus();
         }
       );
     } catch (err) {
-      setJoining(false);
-      cleanupAllPeersAndMedia();
+      tearDownVoice(false);
       const msg =
         err instanceof ApiClientError ? err.userMessage : 'Could not fetch ICE server configuration.';
       pushToast('Voice unavailable', 'error', msg);
@@ -390,14 +376,7 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
   };
 
   const handleLeave = () => {
-    cleanupAllPeersAndMedia();
-    setJoined(false);
-    setMuted(false);
-    setListenOnly(false);
-    setPopoverOpen(false);
-    if (socket?.connected) {
-      socket.emit('voice:leave', { projectId });
-    }
+    tearDownVoice(true);
   };
 
   const toggleMute = () => {
@@ -407,11 +386,7 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
     }
     const nextMuted = !muted;
     setMuted(nextMuted);
-    if (streamRef.current) {
-      for (const track of streamRef.current.getAudioTracks()) {
-        track.enabled = !nextMuted;
-      }
-    }
+    peerManagerRef.current?.setMuted(nextMuted);
     if (socket?.connected) {
       socket.emit('voice:mute', { projectId, muted: nextMuted });
     }
@@ -430,6 +405,22 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
           .map((p) => ({ ...p, speaking: Boolean(speakingUsers[p.userId]) })),
       ]
     : remoteParticipants;
+
+  const isPeerConnected = connectionStatus === 'connected';
+  const statusLabel =
+    connectionStatus === 'connected'
+      ? listenOnly
+        ? 'Listen'
+        : muted
+        ? 'Muted'
+        : 'Live'
+      : connectionStatus === 'waiting'
+      ? 'Waiting'
+      : connectionStatus === 'reconnecting'
+      ? 'Reconnecting'
+      : connectionStatus === 'failed'
+      ? 'Failed'
+      : 'Connecting';
 
   if (!joined) {
     return (
@@ -461,16 +452,14 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
     <div className="relative flex items-center gap-1">
       <GlassButton
         size="sm"
-        variant={muted ? 'glass' : 'primary'}
+        variant={isPeerConnected && !muted ? 'primary' : 'glass'}
         onClick={toggleMute}
         aria-pressed={muted}
         aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
-        title={muted ? 'Unmute microphone' : 'Mute microphone'}
+        title={`Voice status: ${statusLabel}`}
       >
         {muted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
-        <span className="hidden lg:inline">
-          {listenOnly ? 'Listen' : muted ? 'Muted' : 'Live'}
-        </span>
+        <span className="hidden lg:inline">{statusLabel}</span>
       </GlassButton>
 
       <button
@@ -480,7 +469,15 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
         aria-label="Voice channel participants"
         className="h-8 px-2 rounded-md bg-[var(--surface-elevated)] border border-[var(--border-hairline)] text-[11px] font-mono text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer"
       >
-        <Volume2 className="w-3 h-3 text-[var(--state-success)]" />
+        <Volume2
+          className={`w-3 h-3 ${
+            isPeerConnected
+              ? 'text-[var(--state-success)]'
+              : connectionStatus === 'failed'
+              ? 'text-[var(--state-danger-text)]'
+              : 'text-[var(--state-warning)]'
+          }`}
+        />
         <span>{allParticipants.length}</span>
       </button>
 
@@ -497,11 +494,24 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
       {popoverOpen && (
         <GlassPanel
           variant="elevated"
-          className="absolute right-0 top-full mt-2 w-60 p-3 z-50 space-y-2 text-[12px]"
+          className="absolute right-0 top-full mt-2 w-64 p-3 z-50 space-y-2 text-[12px]"
         >
-          <p className="text-[11px] font-mono uppercase text-[var(--text-muted)]">
-            Voice Participants ({allParticipants.length})
-          </p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[11px] font-mono uppercase text-[var(--text-muted)]">
+              Voice ({allParticipants.length})
+            </p>
+            <StatusChip
+              tone={
+                isPeerConnected
+                  ? 'success'
+                  : connectionStatus === 'failed'
+                  ? 'danger'
+                  : 'warning'
+              }
+            >
+              {statusLabel}
+            </StatusChip>
+          </div>
           <ul className="space-y-1.5">
             {allParticipants.map((p) => (
               <li key={p.userId} className="flex items-center justify-between gap-2">
@@ -511,7 +521,7 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
                 ) : (
                   <Mic
                     className={`w-3.5 h-3.5 shrink-0 ${
-                      p.speaking ? 'text-[#4ade80]' : 'text-[var(--state-success)]'
+                      p.speaking ? 'text-[#4ade80]' : 'text-[var(--text-secondary)]'
                     }`}
                   />
                 )}

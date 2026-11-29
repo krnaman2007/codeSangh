@@ -9,6 +9,7 @@ export interface YjsDocumentEntry {
   fileId: string;
   doc: Y.Doc;
   yText: Y.Text;
+  undoManager: Y.UndoManager;
   awareness: Awareness;
   binding: MonacoBinding | null;
 }
@@ -70,6 +71,9 @@ export class YjsWorkspaceManager {
 
     const doc = new Y.Doc();
     const yText = doc.getText('monaco');
+    const undoManager = new Y.UndoManager(yText, {
+      trackedOrigins: new Set<unknown>([null, 'monaco', 'ai-apply', 'ai-insert']),
+    });
     const awareness = new Awareness(doc);
 
     const color = user.color || pickCollaboratorColor(user.id);
@@ -113,6 +117,7 @@ export class YjsWorkspaceManager {
       fileId,
       doc,
       yText,
+      undoManager,
       awareness,
       binding: null,
     };
@@ -171,6 +176,7 @@ export class YjsWorkspaceManager {
     const current = entry.yText.toString();
     if (current === nextContent) return false;
 
+    entry.undoManager.stopCapturing();
     entry.doc.transact(() => {
       if (entry.yText.length > 0) {
         entry.yText.delete(0, entry.yText.length);
@@ -179,6 +185,32 @@ export class YjsWorkspaceManager {
         entry.yText.insert(0, nextContent);
       }
     }, origin);
+    entry.undoManager.stopCapturing();
+    return true;
+  }
+
+  insertText(fileId: string, offset: number, deleteCount: number, text: string, origin = 'ai-insert'): boolean {
+    const entry = this.entries.get(fileId);
+    if (!entry) return false;
+    const clampedOffset = Math.max(0, Math.min(offset, entry.yText.length));
+    const clampedDelete = Math.max(0, Math.min(deleteCount, entry.yText.length - clampedOffset));
+    entry.undoManager.stopCapturing();
+    entry.doc.transact(() => {
+      if (clampedDelete > 0) {
+        entry.yText.delete(clampedOffset, clampedDelete);
+      }
+      if (text.length > 0) {
+        entry.yText.insert(clampedOffset, text);
+      }
+    }, origin);
+    entry.undoManager.stopCapturing();
+    return true;
+  }
+
+  undo(fileId: string): boolean {
+    const entry = this.entries.get(fileId);
+    if (!entry || !entry.undoManager.canUndo()) return false;
+    entry.undoManager.undo();
     return true;
   }
 

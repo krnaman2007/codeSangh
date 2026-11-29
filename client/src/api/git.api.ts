@@ -11,8 +11,13 @@ export interface ApiGitRepoInfo {
   initialized: boolean;
   branch: string | null;
   remote: string | null;
+  hasToken?: boolean;
+  skippedPaths?: string[];
+  lastFetchAt?: string | null;
   headCommit: GitHeadCommit | null;
 }
+
+export type GitFileBadgeCode = 'M' | 'A' | 'D' | 'U';
 
 export interface ApiGitStatus {
   clean: boolean;
@@ -32,6 +37,7 @@ export interface ApiGitLogEntry {
   };
   committedAt: string;
   parents: string[];
+  files?: string[];
 }
 
 export interface ApiGitBranchEntry {
@@ -56,7 +62,10 @@ export const gitApi = {
       defaultBranch,
     }),
 
-  setRemote: (projectId: string, input: { url: string; token?: string; name?: string }) =>
+  setRemote: (
+    projectId: string,
+    input: { url: string; token?: string | null; removeToken?: boolean; name?: string }
+  ) =>
     apiClient.put<{ remote: { name: string; url: string; hasToken: boolean } }>(
       `/projects/${projectId}/git/remote`,
       input
@@ -64,11 +73,20 @@ export const gitApi = {
 
   cloneRepo: (projectId: string, input: { url: string; token?: string; branch?: string }) =>
     apiClient.post<{
-      repository: { initialized: boolean; branch: string; remote: string; filesCloned: number };
+      repository: {
+        initialized: boolean;
+        branch: string;
+        remote: string;
+        filesCloned: number;
+        skippedPaths?: string[];
+      };
     }>(`/projects/${projectId}/git/clone`, input),
 
   getStatus: (projectId: string, signal?: AbortSignal) =>
-    apiClient.get<{ status: ApiGitStatus }>(`/projects/${projectId}/git/status`, { signal }),
+    apiClient.get<{ status: ApiGitStatus; fileStatuses?: Record<string, GitFileBadgeCode> }>(
+      `/projects/${projectId}/git/status`,
+      { signal }
+    ),
 
   stage: (projectId: string, paths: string[]) =>
     apiClient.post<{ staged: number }>(`/projects/${projectId}/git/stage`, { paths }),

@@ -45,6 +45,7 @@ export function clearVoiceThrottle(socketId) {
 }
 
 export function leaveAllVoiceRoomsForSocket(io, socket, filterProjectId = null) {
+  speakingThrottle.clear(socket.id);
   for (const [projectId, room] of voiceRooms.entries()) {
     if (filterProjectId && projectId !== filterProjectId) continue;
     if (!room.has(socket.id)) continue;
@@ -55,7 +56,7 @@ export function leaveAllVoiceRoomsForSocket(io, socket, filterProjectId = null) 
       socketId: socket.id,
       userId: socket.data.user.id,
     });
-    io.to(`voice:${projectId}`).emit(SOCKET_EVENTS.VOICE_PARTICIPANTS, {
+    io.to(`project:${projectId}`).emit(SOCKET_EVENTS.VOICE_PARTICIPANTS, {
       projectId,
       participants: session.participants,
     });
@@ -72,7 +73,8 @@ export function registerVoiceHandlers(io, socket, resolveSocketRole) {
     if (!role) return ack?.({ ok: false, code: 'NOT_FOUND', message: 'Project not found' });
 
     const room = voiceRooms.get(projectId);
-    const maxParticipants = env.VOICE_MAX_PARTICIPANTS || 8;
+    const maxParticipants =
+      parseInt(process.env.VOICE_MAX_PARTICIPANTS, 10) || env.VOICE_MAX_PARTICIPANTS || 8;
     if (room && !room.has(socket.id) && room.size >= maxParticipants) {
       return ack?.({
         ok: false,
@@ -101,7 +103,7 @@ export function registerVoiceHandlers(io, socket, resolveSocketRole) {
       muted: effectiveMuted,
     });
 
-    io.to(`voice:${projectId}`).emit(SOCKET_EVENTS.VOICE_PARTICIPANTS, {
+    io.to(`project:${projectId}`).emit(SOCKET_EVENTS.VOICE_PARTICIPANTS, {
       projectId,
       participants: session.participants,
     });
@@ -129,6 +131,7 @@ export function registerVoiceHandlers(io, socket, resolveSocketRole) {
       return ack?.({ ok: true });
     }
 
+    speakingThrottle.clear(socket.id);
     const session = removeVoiceParticipant(projectId, socket.id);
     socket.leave(`voice:${projectId}`);
 
@@ -136,7 +139,7 @@ export function registerVoiceHandlers(io, socket, resolveSocketRole) {
       socketId: socket.id,
       userId: socket.data.user.id,
     });
-    io.to(`voice:${projectId}`).emit(SOCKET_EVENTS.VOICE_PARTICIPANTS, {
+    io.to(`project:${projectId}`).emit(SOCKET_EVENTS.VOICE_PARTICIPANTS, {
       projectId,
       participants: session.participants,
     });
@@ -160,7 +163,7 @@ export function registerVoiceHandlers(io, socket, resolveSocketRole) {
       userId: socket.data.user.id,
       muted: Boolean(muted),
     });
-    io.to(`voice:${projectId}`).emit(SOCKET_EVENTS.VOICE_PARTICIPANTS, {
+    io.to(`project:${projectId}`).emit(SOCKET_EVENTS.VOICE_PARTICIPANTS, {
       projectId,
       participants: session.participants,
     });

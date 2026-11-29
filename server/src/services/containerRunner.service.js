@@ -5,9 +5,11 @@ import { fileURLToPath } from 'node:url';
 import prisma from '../db/prisma.js';
 import env from '../config/env.js';
 import { LIMITS } from '../constants/limits.js';
+import { getLanguageByExt } from '../constants/languages.js';
 import { docker, isDockerRunning } from '../config/docker.js';
 import { findNodeById } from '../repositories/node.repo.js';
 import { computeNodePath } from '../utils/treeUtils.js';
+import { validateNodeName } from '../utils/nameRules.js';
 import { yjsManager } from '../sockets/yjsManager.js';
 import ApiError from '../utils/ApiError.js';
 
@@ -15,6 +17,21 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const WORKSPACE_BASE_DIR = path.resolve(__dirname, '../../', env.WORKSPACE_DIR || 'storage/workspaces');
 const MAX_OUTPUT_BYTES = 100 * 1024;
+const SYNC_IGNORE_NAMES = new Set([
+  'node_modules',
+  '.git',
+  '__pycache__',
+  'a.out',
+  'dist',
+  'build',
+  '.devsync',
+]);
+const SYNC_IGNORE_SUFFIXES = ['.class', '.o', '.pyc', '.exe'];
+const containerLastUsed = new Map();
+
+export function touchProjectContainerActivity(projectId) {
+  containerLastUsed.set(projectId, Date.now());
+}
 
 function getExecTimeoutMs() {
   const parsed = parseInt(process.env.ENV_EXEC_TIMEOUT_MS, 10);
@@ -68,7 +85,7 @@ function buildContainerCommand(language, relPath, customRunCommand = null) {
   }
 }
 
-async function syncProjectWorkspace(projectId, overrideFileRelPath, overrideContent) {
+export async function syncProjectWorkspace(projectId, overrideFileRelPath, overrideContent) {
   const workspaceDir = path.join(WORKSPACE_BASE_DIR, projectId);
   await fs.promises.mkdir(workspaceDir, { recursive: true });
 
@@ -77,10 +94,12 @@ async function syncProjectWorkspace(projectId, overrideFileRelPath, overrideCont
     select: { id: true, name: true, type: true, content: true, parentId: true },
   });
 
+  const expectedPaths = new Set();
   for (const node of nodes) {
     const relPath = await computeNodePath(node, activeDeps.findNodeById);
     const cleanRel = relPath.replace(/^\/+/, '');
     if (!cleanRel) continue;
+    expectedPaths.add(cleanRel);
     const absPath = path.join(workspaceDir, cleanRel);
     if (node.type === 'folder') {
       await fs.promises.mkdir(absPath, { recursive: true });
@@ -93,7 +112,9 @@ async function syncProjectWorkspace(projectId, overrideFileRelPath, overrideCont
   }
 
   if (overrideFileRelPath && overrideContent !== undefined) {
-    const target = path.join(workspaceDir, overrideFileRelPath);
+    const cleanOverride = String(overrideFileRelPath).replace(/^\/+/, '');
+    expectedPaths.add(cleanOverride);
+    const target = path.join(workspaceDir, cleanOverride);
     await fs.promises.mkdir(path.dirname(target), { recursive: true });
     await fs.promises.writeFile(target, overrideContent, 'utf8');
   }
@@ -101,7 +122,8 @@ async function syncProjectWorkspace(projectId, overrideFileRelPath, overrideCont
   return workspaceDir;
 }
 
-async function ensureIsolatedProjectContainer(projectId, projectEnv, workspaceDir) {
+export async function ensureIsolatedProjectContainer(projectId, projectEnv, workspaceDir) {
+  touchProjectContainerActivity(projectId);
   const containerName = `devsync-${projectId}`;
   let container;
   try {
@@ -134,6 +156,188 @@ async function ensureIsolatedProjectContainer(projectId, projectEnv, workspaceDi
     await container.start();
     return container;
   }
+}
+
+export async function stopProjectContainer(projectId) {
+  containerLastUsed.delete(projectId);
+  const dockerUp = await activeDeps.isDockerRunning();
+  if (!dockerUp) return false;
+  try {
+    const container = activeDeps.docker.getContainer(`devsync-${projectId}`);
+    await container.stop().catch(() => {});
+    await container.remove({ force: true }).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Controlled sync-back from container /workspace directory into DB/Yjs (Blueprint Section 9.4).
+ */
+export async function syncWorkspaceToDb(projectId, userId = null, emitTreeFn = null) {
+  const workspaceDir = path.join(WORKSPACE_BASE_DIR, projectId);
+  try {
+    await fs.promises.access(workspaceDir);
+  } catch {
+    return { updatedCount: 0, createdCount: 0, skipped: [] };
+  }
+
+  const existingNodes = await prisma.fileNode.findMany({
+    where: { projectId },
+    select: { id: true, name: true, nameLower: true, type: true, content: true, parentId: true },
+  });
+
+  const byParentAndLower = new Map();
+  const nodeById = new Map(existingNodes.map((n) => [n.id, n]));
+  for (const n of existingNodes) {
+    byParentAndLower.set(`${n.parentId || 'root'}:${n.nameLower}`, n);
+  }
+
+  const skipped = [];
+  let updatedCount = 0;
+  let createdCount = 0;
+  let totalCount = existingNodes.length;
+
+  async function walk(dir, parentId, depth, relPrefix) {
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (SYNC_IGNORE_NAMES.has(entry.name)) continue;
+      if (SYNC_IGNORE_SUFFIXES.some((s) => entry.name.endsWith(s))) continue;
+
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const fullPath = path.join(dir, entry.name);
+
+      if (depth > LIMITS.FOLDER_NESTING_DEPTH) {
+        skipped.push({ path: relPath, reason: 'depth_limit' });
+        continue;
+      }
+
+      const nameCheck = validateNodeName(entry.name);
+      if (!nameCheck.valid) {
+        skipped.push({ path: relPath, reason: 'invalid_name' });
+        continue;
+      }
+
+      const key = `${parentId || 'root'}:${entry.name.toLowerCase()}`;
+      let node = byParentAndLower.get(key);
+
+      if (entry.isDirectory()) {
+        if (!node) {
+          if (totalCount >= LIMITS.NODES_PER_PROJECT) {
+            skipped.push({ path: relPath, reason: 'node_limit' });
+            continue;
+          }
+          node = await prisma.fileNode.create({
+            data: {
+              projectId,
+              parentId,
+              type: 'folder',
+              name: entry.name,
+              nameLower: entry.name.toLowerCase(),
+              language: null,
+              content: '',
+              size: 0,
+              createdById: userId,
+              lastModifiedById: userId,
+            },
+          });
+          totalCount += 1;
+          createdCount += 1;
+          nodeById.set(node.id, node);
+          byParentAndLower.set(key, node);
+          emitTreeFn?.(projectId, 'node:created', { node }, userId);
+        }
+        await walk(fullPath, node.id, depth + 1, relPath);
+      } else if (entry.isFile()) {
+        const stat = await fs.promises.stat(fullPath);
+        if (stat.size > LIMITS.FILE_CONTENT_MAX_BYTES) {
+          skipped.push({ path: relPath, reason: 'oversized' });
+          continue;
+        }
+        const buf = await fs.promises.readFile(fullPath);
+        const sample = buf.subarray(0, Math.min(8192, buf.length));
+        if (sample.includes(0)) {
+          skipped.push({ path: relPath, reason: 'binary' });
+          continue;
+        }
+        const nextContent = buf.toString('utf8');
+
+        if (node) {
+          if (node.type !== 'file') continue;
+          const live = activeDeps.yjsManager.getLiveContent(node.id);
+          const cur = live !== null ? live : node.content || '';
+          if (cur !== nextContent) {
+            const loaded = activeDeps.yjsManager.docs?.get(node.id);
+            if (loaded) {
+              const yText = loaded.doc.getText('monaco');
+              let syncUpdate = null;
+              const onUp = (u) => {
+                syncUpdate = u;
+              };
+              loaded.doc.on('update', onUp);
+              try {
+                loaded.doc.transact(() => {
+                  yText.delete(0, yText.length);
+                  yText.insert(0, nextContent);
+                }, 'sync-back');
+              } finally {
+                loaded.doc.off('update', onUp);
+              }
+              loaded.revision += 1;
+              loaded.dirty = true;
+              if (syncUpdate && global.io) {
+                global.io.to(`file:${node.id}`).emit('yjs:update', {
+                  fileId: node.id,
+                  update: Array.from(syncUpdate),
+                });
+              }
+              await activeDeps.yjsManager.persistNow(node.id, userId);
+            } else {
+              await prisma.fileNode.update({
+                where: { id: node.id },
+                data: {
+                  content: nextContent,
+                  size: Buffer.byteLength(nextContent, 'utf8'),
+                  lastModifiedById: userId,
+                },
+              });
+            }
+            updatedCount += 1;
+          }
+        } else {
+          if (totalCount >= LIMITS.NODES_PER_PROJECT) {
+            skipped.push({ path: relPath, reason: 'node_limit' });
+            continue;
+          }
+          const ext = path.extname(entry.name).toLowerCase();
+          const langMeta = getLanguageByExt(ext);
+          const created = await prisma.fileNode.create({
+            data: {
+              projectId,
+              parentId,
+              type: 'file',
+              name: entry.name,
+              nameLower: entry.name.toLowerCase(),
+              language: langMeta?.key || 'text',
+              content: nextContent,
+              size: Buffer.byteLength(nextContent, 'utf8'),
+              createdById: userId,
+              lastModifiedById: userId,
+            },
+          });
+          totalCount += 1;
+          createdCount += 1;
+          nodeById.set(created.id, created);
+          byParentAndLower.set(key, created);
+          emitTreeFn?.(projectId, 'node:created', { node: created }, userId);
+        }
+      }
+    }
+  }
+
+  await walk(workspaceDir, null, 1, '');
+  return { updatedCount, createdCount, skipped };
 }
 
 /**

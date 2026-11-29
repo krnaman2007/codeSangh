@@ -33,9 +33,21 @@ const defaultRepo = {
 };
 
 let activeRepo = defaultRepo;
+let activeClientFactory = (apiKey) => new GoogleGenAI({ apiKey });
 
 export function setAiRepository(repo) {
   activeRepo = repo || defaultRepo;
+}
+
+export function setAiClientFactory(factory) {
+  activeClientFactory = factory || ((apiKey) => new GoogleGenAI({ apiKey }));
+}
+
+function truncateUtf8(str, maxBytes) {
+  if (!str) return '';
+  const buf = Buffer.from(str, 'utf8');
+  if (buf.length <= maxBytes) return str;
+  return buf.subarray(0, maxBytes).toString('utf8') + '\n...[truncated]';
 }
 
 /**
@@ -67,10 +79,13 @@ export async function buildAiContext({ projectId, fileId, selection, includeLast
 
         if (selection && selection.startLine && selection.endLine && rawContent) {
           const lines = rawContent.split('\n');
-          const selectedLines = lines
-            .slice(selection.startLine - 1, selection.endLine)
-            .join('\n');
-          fileContext += `<selected_lines lines="${selection.startLine}-${selection.endLine}">\n${selectedLines}\n</selected_lines>\n`;
+          const start = Math.max(1, Math.min(selection.startLine, selection.endLine));
+          const end = Math.max(start, Math.max(selection.startLine, selection.endLine));
+          const selectedLines = truncateUtf8(
+            lines.slice(start - 1, end).join('\n'),
+            16 * 1024
+          );
+          fileContext += `<selected_lines lines="${start}-${end}">\n${selectedLines}\n</selected_lines>\n`;
         }
       }
     } catch {
@@ -86,10 +101,10 @@ export async function buildAiContext({ projectId, fileId, selection, includeLast
       });
 
       if (lastExecution && (lastExecution.stderr || lastExecution.compileOutput || lastExecution.status === 'error')) {
-        errorContext = `<last_execution_error status="${lastExecution.status}">\n`;
-        if (lastExecution.compileOutput) errorContext += `Compile Output:\n${lastExecution.compileOutput}\n`;
-        if (lastExecution.stderr) errorContext += `Stderr:\n${lastExecution.stderr}\n`;
-        errorContext += `</last_execution_error>\n`;
+        let rawErr = '';
+        if (lastExecution.compileOutput) rawErr += `Compile Output:\n${lastExecution.compileOutput}\n`;
+        if (lastExecution.stderr) rawErr += `Stderr:\n${lastExecution.stderr}\n`;
+        errorContext = `<last_execution_error status="${lastExecution.status}">\n${truncateUtf8(rawErr, 8 * 1024)}</last_execution_error>\n`;
       }
     } catch {
       // Ignore DB execution read error
@@ -103,7 +118,7 @@ export async function buildAiContext({ projectId, fileId, selection, includeLast
  * Streams AI response using Server-Sent Events (SSE) (Endpoint #63)
  * Blueprint Section 7.12 & Page 34-35
  */
-export async function streamAiChat({ projectId, user, body, res }) {
+export async function streamAiChat({ projectId, user, body, req = null, res }) {
   const { conversationId, message, mode = 'ask', context = {} } = body;
 
   const settings = await getProjectSettings(projectId);
@@ -151,10 +166,13 @@ export async function streamAiChat({ projectId, user, body, res }) {
     'Answer concisely, provide clear explanations, and format all code snippets with proper markdown language tags.\n' +
     `Current interaction mode: ${mode}.`;
 
-  const previousHistory = (conversation.messages || [])
-    .slice(-10)
-    .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
-    .join('\n\n');
+  const previousHistory = truncateUtf8(
+    (conversation.messages || [])
+      .slice(-10)
+      .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
+      .join('\n\n'),
+    24 * 1024
+  );
 
   let fullPrompt = '';
   if (previousHistory) {
@@ -175,7 +193,8 @@ export async function streamAiChat({ projectId, user, body, res }) {
   res.flushHeaders?.();
 
   const assistantMessageId = crypto.randomUUID();
-  const modelName = env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const modelName = process.env.GEMINI_MODEL || env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const timeoutMs = parseInt(process.env.AI_CHAT_TIMEOUT_MS, 10) || 30_000;
 
   await activeRepo.appendMessages({
     conversationId: conversation.id,
@@ -192,13 +211,60 @@ export async function streamAiChat({ projectId, user, body, res }) {
     `event: meta\ndata: ${JSON.stringify({
       conversationId: conversation.id,
       messageId: assistantMessageId,
+      provider: 'gemini',
+      model: modelName,
     })}\n\n`
   );
 
   let assistantContent = '';
+  let inputTokens = null;
+  let outputTokens = null;
+  let persistedAssistant = false;
+  let clientClosed = false;
+  let timedOut = false;
+
+  const abortController = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+      abortController.abort();
+    }
+  };
+  req?.on?.('close', onClose);
+  res.on?.('close', onClose);
+
+  const timeoutHandle = setTimeout(() => {
+    timedOut = true;
+    abortController.abort();
+  }, timeoutMs);
+
+  async function persistAssistantMessage(incomplete = false, reason = null) {
+    if (persistedAssistant) return;
+    if (!assistantContent && incomplete) return;
+    persistedAssistant = true;
+    const finalIn = inputTokens ?? Math.ceil(fullPrompt.length / 4);
+    const finalOut = outputTokens ?? Math.ceil(assistantContent.length / 4);
+    await activeRepo
+      .appendMessages({
+        conversationId: conversation.id,
+        messages: [
+          {
+            id: assistantMessageId,
+            role: 'assistant',
+            content: assistantContent,
+            model: modelName,
+            inputTokens: finalIn,
+            outputTokens: finalOut,
+            ...(incomplete ? { context: { incomplete: true, reason: reason || 'interrupted' } } : {}),
+          },
+        ],
+      })
+      .catch(() => {});
+    return { inputTokens: finalIn, outputTokens: finalOut };
+  }
 
   try {
-    const ai = new GoogleGenAI({ apiKey });
+    const ai = activeClientFactory(apiKey);
     const responseStream = await ai.models.generateContentStream({
       model: modelName,
       contents: fullPrompt,
@@ -206,49 +272,74 @@ export async function streamAiChat({ projectId, user, body, res }) {
         systemInstruction,
         maxOutputTokens: 2000,
         temperature: 0.2,
+        abortSignal: abortController.signal,
       },
     });
 
     for await (const chunk of responseStream) {
-      const deltaText = chunk.text || '';
-      if (deltaText) {
+      if (clientClosed || timedOut || abortController.signal.aborted) break;
+      if (chunk?.usageMetadata) {
+        if (typeof chunk.usageMetadata.promptTokenCount === 'number') {
+          inputTokens = chunk.usageMetadata.promptTokenCount;
+        }
+        if (typeof chunk.usageMetadata.candidatesTokenCount === 'number') {
+          outputTokens = chunk.usageMetadata.candidatesTokenCount;
+        }
+      }
+      const deltaText = chunk?.text || '';
+      if (deltaText && !res.writableEnded) {
         assistantContent += deltaText;
         res.write(`event: delta\ndata: ${JSON.stringify({ text: deltaText })}\n\n`);
       }
     }
 
-    const inputTokens = Math.ceil(fullPrompt.length / 4);
-    const outputTokens = Math.ceil(assistantContent.length / 4);
+    if (timedOut) {
+      throw new ApiError(504, 'AI_UNAVAILABLE', `Gemini request timed out after ${timeoutMs}ms`);
+    }
 
-    await activeRepo.appendMessages({
-      conversationId: conversation.id,
-      messages: [
-        {
-          id: assistantMessageId,
-          role: 'assistant',
-          content: assistantContent,
+    if (clientClosed) {
+      await persistAssistantMessage(true, 'cancelled');
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    const usage = await persistAssistantMessage(false);
+    if (!res.writableEnded) {
+      res.write(
+        `event: done\ndata: ${JSON.stringify({
+          messageId: assistantMessageId,
+          provider: 'gemini',
           model: modelName,
-          inputTokens,
-          outputTokens,
-        },
-      ],
-    });
-
-    res.write(
-      `event: done\ndata: ${JSON.stringify({
-        messageId: assistantMessageId,
-        usage: { inputTokens, outputTokens },
-      })}\n\n`
-    );
-    res.end();
+          usage,
+        })}\n\n`
+      );
+      res.end();
+    }
   } catch (err) {
-    res.write(
-      `event: error\ndata: ${JSON.stringify({
-        code: 'AI_UNAVAILABLE',
-        message: err.message || 'Error generating AI completion',
-      })}\n\n`
-    );
-    res.end();
+    if (clientClosed) {
+      await persistAssistantMessage(true, 'cancelled');
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    await persistAssistantMessage(true, timedOut ? 'timeout' : 'stream_error');
+    if (!res.writableEnded) {
+      const messageText = timedOut
+        ? `AI provider timed out after ${timeoutMs}ms`
+        : err?.message || 'Error generating AI completion';
+      res.write(
+        `event: error\ndata: ${JSON.stringify({
+          code: 'AI_UNAVAILABLE',
+          message: messageText,
+          partialSaved: Boolean(assistantContent),
+        })}\n\n`
+      );
+      res.end();
+    }
+  } finally {
+    clearTimeout(timeoutHandle);
+    req?.off?.('close', onClose);
+    res.off?.('close', onClose);
   }
 }
 
@@ -334,27 +425,40 @@ export async function getAiCompletion({ projectId, fileId, language, prefix = ''
     );
   }
 
-  const model = env.GEMINI_COMPLETION_MODEL || 'gemini-2.5-flash-lite';
+  const model = process.env.GEMINI_COMPLETION_MODEL || env.GEMINI_COMPLETION_MODEL || 'gemini-2.5-flash-lite';
+  const completeTimeoutMs = parseInt(process.env.AI_COMPLETE_TIMEOUT_MS, 10) || 10_000;
   const prompt =
     `Language: ${language}\n` +
     `Code before cursor:\n${prefix}\n` +
     `Code after cursor:\n${suffix}\n` +
     `Continue the code immediately after the cursor. Do not include markdown code blocks, do not repeat the prefix or suffix, and output only the direct code continuation:`;
 
+  const abortCtrl = new AbortController();
+  const timer = setTimeout(() => abortCtrl.abort(), completeTimeoutMs);
   try {
-    const ai = new GoogleGenAI({ apiKey });
-    const response = await ai.models.generateContent({
-      model,
-      contents: prompt,
-      config: {
-        systemInstruction:
-          'You are an inline code completion engine for Monaco Editor. ' +
-          'Your task is to provide the next tokens/lines of code directly at the cursor position. ' +
-          'Never output explanations, chat text, or markdown code fences (```). Output raw code only.',
-        maxOutputTokens: 128,
-        temperature: 0,
-      },
-    });
+    const ai = activeClientFactory(apiKey);
+    const response = await Promise.race([
+      ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          systemInstruction:
+            'You are an inline code completion engine for Monaco Editor. ' +
+            'Your task is to provide the next tokens/lines of code directly at the cursor position. ' +
+            'Never output explanations, chat text, or markdown code fences (```). Output raw code only.',
+          maxOutputTokens: 128,
+          temperature: 0,
+          abortSignal: abortCtrl.signal,
+        },
+      }),
+      new Promise((_, reject) => {
+        abortCtrl.signal.addEventListener(
+          'abort',
+          () => reject(new Error(`Gemini completion timed out after ${completeTimeoutMs}ms`)),
+          { once: true }
+        );
+      }),
+    ]);
 
     let text = response?.text || '';
     text = text.replace(/^```[a-zA-Z]*\n?/, '').replace(/\n?```$/, '');
@@ -383,12 +487,14 @@ export async function getAiCompletion({ projectId, fileId, language, prefix = ''
     };
 
     completionCache.set(cacheKey, suggestion);
-    return { suggestion };
+    return { suggestion, provider: 'gemini', model };
   } catch (err) {
     throw new ApiError(
       503,
       'AI_UNAVAILABLE',
       `Gemini API error during completion: ${err.message}`
     );
+  } finally {
+    clearTimeout(timer);
   }
 }

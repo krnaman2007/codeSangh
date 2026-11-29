@@ -2,8 +2,9 @@ import { useState, type FormEvent } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  ChevronDown,
+  ChevronRight,
   Download,
-  FileDiff,
   GitBranch,
   GitCommitHorizontal,
   Link2,
@@ -11,6 +12,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Trash2,
 } from 'lucide-react';
 import { gitApi, type ApiGitDiffResult } from '../../api/git.api';
 import { ApiClientError } from '../../api/errors';
@@ -24,6 +26,7 @@ import {
 import type { WorkspaceCapabilities } from '../../hooks/usePermissions';
 import { useUiStore } from '../../state/uiStore';
 import { Dialog, EmptyState, FormField, GlassButton, Skeleton, StatusChip, TextInput } from '../ui';
+import { DiffViewerDialog } from './DiffViewerDialog';
 
 interface GitPanelProps {
   projectId: string;
@@ -47,6 +50,7 @@ export function GitPanel({ projectId, permissions }: GitPanelProps) {
     commit,
     createBranch,
     checkoutBranch,
+    deleteBranch,
     pull,
     push,
   } = useGitMutations(projectId);
@@ -58,9 +62,14 @@ export function GitPanel({ projectId, permissions }: GitPanelProps) {
   const [newBranchName, setNewBranchName] = useState('');
   const [remoteUrl, setRemoteUrl] = useState('');
   const [remoteToken, setRemoteToken] = useState('');
+  const [removeStoredToken, setRemoveStoredToken] = useState(false);
   const [cloneBranch, setCloneBranch] = useState('main');
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [diffResult, setDiffResult] = useState<ApiGitDiffResult | null>(null);
+  const [diffContextLabel, setDiffContextLabel] = useState<string | undefined>(undefined);
+  const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
+  const [confirmDeleteBranch, setConfirmDeleteBranch] = useState<string | null>(null);
+  const [expandedCommitSha, setExpandedCommitSha] = useState<string | null>(null);
 
   const handleInit = async () => {
     if (!permissions.canUseSourceControl) return;
@@ -79,9 +88,15 @@ export function GitPanel({ projectId, permissions }: GitPanelProps) {
     try {
       await setRemote.mutateAsync({
         url: remoteUrl.trim(),
-        token: remoteToken.trim() || undefined,
+        ...(removeStoredToken
+          ? { token: null, removeToken: true }
+          : remoteToken.trim()
+          ? { token: remoteToken.trim() }
+          : {}),
       });
       pushToast('Remote origin configured', 'success');
+      setRemoveStoredToken(false);
+      setRemoteToken('');
       setRemoteDialogOpen(false);
     } catch (err) {
       setDialogError(err instanceof ApiClientError ? err.userMessage : 'Could not set remote.');
@@ -124,10 +139,41 @@ export function GitPanel({ projectId, permissions }: GitPanelProps) {
   const handleOpenDiff = async (filePath: string, staged?: boolean, commitSha?: string) => {
     try {
       const res = await gitApi.getDiff(projectId, { path: filePath, staged, commit: commitSha });
+      setDiffContextLabel(
+        commitSha
+          ? `Commit ${commitSha.slice(0, 7)} vs parent (${res.language})`
+          : staged
+          ? `HEAD vs Staged (${res.language})`
+          : `HEAD vs Working Tree (${res.language})`
+      );
       setDiffResult(res);
     } catch (err) {
       const msg = err instanceof ApiClientError ? err.userMessage : 'Could not load diff.';
       pushToast('Diff unavailable', 'error', msg);
+    }
+  };
+
+  const handleConfirmDiscard = async () => {
+    if (!confirmDiscardPath || !permissions.canUseSourceControl) return;
+    try {
+      await discardPaths.mutateAsync([confirmDiscardPath]);
+      pushToast(`Discarded changes in ${confirmDiscardPath}`, 'info');
+      setConfirmDiscardPath(null);
+    } catch (err) {
+      const msg = err instanceof ApiClientError ? err.userMessage : 'Could not discard changes.';
+      pushToast('Discard failed', 'error', msg);
+    }
+  };
+
+  const handleConfirmDeleteBranch = async () => {
+    if (!confirmDeleteBranch || !permissions.canUseSourceControl) return;
+    try {
+      await deleteBranch.mutateAsync(confirmDeleteBranch);
+      pushToast(`Deleted branch "${confirmDeleteBranch}"`, 'info');
+      setConfirmDeleteBranch(null);
+    } catch (err) {
+      const msg = err instanceof ApiClientError ? err.userMessage : 'Could not delete branch.';
+      pushToast('Delete branch failed', 'error', msg);
     }
   };
 
@@ -320,6 +366,7 @@ export function GitPanel({ projectId, permissions }: GitPanelProps) {
               <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border-hairline)]">
                 <p className="font-mono text-[10px] text-[var(--text-muted)] truncate">
                   {repo?.remote || 'No remote configured'}
+                  {repo?.hasToken ? ' · token saved' : ''}
                 </p>
                 {permissions.canManageGitRemote && (
                   <button
@@ -327,6 +374,7 @@ export function GitPanel({ projectId, permissions }: GitPanelProps) {
                     onClick={() => {
                       setRemoteUrl(repo?.remote ?? '');
                       setRemoteToken('');
+                      setRemoveStoredToken(false);
                       setDialogError(null);
                       setRemoteDialogOpen(true);
                     }}
@@ -337,6 +385,44 @@ export function GitPanel({ projectId, permissions }: GitPanelProps) {
                   </button>
                 )}
               </div>
+
+              {permissions.canUseSourceControl &&
+                branches.some((b) => !b.current && !b.name.startsWith('origin/')) && (
+                  <div className="flex flex-wrap gap-1 pt-1 border-t border-[var(--border-hairline)]">
+                    {branches
+                      .filter((b) => !b.current && !b.name.startsWith('origin/'))
+                      .map((b) => (
+                        <span
+                          key={b.name}
+                          className="inline-flex items-center gap-1 rounded bg-[var(--surface-base)] border border-[var(--border-hairline)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => void handleCheckout(b.name)}
+                            className="hover:text-[var(--text-primary)] cursor-pointer"
+                            title={`Switch to ${b.name}`}
+                          >
+                            {b.name}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Delete branch ${b.name}`}
+                            title={`Delete branch ${b.name}`}
+                            onClick={() => setConfirmDeleteBranch(b.name)}
+                            className="text-[var(--text-muted)] hover:text-[#fca5a5] cursor-pointer"
+                          >
+                            <Trash2 className="w-2.5 h-2.5" />
+                          </button>
+                        </span>
+                      ))}
+                  </div>
+                )}
+
+              {(repo?.skippedPaths?.length ?? 0) > 0 && (
+                <p className="text-[10px] text-[var(--text-muted)] pt-1 border-t border-[var(--border-hairline)]">
+                  {repo?.skippedPaths?.length} binary/large file(s) preserved outside DB
+                </p>
+              )}
             </div>
 
             {/* Commit Box */}
@@ -478,7 +564,7 @@ export function GitPanel({ projectId, permissions }: GitPanelProps) {
                             type="button"
                             aria-label={`Discard ${item.path}`}
                             title="Discard changes"
-                            onClick={() => void discardPaths.mutateAsync([item.path])}
+                            onClick={() => setConfirmDiscardPath(item.path)}
                             className="text-[var(--text-muted)] hover:text-[#fca5a5] cursor-pointer"
                           >
                             <RotateCcw className="w-3 h-3" />
@@ -500,24 +586,58 @@ export function GitPanel({ projectId, permissions }: GitPanelProps) {
                 <p className="text-[var(--text-muted)]">No commits yet.</p>
               ) : (
                 <ul className="space-y-1.5">
-                  {commits.slice(0, 10).map((c) => (
-                    <li
-                      key={c.sha}
-                      className="rounded bg-[#08080C] border border-[var(--border-hairline)] px-2.5 py-1.5"
-                    >
-                      <div className="flex items-start gap-1.5">
-                        <GitCommitHorizontal className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0 mt-0.5" />
-                        <div className="min-w-0">
-                          <p className="text-[11px] text-[var(--text-primary)] truncate">
-                            {c.message}
-                          </p>
-                          <p className="text-[10px] font-mono text-[var(--text-muted)]">
-                            {c.sha.slice(0, 7)} · {c.author.name}
-                          </p>
-                        </div>
-                      </div>
-                    </li>
-                  ))}
+                  {commits.slice(0, 15).map((c) => {
+                    const isExpanded = expandedCommitSha === c.sha;
+                    const changedFiles = c.files ?? [];
+                    return (
+                      <li
+                        key={c.sha}
+                        className="rounded bg-[#08080C] border border-[var(--border-hairline)] px-2.5 py-1.5"
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedCommitSha((prev) => (prev === c.sha ? null : c.sha))
+                          }
+                          aria-expanded={isExpanded}
+                          className="w-full text-left flex items-start gap-1.5 cursor-pointer"
+                        >
+                          {changedFiles.length > 0 ? (
+                            isExpanded ? (
+                              <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0 mt-0.5" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0 mt-0.5" />
+                            )
+                          ) : (
+                            <GitCommitHorizontal className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0 mt-0.5" />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <p className="text-[11px] text-[var(--text-primary)] truncate">
+                              {c.message}
+                            </p>
+                            <p className="text-[10px] font-mono text-[var(--text-muted)]">
+                              {c.sha.slice(0, 7)} · {c.author.name}
+                            </p>
+                          </div>
+                        </button>
+                        {isExpanded && changedFiles.length > 0 && (
+                          <ul className="mt-1.5 pl-4 space-y-1 border-t border-[var(--border-hairline)] pt-1.5">
+                            {changedFiles.map((filePath) => (
+                              <li key={`${c.sha}-${filePath}`}>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleOpenDiff(filePath, undefined, c.sha)}
+                                  className="text-[10px] font-mono text-[#a5b4fc] hover:underline truncate block w-full text-left cursor-pointer"
+                                >
+                                  {filePath}
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </section>
@@ -525,33 +645,57 @@ export function GitPanel({ projectId, permissions }: GitPanelProps) {
         )}
       </div>
 
-      {/* Diff Viewer Dialog */}
+      {/* Monaco Diff Viewer Dialog */}
+      <DiffViewerDialog
+        diff={diffResult}
+        contextLabel={diffContextLabel}
+        onClose={() => {
+          setDiffResult(null);
+          setDiffContextLabel(undefined);
+        }}
+      />
+
+      {/* Discard Changes Confirmation Dialog */}
       <Dialog
-        open={Boolean(diffResult)}
-        onClose={() => setDiffResult(null)}
-        title={`Diff: ${diffResult?.path ?? ''}`}
-        description={`HEAD / Base vs Working Tree (${diffResult?.language ?? 'text'})`}
-        maxWidthClass="max-w-[760px]"
+        open={Boolean(confirmDiscardPath)}
+        onClose={() => setConfirmDiscardPath(null)}
+        title="Discard Uncommitted Changes"
+        description={`Restore "${confirmDiscardPath ?? ''}" back to HEAD? Unsaved working-tree edits will be lost.`}
+        maxWidthClass="max-w-[400px]"
       >
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[60vh] overflow-auto">
-          <div>
-            <p className="text-[11px] font-mono text-[var(--text-muted)] mb-1 flex items-center gap-1">
-              <FileDiff className="w-3 h-3" />
-              Original
-            </p>
-            <pre className="rounded-lg bg-[#050507] border border-[var(--border-hairline)] p-3 font-mono text-[11px] text-[#fca5a5] overflow-auto whitespace-pre-wrap">
-              {diffResult?.original || '(empty)'}
-            </pre>
-          </div>
-          <div>
-            <p className="text-[11px] font-mono text-[var(--text-muted)] mb-1 flex items-center gap-1">
-              <FileDiff className="w-3 h-3" />
-              Modified
-            </p>
-            <pre className="rounded-lg bg-[#050507] border border-[var(--border-hairline)] p-3 font-mono text-[11px] text-[#86efac] overflow-auto whitespace-pre-wrap">
-              {diffResult?.modified || '(deleted / empty)'}
-            </pre>
-          </div>
+        <div className="flex justify-end gap-2">
+          <GlassButton variant="ghost" onClick={() => setConfirmDiscardPath(null)}>
+            Cancel
+          </GlassButton>
+          <GlassButton
+            variant="danger"
+            loading={discardPaths.isPending}
+            onClick={() => void handleConfirmDiscard()}
+          >
+            Discard Changes
+          </GlassButton>
+        </div>
+      </Dialog>
+
+      {/* Delete Branch Confirmation Dialog */}
+      <Dialog
+        open={Boolean(confirmDeleteBranch)}
+        onClose={() => setConfirmDeleteBranch(null)}
+        title="Delete Local Branch"
+        description={`Delete branch "${confirmDeleteBranch ?? ''}"? Unmerged commits on that branch will no longer have a branch ref.`}
+        maxWidthClass="max-w-[400px]"
+      >
+        <div className="flex justify-end gap-2">
+          <GlassButton variant="ghost" onClick={() => setConfirmDeleteBranch(null)}>
+            Cancel
+          </GlassButton>
+          <GlassButton
+            variant="danger"
+            loading={deleteBranch.isPending}
+            onClick={() => void handleConfirmDeleteBranch()}
+          >
+            Delete Branch
+          </GlassButton>
         </div>
       </Dialog>
 
@@ -606,16 +750,34 @@ export function GitPanel({ projectId, permissions }: GitPanelProps) {
               className="font-mono"
             />
           </FormField>
-          <FormField id="git-remote-token" label="Access Token (optional)">
+          <FormField
+            id="git-remote-token"
+            label={
+              repo?.hasToken
+                ? 'Replace Access Token (encrypted token saved)'
+                : 'Access Token (optional)'
+            }
+          >
             <TextInput
               id="git-remote-token"
               type="password"
+              disabled={removeStoredToken}
               value={remoteToken}
               onChange={(e) => setRemoteToken(e.target.value)}
-              placeholder="ghp_..."
+              placeholder={repo?.hasToken ? 'Enter new token to replace…' : 'ghp_...'}
               className="font-mono"
             />
           </FormField>
+          {repo?.hasToken && (
+            <label className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={removeStoredToken}
+                onChange={(e) => setRemoveStoredToken(e.target.checked)}
+              />
+              <span>Remove saved access token</span>
+            </label>
+          )}
           <div className="flex justify-end gap-2">
             <GlassButton variant="ghost" onClick={() => setRemoteDialogOpen(false)}>
               Cancel

@@ -19,6 +19,7 @@ import {
 import { aiApi } from '../api/ai.api';
 import type { LanguageRegistryEntry } from '../api/types';
 import { getLanguageMeta } from '../utils/fileTree';
+import { buildSandboxedHtmlSrcDoc } from '../utils/htmlPreview';
 import type { SupportedLanguage } from '../types/devsync';
 import { Dialog, GlassButton } from './ui';
 
@@ -101,10 +102,44 @@ interface MonacoCodeEditorProps {
   onChangeLanguage?: (fileId: string, language: string) => void;
   onModelAttached?: (ctx: MonacoModelBindingContext) => (() => void) | void;
   onGutterMouseDown?: (fileId: string, lineNumber: number) => void;
+  onSelectionChange?: (
+    selection: { fileId: string; startLine: number; endLine: number; text: string } | null
+  ) => void;
+  onRegisterEditorActions?: (
+    actions: {
+      applyContent: (fileId: string, nextContent: string) => boolean;
+      insertAtCursor: (fileId: string, text: string) => boolean;
+      undo: (fileId: string) => boolean;
+      getCurrentLine: () => number | null;
+    } | null
+  ) => void;
+  previewAssetFiles?: Record<string, string | undefined>;
   breakpoints?: number[];
   activeDebugLine?: number | null;
   yjsManagedFileIds?: Set<string>;
   inlineSuggestionsEnabled?: boolean;
+}
+
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function sliceTailUtf8(text: string, maxBytes: number): string {
+  if (!text) return '';
+  let trimmed = text.slice(-maxBytes);
+  if (!utf8Encoder) return trimmed;
+  while (utf8Encoder.encode(trimmed).length > maxBytes && trimmed.length > 0) {
+    trimmed = trimmed.slice(Math.ceil((trimmed.length - maxBytes / 2) / 4) || 1);
+  }
+  return trimmed;
+}
+
+function sliceHeadUtf8(text: string, maxBytes: number): string {
+  if (!text) return '';
+  let trimmed = text.slice(0, maxBytes);
+  if (!utf8Encoder) return trimmed;
+  while (utf8Encoder.encode(trimmed).length > maxBytes && trimmed.length > 0) {
+    trimmed = trimmed.slice(0, trimmed.length - 1);
+  }
+  return trimmed;
 }
 
 function resolveMonacoLanguage(
@@ -133,6 +168,9 @@ export function MonacoCodeEditor({
   onChangeLanguage,
   onModelAttached,
   onGutterMouseDown,
+  onSelectionChange,
+  onRegisterEditorActions,
+  previewAssetFiles,
   breakpoints = [],
   activeDebugLine = null,
   yjsManagedFileIds,
@@ -154,6 +192,10 @@ export function MonacoCodeEditor({
   onChangeContentRef.current = onChangeContent;
   const onGutterMouseDownRef = useRef(onGutterMouseDown);
   onGutterMouseDownRef.current = onGutterMouseDown;
+  const onSelectionChangeRef = useRef(onSelectionChange);
+  onSelectionChangeRef.current = onSelectionChange;
+  const onRegisterEditorActionsRef = useRef(onRegisterEditorActions);
+  onRegisterEditorActionsRef.current = onRegisterEditorActions;
   const yjsManagedRef = useRef(yjsManagedFileIds);
   yjsManagedRef.current = yjsManagedFileIds;
 
@@ -190,6 +232,52 @@ export function MonacoCodeEditor({
       });
     });
 
+    const selectionDisposable = editor.onDidChangeCursorSelection?.((e) => {
+      const current = activeFileRef.current;
+      const model = editor.getModel();
+      if (!current || !model || e.selection.isEmpty()) {
+        onSelectionChangeRef.current?.(null);
+        return;
+      }
+      onSelectionChangeRef.current?.({
+        fileId: current.id,
+        startLine: e.selection.startLineNumber,
+        endLine: e.selection.endLineNumber,
+        text: model.getValueInRange(e.selection),
+      });
+    });
+
+    onRegisterEditorActionsRef.current?.({
+      applyContent: (fileId, nextContent) => {
+        const model = modelsRef.current.get(fileId);
+        if (!model || editor.getModel() !== model) return false;
+        editor.pushUndoStop();
+        editor.executeEdits('ai-apply', [
+          { range: model.getFullModelRange(), text: nextContent, forceMoveMarkers: true },
+        ]);
+        editor.pushUndoStop();
+        return true;
+      },
+      insertAtCursor: (fileId, text) => {
+        const model = modelsRef.current.get(fileId);
+        if (!model || editor.getModel() !== model) return false;
+        const sel = editor.getSelection();
+        const pos = editor.getPosition() ?? { lineNumber: 1, column: 1 };
+        const range = sel ?? new monaco.Range(pos.lineNumber, pos.column, pos.lineNumber, pos.column);
+        editor.pushUndoStop();
+        editor.executeEdits('ai-insert', [{ range, text, forceMoveMarkers: true }]);
+        editor.pushUndoStop();
+        return true;
+      },
+      undo: (fileId) => {
+        const model = modelsRef.current.get(fileId);
+        if (!model || editor.getModel() !== model) return false;
+        editor.trigger('ai-panel', 'undo', null);
+        return true;
+      },
+      getCurrentLine: () => editor.getPosition()?.lineNumber ?? null,
+    });
+
     const contentDisposable = editor.onDidChangeModelContent(() => {
       if (suppressingChangeRef.current) return;
       const current = activeFileRef.current;
@@ -214,7 +302,9 @@ export function MonacoCodeEditor({
     });
 
     return () => {
+      onRegisterEditorActionsRef.current?.(null);
       cursorDisposable.dispose();
+      selectionDisposable?.dispose();
       contentDisposable.dispose();
       mouseDisposable.dispose();
       for (const model of modelsRef.current.values()) {
@@ -256,8 +346,9 @@ export function MonacoCodeEditor({
           if (fullValue.trim().length < 3) return { items: [] };
 
           const offset = model.getOffsetAt(position);
-          const prefix = fullValue.slice(Math.max(0, offset - 4000), offset);
-          const suffix = fullValue.slice(offset, offset + 1000);
+          const prefix = sliceTailUtf8(fullValue.slice(0, offset), 4096);
+          const suffix = sliceHeadUtf8(fullValue.slice(offset), 1024);
+          const requestVersion = model.getVersionId();
 
           if (debounceTimer) window.clearTimeout(debounceTimer);
           activeAbort?.abort();
@@ -272,6 +363,15 @@ export function MonacoCodeEditor({
             });
 
             debounceTimer = window.setTimeout(async () => {
+              if (
+                token.isCancellationRequested ||
+                model.isDisposed() ||
+                model.getVersionId() !== requestVersion
+              ) {
+                cancelSub.dispose();
+                resolve({ items: [] });
+                return;
+              }
               try {
                 const res = await aiApi.completeCode(
                   projectId,
@@ -284,7 +384,12 @@ export function MonacoCodeEditor({
                   },
                   abortCtrl.signal
                 );
-                if (!res.suggestion?.text || token.isCancellationRequested) {
+                if (
+                  !res.suggestion?.text ||
+                  token.isCancellationRequested ||
+                  model.isDisposed() ||
+                  model.getVersionId() !== requestVersion
+                ) {
                   resolve({ items: [] });
                   return;
                 }
@@ -421,6 +526,14 @@ export function MonacoCodeEditor({
   );
 
   const isHtmlFile = activeFile?.language === 'html';
+  const htmlPreviewResult =
+    isHtmlFile && activeFile
+      ? buildSandboxedHtmlSrcDoc(
+          activeFile.content,
+          activeFile.path || activeFile.name,
+          previewAssetFiles ?? {}
+        )
+      : null;
 
   const requestCloseTab = (fileId: string) => {
     const state = saveStates[fileId];
@@ -630,16 +743,20 @@ export function MonacoCodeEditor({
           </div>
         )}
 
-        {isHtmlFile && showHtmlPreview && !activeFile.isLoading && !activeFile.loadError && (
+        {isHtmlFile && showHtmlPreview && !activeFile.isLoading && !activeFile.loadError && htmlPreviewResult && (
           <div className="w-1/2 h-full flex flex-col bg-white">
             <div className="h-7 px-3 bg-[var(--surface-elevated)] border-b border-[var(--border-hairline)] flex items-center justify-between text-[11px] font-mono text-[var(--text-secondary)]">
               <span>Sandboxed HTML Preview</span>
-              <span>{activeFile.name}</span>
+              <span>
+                {htmlPreviewResult.inlinedCount > 0
+                  ? `${htmlPreviewResult.inlinedCount} asset(s) linked`
+                  : activeFile.name}
+              </span>
             </div>
             <iframe
               title={`HTML preview for ${activeFile.name}`}
               sandbox="allow-scripts"
-              srcDoc={activeFile.content}
+              srcDoc={htmlPreviewResult.srcDoc}
               className="flex-1 w-full bg-white border-0"
             />
           </div>

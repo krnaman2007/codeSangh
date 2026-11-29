@@ -59,7 +59,8 @@ export async function createDebugSession({
         throw new ApiError(
           409,
           'DEBUG_SESSION_ACTIVE',
-          'A debug session is already active for this project'
+          'A debug session is already active for this project',
+          [{ field: 'sessionId', activeSessionId: existingActive.id }]
         );
       }
 
@@ -70,7 +71,7 @@ export async function createDebugSession({
           startedById,
           language,
           adapter: adapter || debugAdapter || 'custom',
-          status: 'running',
+          status: 'starting',
           breakpoints,
           currentLine,
           variables,
@@ -89,10 +90,17 @@ export async function createDebugSession({
       err?.code === 'P2002' &&
       String(err?.meta?.target || err?.message || '').includes('debug_one_active_idx')
     ) {
+      const existing = await prisma.debugSession
+        .findFirst({
+          where: { projectId, status: { in: ACTIVE_STATUSES } },
+          select: { id: true },
+        })
+        .catch(() => null);
       throw new ApiError(
         409,
         'DEBUG_SESSION_ACTIVE',
-        'A debug session is already active for this project'
+        'A debug session is already active for this project',
+        existing ? [{ field: 'sessionId', activeSessionId: existing.id }] : []
       );
     }
     throw err;
@@ -141,7 +149,12 @@ export async function findDebugSessionById(sessionId, projectId) {
 /**
  * Stops an active debug session cleanly
  */
-export async function stopDebugSession(sessionId, projectId, stopReason = 'stopped') {
+export async function stopDebugSession(
+  sessionId,
+  projectId,
+  stopReason = 'stopped',
+  finalStatus = 'ended'
+) {
   return prisma.debugSession.updateMany({
     where: {
       id: sessionId,
@@ -149,8 +162,21 @@ export async function stopDebugSession(sessionId, projectId, stopReason = 'stopp
       status: { in: ACTIVE_STATUSES },
     },
     data: {
-      status: 'ended',
+      status: finalStatus === 'failed' ? 'failed' : 'ended',
       stopReason,
+      endedAt: new Date(),
+    },
+  });
+}
+
+export async function markInterruptedDebugSessionsFailed() {
+  return prisma.debugSession.updateMany({
+    where: {
+      status: { in: ACTIVE_STATUSES },
+    },
+    data: {
+      status: 'failed',
+      stopReason: 'server_restarted',
       endedAt: new Date(),
     },
   });

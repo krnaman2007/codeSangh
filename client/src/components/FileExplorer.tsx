@@ -37,6 +37,7 @@ interface FileExplorerProps {
   activeFileId: string | null;
   canManageFiles: boolean;
   isLoading?: boolean;
+  gitStatusMap?: Record<string, 'M' | 'A' | 'D' | 'U'>;
   onSelectFile: (fileId: string) => void;
   onCreateFolder: (
     name: string,
@@ -80,6 +81,7 @@ export function FileExplorer({
   activeFileId,
   canManageFiles,
   isLoading = false,
+  gitStatusMap,
   onSelectFile,
   onCreateFolder,
   onCreateFile,
@@ -559,6 +561,31 @@ export function FileExplorer({
                         {langMeta?.shortTag}
                       </span>
                       <span className="truncate font-mono text-[12px]">{node.name}</span>
+                      {gitStatusMap?.[node.id] && (
+                        <span
+                          aria-label={`Git status ${gitStatusMap[node.id]}`}
+                          title={`Git: ${
+                            gitStatusMap[node.id] === 'M'
+                              ? 'Modified'
+                              : gitStatusMap[node.id] === 'A'
+                              ? 'Staged'
+                              : gitStatusMap[node.id] === 'D'
+                              ? 'Deleted'
+                              : 'Untracked'
+                          }`}
+                          className={`ml-auto mr-1 text-[10px] font-mono font-semibold shrink-0 ${
+                            gitStatusMap[node.id] === 'M'
+                              ? 'text-[#fde047]'
+                              : gitStatusMap[node.id] === 'A'
+                              ? 'text-[#86efac]'
+                              : gitStatusMap[node.id] === 'D'
+                              ? 'text-[#fca5a5]'
+                              : 'text-[#93c5fd]'
+                          }`}
+                        >
+                          {gitStatusMap[node.id]}
+                        </span>
+                      )}
                     </>
                   )}
                 </button>

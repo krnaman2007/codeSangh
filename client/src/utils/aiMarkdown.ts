@@ -49,3 +49,14 @@ export function extractFirstCodeBlock(markdown: string): string | null {
   const match = markdown.match(/```[^\n]*\n([\s\S]*?)```/);
   return match ? match[1].trimEnd() : null;
 }
+
+export function extractFirstCodeBlockInfo(
+  markdown: string
+): { lang: string; code: string } | null {
+  const match = markdown.match(/```([^\n]*)\n([\s\S]*?)```/);
+  if (!match) return null;
+  return {
+    lang: (match[1] || '').trim().toLowerCase(),
+    code: match[2].trimEnd(),
+  };
+}

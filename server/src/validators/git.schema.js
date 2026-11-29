@@ -2,6 +2,11 @@ import { z } from 'zod';
 
 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const gitUrlRegex = /^(https?:\/\/|git@).+/i;
+const embeddedCredsRegex = /^https?:\/\/[^/@]+@/i;
+
+function isSafeGitUrl(url) {
+  return gitUrlRegex.test(url) && !embeddedCredsRegex.test(url);
+}
 
 export const gitRepoParamSchema = z.object({
   params: z.object({
@@ -35,8 +40,11 @@ export const setRemoteSchema = z.object({
     url: z
       .string()
       .trim()
-      .regex(gitUrlRegex, { message: 'Valid Git remote URL (HTTPS or SSH) is required' }),
-    token: z.string().trim().optional(),
+      .refine(isSafeGitUrl, {
+        message: 'Valid Git remote URL (HTTPS or SSH) without embedded credentials is required',
+      }),
+    token: z.string().trim().min(1, 'Token cannot be empty').nullable().optional(),
+    removeToken: z.boolean().optional().default(false),
     name: z.string().trim().min(1).max(50).optional().default('origin'),
   }),
 });
@@ -49,8 +57,10 @@ export const cloneGitSchema = z.object({
     url: z
       .string()
       .trim()
-      .regex(gitUrlRegex, { message: 'Valid Git remote URL (HTTPS or SSH) is required' }),
-    token: z.string().trim().optional(),
+      .refine(isSafeGitUrl, {
+        message: 'Valid Git remote URL (HTTPS or SSH) without embedded credentials is required',
+      }),
+    token: z.string().trim().min(1, 'Token cannot be empty').nullable().optional(),
     branch: z.string().trim().min(1).max(50).optional().default('main'),
   }),
 });

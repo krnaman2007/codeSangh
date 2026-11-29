@@ -235,10 +235,9 @@ export function ExecutionPanel({
         </button>
       </div>
 
-      {!collapsed && (
-        <div className="flex-1 min-h-0 overflow-hidden flex flex-col">
-          {/* Output Tab */}
-          {activeTab === 'output' && (
+      <div className={collapsed ? 'hidden' : 'flex-1 min-h-0 overflow-hidden flex flex-col'}>
+        {/* Output Tab */}
+        {activeTab === 'output' && (
             <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
               {/* Stdin Input */}
               <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-[var(--border-hairline)] p-3 flex flex-col bg-[#08080C]">
@@ -552,22 +551,25 @@ export function ExecutionPanel({
             </div>
           )}
 
-          {/* Terminal Tab */}
-          {activeTab === 'terminal' &&
-            (terminalSlot ?? (
+          {/* Terminal Tab (kept mounted while panel is hidden or collapsed to preserve terminal session) */}
+          <div
+            className={activeTab === 'terminal' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}
+            aria-hidden={activeTab !== 'terminal'}
+          >
+            {terminalSlot ?? (
               <div className="flex-1 flex items-center justify-center p-6 text-center">
                 <EmptyState
                   title="Integrated Terminal"
                   description={
                     permissions.canUseTerminal
-                      ? 'Interactive workspace shell initializes in Phase 6.'
+                      ? 'Interactive workspace terminal connects over Socket.IO.'
                       : permissions.denialReason('useTerminal')
                   }
                 />
               </div>
-            ))}
+            )}
+          </div>
         </div>
-      )}
 
       {/* Execution Detail Dialog */}
       <Dialog
