@@ -63,6 +63,10 @@ export function useRealtimeWorkspace({
   const [offlineQueuedEdits, setOfflineQueuedEdits] = useState(0);
   const [syncedFileIds, setSyncedFileIds] = useState<Set<string>>(() => new Set());
 
+  useEffect(() => {
+    setSyncedFileIds(new Set());
+  }, [projectId]);
+
   const socketRef = useRef<Socket | null>(null);
   const yjsManagerRef = useRef<YjsWorkspaceManager | null>(null);
   const dedupRef = useRef<MutationEventDeduplicator>(new MutationEventDeduplicator());

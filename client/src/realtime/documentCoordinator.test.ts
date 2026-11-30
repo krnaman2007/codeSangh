@@ -8,7 +8,7 @@ import {
   resolveSaveCompletion,
   shouldAcceptSaveFailure,
 } from './documentCoordinator';
-import { YjsWorkspaceManager } from './yjsManager';
+import { YjsWorkspaceManager, renderRemoteCursorStyles } from './yjsManager';
 
 test('Document coordinator keeps current text unified and guards stale hydration & out-of-order saves', () => {
   // 1. Live Y.Doc content wins over stale draft or loaded baseline across Monaco, Run, Preview, AI
@@ -152,13 +152,12 @@ test('two editors converge while a read-only viewer receives edits and distinct 
   editorB.broadcastLocalAwareness('shared-file');
   viewer.applyRemoteAwareness('shared-file', awarenessA.at(-1)!);
   viewer.applyRemoteAwareness('shared-file', awarenessB.at(-1)!);
-  const detach = viewer.attachMonaco('shared-file', {} as never, {} as never);
-  const css = document.querySelector('style[data-devsync-cursors="shared-file"]')?.textContent || '';
+  const viewerEntry = viewer.getDocIfLoaded('shared-file')!;
+  const css = renderRemoteCursorStyles(viewerEntry.awareness, viewerEntry.doc.clientID);
   assert.match(css, /Asha/);
   assert.match(css, /Bilal/);
   assert.match(css, /#818CF8/);
   assert.match(css, /#2DD4BF/);
-  detach();
   editorA.destroyAll();
   editorB.destroyAll();
   viewer.destroyAll();

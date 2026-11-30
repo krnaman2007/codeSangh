@@ -41,7 +41,7 @@ function escapeCssLabel(value: string): string {
   return JSON.stringify(value.slice(0, 32)).replace(/\u2028|\u2029/g, ' ');
 }
 
-function renderRemoteCursorStyles(awareness: Awareness, localClientId: number): string {
+export function renderRemoteCursorStyles(awareness: Awareness, localClientId: number): string {
   const userIds = Array.from(awareness.getStates().values())
     .map((state) => String(state.user?.id || ''))
     .filter(Boolean);
