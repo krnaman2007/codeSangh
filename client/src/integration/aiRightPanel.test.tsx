@@ -329,13 +329,15 @@ test('Right-side AI panel coexists with Explorer, preserves state across tool sw
   assert.equal(aiToggle.getAttribute('aria-pressed'), 'true');
   assert.ok(within(aiPanel).getByText('45↑/15↓ tok'));
 
-  // Compact viewport switches same panel into accessible dialog drawer without losing conversation
+  // Resizing below 1024px auto-collapses open side panels; reopening uses accessible dialog drawer without losing conversation
   window.innerWidth = 768;
   fireEvent(window, new Event('resize'));
   await waitFor(() => {
-    assert.equal(aiPanel.getAttribute('role'), 'dialog');
-    assert.equal(aiPanel.getAttribute('aria-modal'), 'true');
+    assert.equal(aiToggle.getAttribute('aria-pressed'), 'false');
   });
+  fireEvent.click(aiToggle);
+  assert.equal(aiPanel.getAttribute('role'), 'dialog');
+  assert.equal(aiPanel.getAttribute('aria-modal'), 'true');
   assert.ok(within(aiPanel).getByText('45↑/15↓ tok'));
   assert.ok(document.querySelector('header')?.hasAttribute('inert'));
 
