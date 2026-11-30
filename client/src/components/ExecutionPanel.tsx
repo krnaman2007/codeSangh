@@ -24,12 +24,15 @@ import { Dialog, EmptyState, GlassButton, Skeleton, StatusChip, type StatusTone 
 export type WorkspaceBottomTab = 'output' | 'history' | 'terminal';
 
 interface ExecutionPanelProps {
+  id?: string;
   projectId: string;
   nodes: FileNode[];
   activeFile: { id: string; name: string; language: string } | null;
   permissions: WorkspaceCapabilities;
   activeTab: WorkspaceBottomTab;
   onTabChange: (tab: WorkspaceBottomTab) => void;
+  collapsed?: boolean;
+  onCollapsedChange?: (collapsed: boolean) => void;
   latestExecution: ApiExecutionRecord | null;
   latestFallback?: ApiExecutionFallback | null;
   remoteRunner?: { userName: string; fileName: string } | null;
@@ -78,12 +81,15 @@ function formatDuration(time: string | number | null | undefined): string {
 }
 
 export function ExecutionPanel({
+  id,
   projectId,
   nodes,
   activeFile,
   permissions,
   activeTab,
   onTabChange,
+  collapsed: controlledCollapsed,
+  onCollapsedChange,
   latestExecution,
   latestFallback = null,
   remoteRunner = null,
@@ -94,7 +100,15 @@ export function ExecutionPanel({
   terminalSlot,
 }: ExecutionPanelProps) {
   const [height, setHeight] = useState(248);
-  const [collapsed, setCollapsed] = useState(false);
+  const [internalCollapsed, setInternalCollapsed] = useState(false);
+  const collapsed = controlledCollapsed ?? internalCollapsed;
+  const setCollapsed = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(collapsed) : next;
+    if (controlledCollapsed === undefined) {
+      setInternalCollapsed(resolved);
+    }
+    onCollapsedChange?.(resolved);
+  };
 
   // History filters & pagination (server-side)
   const [pageOffset, setPageOffset] = useState(0);
@@ -146,6 +160,7 @@ export function ExecutionPanel({
 
   return (
     <section
+      id={id}
       aria-label="Execution, history, and terminal panel"
       className="shrink-0 bg-[var(--surface-canvas)] border-t border-[var(--border-hairline)] flex flex-col"
       style={{ height: collapsed ? '38px' : `${height}px` }}
@@ -166,13 +181,13 @@ export function ExecutionPanel({
           <button
             type="button"
             role="tab"
-            aria-selected={activeTab === 'output'}
+            aria-selected={!collapsed && activeTab === 'output'}
             onClick={() => {
               onTabChange('output');
               setCollapsed(false);
             }}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-mechanical cursor-pointer ${
-              activeTab === 'output'
+              !collapsed && activeTab === 'output'
                 ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
             }`}
@@ -184,13 +199,13 @@ export function ExecutionPanel({
           <button
             type="button"
             role="tab"
-            aria-selected={activeTab === 'history'}
+            aria-selected={!collapsed && activeTab === 'history'}
             onClick={() => {
               onTabChange('history');
               setCollapsed(false);
             }}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-mechanical cursor-pointer ${
-              activeTab === 'history'
+              !collapsed && activeTab === 'history'
                 ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
             }`}
@@ -205,13 +220,13 @@ export function ExecutionPanel({
           <button
             type="button"
             role="tab"
-            aria-selected={activeTab === 'terminal'}
+            aria-selected={!collapsed && activeTab === 'terminal'}
             onClick={() => {
               onTabChange('terminal');
               setCollapsed(false);
             }}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-mechanical cursor-pointer ${
-              activeTab === 'terminal'
+              !collapsed && activeTab === 'terminal'
                 ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
             }`}
@@ -225,6 +240,8 @@ export function ExecutionPanel({
           type="button"
           onClick={() => setCollapsed((prev) => !prev)}
           aria-label={collapsed ? 'Expand bottom panel' : 'Collapse bottom panel'}
+          aria-expanded={!collapsed}
+          aria-pressed={!collapsed}
           className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-mechanical cursor-pointer"
         >
           {collapsed ? (
