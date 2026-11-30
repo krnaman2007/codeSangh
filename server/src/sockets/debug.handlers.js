@@ -1,43 +1,83 @@
 import { findDebugSessionById } from '../repositories/debug.repo.js';
-import { isDockerRunning } from '../config/docker.js';
-import { createSocketThrottle } from './contracts.js';
+import {
+  WHITELISTED_DAP_COMMANDS,
+  ensureDapConfigured,
+  getDapRuntimeSnapshot,
+  notifyDebugParticipantJoined,
+  notifyDebugRoomEmpty,
+  sendSerializedDapCommand,
+} from '../services/debug.service.js';
+import {
+  SOCKET_EVENTS,
+  SOCKET_SCHEMAS,
+  createSocketThrottle,
+  isUuid,
+  validateSocketPayload,
+} from './contracts.js';
 
-const debugThrottle = createSocketThrottle(20, 1000);
+/** @type {Map<string, Map<string, { socketId: string, userId: string, name: string, role: string, projectId: string }>>} */
+export const debugRooms = new Map();
+const debugRequestThrottle = createSocketThrottle(30, 1000);
 
-export function clearDebugThrottle(socketId) {
-  debugThrottle.clear(socketId);
+function serializeParticipants(sessionId) {
+  const room = debugRooms.get(sessionId);
+  if (!room) return [];
+  const byUser = new Map();
+  for (const u of room.values()) {
+    byUser.set(u.userId, {
+      userId: u.userId,
+      name: u.name,
+      role: u.role,
+    });
+  }
+  return Array.from(byUser.values());
 }
 
 export function leaveDebugRoomsForSocket(io, socket, filterProjectId = null) {
-  if (socket?.id) {
-    debugThrottle.clear(socket.id);
-  }
-  if (!socket?.rooms) return;
-  for (const room of Array.from(socket.rooms)) {
-    if (typeof room === 'string' && room.startsWith('debug:')) {
-      socket.leave(room);
+  const joined = socket.data?.joinedDebugSessions;
+  for (const [sessionId, room] of debugRooms.entries()) {
+    const participant = room.get(socket.id);
+    if (!participant) continue;
+    if (filterProjectId && participant.projectId !== filterProjectId) continue;
+
+    room.delete(socket.id);
+    socket.leave(`debug:${sessionId}`);
+    joined?.delete(sessionId);
+
+    if (room.size === 0) {
+      debugRooms.delete(sessionId);
+      notifyDebugRoomEmpty(sessionId);
+    } else {
+      notifyDebugParticipantJoined(sessionId, room.size);
+      io.to(`debug:${sessionId}`).emit(SOCKET_EVENTS.DEBUG_PARTICIPANTS, {
+        sessionId,
+        users: serializeParticipants(sessionId),
+      });
     }
   }
 }
 
-export function updateDebugParticipantRole(io, projectId, userId, role) {
-  if (!io) return;
-  io.to(`project:${projectId}`).emit('debug:role-updated', { projectId, userId, role });
+export function updateDebugParticipantRole(io, projectId, userId, nextRole) {
+  for (const [sessionId, room] of debugRooms.entries()) {
+    let changed = false;
+    for (const participant of room.values()) {
+      if (participant.projectId === projectId && participant.userId === userId) {
+        participant.role = nextRole;
+        changed = true;
+      }
+    }
+    if (changed) {
+      io.to(`debug:${sessionId}`).emit(SOCKET_EVENTS.DEBUG_PARTICIPANTS, {
+        sessionId,
+        users: serializeParticipants(sessionId),
+      });
+    }
+  }
 }
 
-const WHITELISTED_DAP_COMMANDS = new Set([
-  'continue',
-  'next',
-  'stepIn',
-  'stepOut',
-  'pause',
-  'stackTrace',
-  'scopes',
-  'variables',
-  'evaluate',
-  'restart',
-  'terminate',
-]);
+export function clearDebugThrottle(socketId) {
+  debugRequestThrottle.clear(socketId);
+}
 
 export function registerDebugHandlers(io, socket, resolveSocketRole) {
   if (!socket.data.joinedDebugSessions) {
