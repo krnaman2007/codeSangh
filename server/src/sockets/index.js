@@ -348,6 +348,8 @@ export function initSocketServer(httpServer) {
         socket.to(`file:${fileId}`).emit(SOCKET_EVENTS.YJS_UPDATE, {
           fileId,
           update: Array.isArray(update) ? update : Array.from(new Uint8Array(update)),
+          userId: user.id,
+          userName: user.name,
         });
         yjsManager.schedulePersist(fileId, user.id);
         notifyDebugCodeChanged(pid, fileId);

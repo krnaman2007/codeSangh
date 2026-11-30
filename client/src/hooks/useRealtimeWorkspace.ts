@@ -62,10 +62,22 @@ export function useRealtimeWorkspace({
   const [participants, setParticipants] = useState<PresenceParticipant[]>([]);
   const [offlineQueuedEdits, setOfflineQueuedEdits] = useState(0);
   const [syncedFileIds, setSyncedFileIds] = useState<Set<string>>(() => new Set());
+  const [lastRemoteEdit, setLastRemoteEdit] = useState<{
+    fileId: string;
+    userId: string;
+    userName: string;
+  } | null>(null);
 
   useEffect(() => {
     setSyncedFileIds(new Set());
+    setLastRemoteEdit(null);
   }, [projectId]);
+
+  useEffect(() => {
+    if (!lastRemoteEdit) return;
+    const timer = window.setTimeout(() => setLastRemoteEdit(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [lastRemoteEdit]);
 
   const socketRef = useRef<Socket | null>(null);
   const yjsManagerRef = useRef<YjsWorkspaceManager | null>(null);
@@ -117,6 +129,7 @@ export function useRealtimeWorkspace({
             fileId: fid,
             stateVector: Array.from(sv),
           });
+          yjsManagerRef.current?.broadcastLocalAwareness(fid);
           yjsManagerRef.current?.broadcastLocalAwareness(fid);
         }
       });
@@ -174,6 +187,7 @@ export function useRealtimeWorkspace({
 
     socket.on('disconnect', () => {
       setConnectionState(navigator.onLine ? 'reconnecting' : 'offline');
+      setParticipants([]);
     });
 
     socket.on('connect_error', async (err) => {
@@ -325,12 +339,24 @@ export function useRealtimeWorkspace({
 
     socket.on(SOCKET_EVENTS.YJS_SYNC, (payload) => {
       applyYjsBytes(payload, 'sync');
-      if (payload?.fileId) {
-        setSyncedFileIds((prev) => new Set(prev).add(payload.fileId));
-      }
+      if (payload?.fileId) setSyncedFileIds((prev) => new Set(prev).add(payload.fileId));
     });
     socket.on(SOCKET_EVENTS.YJS_SYNC_STEP2, (payload) => applyYjsBytes(payload, 'remote'));
-    socket.on(SOCKET_EVENTS.YJS_UPDATE, (payload) => applyYjsBytes(payload, 'remote'));
+    socket.on(SOCKET_EVENTS.YJS_UPDATE, (payload: {
+      fileId: string;
+      update: ArrayBuffer | number[];
+      userId?: string;
+      userName?: string;
+    }) => {
+      applyYjsBytes(payload, 'remote');
+      if (payload?.userId && payload.userId !== user.id) {
+        setLastRemoteEdit({
+          fileId: payload.fileId,
+          userId: payload.userId,
+          userName: payload.userName || 'Collaborator',
+        });
+      }
+    });
 
     socket.on(
       SOCKET_EVENTS.YJS_SYNC_STEP1,
@@ -370,6 +396,12 @@ export function useRealtimeWorkspace({
         yjsManagerRef.current?.applyRemoteAwareness(payload.fileId, bytes);
       }
     );
+
+    socket.on(SOCKET_EVENTS.FILE_AWARENESS_REQUEST, (payload: { fileId?: string }) => {
+      if (payload?.fileId && payload.fileId === activeFileRef.current) {
+        yjsManagerRef.current?.broadcastLocalAwareness(payload.fileId);
+      }
+    });
 
     socket.on(SOCKET_EVENTS.FILE_AWARENESS_REQUEST, (payload: { fileId?: string }) => {
       if (payload?.fileId && payload.fileId === activeFileRef.current) {
@@ -434,6 +466,7 @@ export function useRealtimeWorkspace({
     connectionState,
     participants,
     syncedFileIds,
+    lastRemoteEdit,
     offlineQueuedEdits,
     markLocalTreeMutation,
     recordOfflineEdit,

@@ -37,23 +37,20 @@ export function pickCollaboratorColor(userId: string): string {
 
 const CURSOR_COLORS = ['#818CF8', '#2DD4BF', '#FBBF24', '#F472B6', '#38BDF8', '#A3E635', '#FB923C', '#E879F9'];
 
-function escapeCssLabel(value: string): string {
-  return JSON.stringify(value.slice(0, 32)).replace(/\u2028|\u2029/g, ' ');
+export function getCollaboratorColor(userId: string, allUserIds: string[]): string {
+  const index = Array.from(new Set(allUserIds)).sort().indexOf(userId);
+  return CURSOR_COLORS[(index < 0 ? 0 : index) % CURSOR_COLORS.length];
 }
 
 export function renderRemoteCursorStyles(awareness: Awareness, localClientId: number): string {
-  const userIds = Array.from(awareness.getStates().values())
-    .map((state) => String(state.user?.id || ''))
-    .filter(Boolean);
-  const colors = new Map(
-    Array.from(new Set(userIds)).sort().map((id, index) => [id, CURSOR_COLORS[index % CURSOR_COLORS.length]])
-  );
-
-  return Array.from(awareness.getStates().entries())
+  const states = Array.from(awareness.getStates().entries());
+  const userIds = states.map(([, state]) => String(state.user?.id || '')).filter(Boolean);
+  return states
     .filter(([clientId, state]) => clientId !== localClientId && state.user?.id)
     .map(([clientId, state]) => {
-      const color = colors.get(String(state.user.id)) || CURSOR_COLORS[0];
-      const label = escapeCssLabel(String(state.user.name || 'Collaborator'));
+      const color = getCollaboratorColor(String(state.user.id), userIds);
+      const label = JSON.stringify(String(state.user.name || 'Collaborator').slice(0, 32))
+        .replace(/\u2028|\u2029/g, ' ');
       return `.yRemoteSelection-${clientId}{background-color:${color}40!important}` +
         `.yRemoteSelectionHead-${clientId}{border-left:3px solid ${color}!important;border-top:2px solid ${color}!important;border-bottom:2px solid ${color}!important}` +
         `.yRemoteSelectionHead-${clientId}::after{content:${label}!important;background-color:${color}!important;color:#08080c!important}`;
@@ -277,7 +274,7 @@ export class YjsWorkspaceManager {
     model: monaco.editor.ITextModel
   ): () => void {
     const entry = this.entries.get(fileId);
-    if (!entry) return () => {};
+    if (!entry) return () => { };
 
     if (entry.binding) {
       entry.binding.destroy();

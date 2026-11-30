@@ -43,6 +43,7 @@ import { usePermissions } from '../hooks/usePermissions';
 import { useFileDetailQuery, useLanguagesQuery, useNodeMutations, useProjectTreeQuery } from '../hooks/useProjectNodes';
 import { useLeaveProjectMutation, useProjectDetailsQuery, useProjectsQuery, useRenameProjectMutation } from '../hooks/useProjects';
 import { useRealtimeWorkspace } from '../hooks/useRealtimeWorkspace';
+import { getCollaboratorColor } from '../realtime/yjsManager';
 import {
   isStaleFileHydration,
   resolveCurrentDocumentContent,
@@ -826,13 +827,24 @@ export function WorkspacePage() {
 
   const yjsManagedFileIds = useMemo(() => {
     const set = new Set<string>(yjsManagedDocIds);
-    if (realtime.connectionState === 'connected' && activeFileId) {
+    if (activeFileId && realtime.syncedFileIds.has(activeFileId)) {
       set.add(activeFileId);
     }
     return set;
-  }, [yjsManagedDocIds, realtime.connectionState, activeFileId]);
+  }, [yjsManagedDocIds, realtime.syncedFileIds, activeFileId]);
 
-  const activeFileSynced = activeFileId ? realtime.syncedFileIds.has(activeFileId) : false;
+  const activeFileSynced = Boolean(activeFileId && realtime.syncedFileIds.has(activeFileId));
+  const onlineUserIds = realtime.participants.map((participant) => participant.userId);
+  const fileUserIds = realtime.participants
+    .filter((participant) => participant.activeFileId === activeFileId)
+    .map((participant) => participant.userId);
+  const collaboratorsInFile = realtime.participants
+    .filter((participant) => participant.userId !== user?.id && participant.activeFileId === activeFileId)
+    .map((participant) => ({
+      userId: participant.userId,
+      name: participant.name,
+      color: getCollaboratorColor(participant.userId, fileUserIds),
+    }));
 
   const handleModelAttached = useCallback(
     ({ editor, model, fileId }: MonacoModelBindingContext) => {
@@ -1715,7 +1727,7 @@ export function WorkspacePage() {
         <div className="flex items-center gap-2 shrink-0">
           {realtime.participants.length > 0 && (
             <div
-              className="hidden lg:flex items-center -space-x-1.5 mr-1"
+              className="hidden sm:flex items-center -space-x-1.5 mr-1"
               aria-label={`${realtime.participants.length} collaborators online`}
             >
               {realtime.participants.slice(0, 4).map((p) => (
@@ -1723,6 +1735,7 @@ export function WorkspacePage() {
                   key={p.userId}
                   title={`${p.name} (${p.role}) — Online`}
                   className="relative w-6 h-6 rounded-full bg-[var(--surface-hover)] border border-white/[0.14] flex items-center justify-center text-[10px] font-mono text-[var(--text-primary)]"
+                  style={{ borderColor: getCollaboratorColor(p.userId, p.activeFileId === activeFileId ? fileUserIds : onlineUserIds) }}
                 >
                   {getInitials(p.name)}
                   <span className="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-[var(--state-success)] ring-1 ring-[var(--surface-canvas)]" />
@@ -1746,9 +1759,7 @@ export function WorkspacePage() {
             {realtime.connectionState === 'connected' ? (
               <>
                 <Wifi className="w-3 h-3" strokeWidth={1.75} />
-                <span className="hidden sm:inline">
-                  Live · {Math.max(1, realtime.participants.length)} online
-                </span>
+                <span>Live · {realtime.participants.length} online</span>
               </>
             ) : realtime.connectionState === 'offline' ? (
               <>
@@ -2134,59 +2145,62 @@ export function WorkspacePage() {
             )}
           </div>
 
-          {/* Editor + Bottom Execution & Xterm Panel */}
-          <div className="flex-1 min-w-0 min-h-0 flex flex-col">
-            <MonacoCodeEditor
-              projectId={projectId}
-              aiProjectEnabled={projectQuery.data?.settings?.aiEnabled ?? true}
-              suggestionDelayMs={
-                Number(
-                  (user?.preferences as { suggestionDelayMs?: number } | undefined)?.suggestionDelayMs
-                ) || 400
-              }
-              openFiles={openEditorFiles}
-              activeFile={activeEditorFile}
-              languages={languages}
-              canEditCode={perms.canEditCode}
-              saveStates={saveStates}
-              onSelectTab={setActiveFileId}
-              onCloseTab={closeTab}
-              onChangeContent={handleContentEdit}
-              onSaveFile={async (fileId) => {
-                await saveFileNow(fileId);
-              }}
-              onModelAttached={handleModelAttached}
-              onSelectionChange={setEditorSelection}
-              onRegisterEditorActions={(acts) => {
-                editorActionsRef.current = acts;
-              }}
-              previewAssetFiles={previewAssetFiles}
-              onGutterMouseDown={(fileId, line) => void handleToggleBreakpoint(fileId, line)}
-              breakpoints={activeBreakpointLines}
-              activeDebugLine={
-                debugSession.session?.fileId === activeFileId
-                  ? (debugSession.displayedLine ?? debugSession.session?.currentLine ?? null)
-                  : null
-              }
-              yjsManagedFileIds={yjsManagedFileIds}
-              inlineSuggestionsEnabled={inlineSuggestionsEnabled}
-              onChangeLanguage={(fileId, language) => {
-                void nodeMutations.changeLanguage
-                  .mutateAsync({ fileId, language })
-                  .then(() => pushToast('Updated file language', 'success'))
-                  .catch((err) => {
-                    const msg =
-                      err instanceof ApiClientError
-                        ? err.userMessage
-                        : 'Could not update language.';
-                    pushToast('Language update failed', 'error', msg);
-                  });
-              }}
-            />
+        {/* Editor + Bottom Execution & Xterm Panel */}
+        <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+          <MonacoCodeEditor
+            projectId={projectId}
+            aiProjectEnabled={projectQuery.data?.settings?.aiEnabled ?? true}
+            suggestionDelayMs={
+              Number(
+                (user?.preferences as { suggestionDelayMs?: number } | undefined)?.suggestionDelayMs
+              ) || 400
+            }
+            openFiles={openEditorFiles}
+            activeFile={activeEditorFile}
+            languages={languages}
+            canEditCode={perms.canEditCode}
+            saveStates={saveStates}
+            onSelectTab={setActiveFileId}
+            onCloseTab={closeTab}
+            onChangeContent={handleContentEdit}
+            onSaveFile={async (fileId) => {
+              await saveFileNow(fileId);
+            }}
+            onModelAttached={handleModelAttached}
+            onSelectionChange={setEditorSelection}
+            onRegisterEditorActions={(acts) => {
+              editorActionsRef.current = acts;
+            }}
+            previewAssetFiles={previewAssetFiles}
+            onGutterMouseDown={(fileId, line) => void handleToggleBreakpoint(fileId, line)}
+            breakpoints={activeBreakpointLines}
+            activeDebugLine={
+              debugSession.session?.fileId === activeFileId
+                ? (debugSession.displayedLine ?? debugSession.session?.currentLine ?? null)
+                : null
+            }
+            yjsManagedFileIds={yjsManagedFileIds}
+            liveConnected={realtime.connectionState === 'connected'}
+            collaboratorsInFile={collaboratorsInFile}
+            lastRemoteEditor={realtime.lastRemoteEdit?.fileId === activeFileId ? realtime.lastRemoteEdit.userName : null}
+            inlineSuggestionsEnabled={inlineSuggestionsEnabled}
+            onChangeLanguage={(fileId, language) => {
+              void nodeMutations.changeLanguage
+                .mutateAsync({ fileId, language })
+                .then(() => pushToast('Updated file language', 'success'))
+                .catch((err) => {
+                  const msg =
+                    err instanceof ApiClientError
+                      ? err.userMessage
+                      : 'Could not update language.';
+                  pushToast('Language update failed', 'error', msg);
+                });
+            }}
+          />
 
-            <div className={bottomPanelVisible ? 'contents' : 'hidden'} aria-hidden={!bottomPanelVisible}>
-              <ExecutionPanel
-                id="workspace-bottom-panel"
+          <div className={bottomPanelVisible ? 'contents' : 'hidden'} aria-hidden={!bottomPanelVisible}>
+            <ExecutionPanel
+              id="workspace-bottom-panel"
                 projectId={projectId}
                 nodes={treeNodes}
                 activeFile={
