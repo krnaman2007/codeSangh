@@ -17,6 +17,8 @@ import {
   GitBranch,
   Loader2,
   LogOut,
+  PanelBottomClose,
+  PanelBottomOpen,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
@@ -97,6 +99,7 @@ export function WorkspacePage() {
     fileId: searchParams.get('file'),
     panel: searchParams.get('panel') || location.hash.replace('#', ''),
     tab: searchParams.get('tab') || (location.hash === '#history' ? 'history' : ''),
+    ai: searchParams.get('ai'),
   });
 
   const qc = useQueryClient();
@@ -113,17 +116,37 @@ export function WorkspacePage() {
     const p = initialDeepLinkRef.current.panel;
     return p === 'git' || p === 'debug' || p === 'env' ? p : 'explorer';
   });
+  const [mountedSidePanels, setMountedSidePanels] = useState<Record<SideRailPanel, boolean>>(() => {
+    const p = initialDeepLinkRef.current.panel;
+    return {
+      explorer: true,
+      git: p === 'git',
+      debug: p === 'debug',
+      env: p === 'env',
+    };
+  });
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1280
   );
+  const prevViewportWidthRef = useRef<number>(viewportWidth);
   const [sidebarOpen, setSidebarOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= AI_DRAWER_BREAKPOINT : true
   );
   const [aiPanelOpen, setAiPanelOpen] = useState<boolean>(() =>
-    Boolean(featureFlags.aiAssistant && initialDeepLinkRef.current.panel === 'ai')
+    Boolean(
+      featureFlags.aiAssistant &&
+        (initialDeepLinkRef.current.panel === 'ai' ||
+          initialDeepLinkRef.current.ai === '1' ||
+          initialDeepLinkRef.current.ai === 'true')
+    )
   );
   const [aiPanelMounted, setAiPanelMounted] = useState<boolean>(() =>
-    Boolean(featureFlags.aiAssistant && initialDeepLinkRef.current.panel === 'ai')
+    Boolean(
+      featureFlags.aiAssistant &&
+        (initialDeepLinkRef.current.panel === 'ai' ||
+          initialDeepLinkRef.current.ai === '1' ||
+          initialDeepLinkRef.current.ai === 'true')
+    )
   );
   const [aiPanelWidth, setAiPanelWidth] = useState<number>(AI_PANEL_DEFAULT_WIDTH);
   const aiToggleButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -178,18 +201,69 @@ export function WorkspacePage() {
     maxAiPanelWidth
   );
 
-  const openAiPanel = useCallback((focusSource: 'drawer' | 'shortcut' | null = null) => {
-    if (!featureFlags.aiAssistant) return;
-    openAiFocusTargetRef.current = focusSource;
-    setAiPanelMounted(true);
-    setAiPanelOpen(true);
-  }, []);
+  const openLeftPanel = useCallback(
+    (panel?: SideRailPanel) => {
+      if (panel) {
+        setMountedSidePanels((prev) => (prev[panel] ? prev : { ...prev, [panel]: true }));
+        setActiveSidePanel(panel);
+      }
+      if (isCompactViewport) {
+        setAiPanelOpen(false);
+      }
+      setSidebarOpen(true);
+    },
+    [isCompactViewport]
+  );
+
+  const toggleLeftPanel = useCallback(() => {
+    setSidebarOpen((prev) => {
+      const next = !prev;
+      if (next && isCompactViewport) {
+        setAiPanelOpen(false);
+      }
+      return next;
+    });
+  }, [isCompactViewport]);
+
+  const toggleLeftTool = useCallback(
+    (panel: SideRailPanel) => {
+      const isCurrentActive = sidebarOpen && activeSidePanel === panel;
+      if (isCurrentActive) {
+        setSidebarOpen(false);
+      } else {
+        openLeftPanel(panel);
+      }
+    },
+    [activeSidePanel, openLeftPanel, sidebarOpen]
+  );
+
+  const openAiPanel = useCallback(
+    (focusSource: 'drawer' | 'shortcut' | null = null) => {
+      if (!featureFlags.aiAssistant) return;
+      openAiFocusTargetRef.current = focusSource;
+      if (isCompactViewport) {
+        setSidebarOpen(false);
+      }
+      setAiPanelMounted(true);
+      setAiPanelOpen(true);
+    },
+    [isCompactViewport]
+  );
 
   const closeAiPanel = useCallback(() => {
     setAiPanelOpen(false);
-    if (searchParams.get('panel') === 'ai') {
+    const hasAiParam =
+      searchParams.get('panel') === 'ai' ||
+      searchParams.get('ai') === '1' ||
+      searchParams.get('ai') === 'true';
+    if (hasAiParam) {
       const next = new URLSearchParams(searchParams);
-      next.delete('panel');
+      if (next.get('panel') === 'ai') {
+        next.delete('panel');
+      }
+      if (next.get('ai') === '1' || next.get('ai') === 'true') {
+        next.delete('ai');
+      }
       setSearchParams(next, { replace: true });
     } else if (location.hash === '#ai') {
       navigate(
@@ -258,11 +332,31 @@ export function WorkspacePage() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handleResize = () => {
-      setViewportWidth(window.innerWidth);
+      const nextWidth = window.innerWidth;
+      const prevWidth = prevViewportWidthRef.current;
+      prevViewportWidthRef.current = nextWidth;
+      setViewportWidth(nextWidth);
+      if (prevWidth >= AI_DRAWER_BREAKPOINT && nextWidth < AI_DRAWER_BREAKPOINT) {
+        setSidebarOpen(false);
+        setAiPanelOpen(false);
+      }
     };
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
   }, []);
+
+  useEffect(() => {
+    if (!isCompactViewport || !sidebarOpen) return;
+    const handleLeftDrawerEsc = (e: KeyboardEvent) => {
+      if (document.querySelector('dialog[open]')) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSidebarOpen(false);
+      }
+    };
+    document.addEventListener('keydown', handleLeftDrawerEsc);
+    return () => document.removeEventListener('keydown', handleLeftDrawerEsc);
+  }, [isCompactViewport, sidebarOpen]);
 
   useEffect(() => {
     const handleFocusIn = (e: FocusEvent) => {
@@ -434,26 +528,35 @@ export function WorkspacePage() {
     }
   }, [treeNodes, openTabIds.length, activeFileId, searchParams]);
 
-  // Respond cleanly to URL deep-link hash/query changes (#history, ?file=..., ?panel=...)
+  // Respond cleanly to URL deep-link hash/query changes (#history, ?file=..., ?panel=..., ?ai=1)
   useEffect(() => {
     const deepFile = searchParams.get('file');
     if (deepFile && treeNodes.some((n) => n.id === deepFile && n.type === 'file')) {
       setOpenTabIds((prev) => (prev.includes(deepFile) ? prev : [...prev, deepFile]));
       setActiveFileId((prev) => (prev === deepFile ? prev : deepFile));
     }
+    const deepAiFlag = searchParams.get('ai');
     const deepPanel = searchParams.get('panel') || (location.hash ? location.hash.replace('#', '') : '');
-    if (deepPanel !== lastHandledDeepPanelRef.current) {
-      lastHandledDeepPanelRef.current = deepPanel || null;
-      if (deepPanel === 'ai' && featureFlags.aiAssistant) {
-        openAiPanel(isCompactViewport ? 'drawer' : null);
-      } else if (
+    const deepKey = `${deepPanel}|${deepAiFlag || ''}`;
+    if (deepKey !== lastHandledDeepPanelRef.current) {
+      lastHandledDeepPanelRef.current = deepKey;
+      const wantsAiPanel =
+        (deepPanel === 'ai' || deepAiFlag === '1' || deepAiFlag === 'true') &&
+        featureFlags.aiAssistant;
+      if (
         deepPanel === 'explorer' ||
-        deepPanel === 'git' ||
-        deepPanel === 'debug' ||
-        deepPanel === 'env'
+        (deepPanel === 'git' && featureFlags.git) ||
+        (deepPanel === 'debug' && featureFlags.debug) ||
+        (deepPanel === 'env' && featureFlags.environment)
       ) {
+        setMountedSidePanels((prev) => (prev[deepPanel] ? prev : { ...prev, [deepPanel]: true }));
         setActiveSidePanel(deepPanel);
-        setSidebarOpen(true);
+        if (!isCompactViewport || !wantsAiPanel) {
+          setSidebarOpen(true);
+        }
+      }
+      if (wantsAiPanel) {
+        openAiPanel(isCompactViewport ? 'drawer' : null);
       }
     }
     if (location.hash === '#history' || searchParams.get('tab') === 'history') {
@@ -952,11 +1055,11 @@ export function WorkspacePage() {
           break;
         case 'toggle-sidebar':
           e.preventDefault();
-          setSidebarOpen((prev) => !prev);
+          toggleLeftPanel();
           break;
         case 'toggle-terminal':
           e.preventDefault();
-          setBottomPanelVisible((prev) => !prev);
+          setBottomPanelVisible((prev) => !prev || bottomTab !== 'terminal');
           setBottomTab('terminal');
           break;
         case 'new-file':
@@ -989,18 +1092,19 @@ export function WorkspacePage() {
           break;
         case 'panel-explorer':
           e.preventDefault();
-          setSidebarOpen(true);
-          setActiveSidePanel('explorer');
+          openLeftPanel('explorer');
           break;
         case 'panel-git':
-          e.preventDefault();
-          setSidebarOpen(true);
-          setActiveSidePanel('git');
+          if (featureFlags.git) {
+            e.preventDefault();
+            openLeftPanel('git');
+          }
           break;
         case 'panel-debug':
-          e.preventDefault();
-          setSidebarOpen(true);
-          setActiveSidePanel('debug');
+          if (featureFlags.debug) {
+            e.preventDefault();
+            openLeftPanel('debug');
+          }
           break;
         case 'panel-ai':
           if (featureFlags.aiAssistant) {
@@ -1033,9 +1137,8 @@ export function WorkspacePage() {
           e.preventDefault();
           const activeDbg = activeDebugQuery.data?.session;
           const sock = realtime.socketRef.current;
-          if (action === 'debug-continue' && !activeDbg && activeFileId && perms.canDebug) {
-            setSidebarOpen(true);
-            setActiveSidePanel('debug');
+          if (action === 'debug-continue' && !activeDbg && activeFileId && perms.canDebug && featureFlags.debug) {
+            openLeftPanel('debug');
             void debugMutations.startSession
               .mutateAsync({ fileId: activeFileId, breakpoints: activeBreakpointLines })
               .catch(() => {});
@@ -1076,12 +1179,14 @@ export function WorkspacePage() {
     handleToggleBreakpoint,
     isCompactViewport,
     openAiPanel,
+    openLeftPanel,
     perms.canDebug,
     perms.canEditCode,
     perms.canManageFiles,
     realtime.socketRef,
     saveFileNow,
     setCommandPaletteOpen,
+    toggleLeftPanel,
   ]);
 
   const treePathToNodeId = useMemo(() => {
@@ -1304,10 +1409,10 @@ export function WorkspacePage() {
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-[var(--surface-canvas)] text-[var(--text-primary)] flex flex-col">
-      {/* Minimum-width notice on narrow mobile screens */}
+      {/* Minimum-width notice on narrower screens (< 768px) */}
       <div
         inert={isCompactViewport && aiPanelOpen ? true : undefined}
-        className="sm:hidden px-3 py-2 bg-[var(--state-warning-bg)] border-b border-[var(--state-warning-border)] text-[11px] text-[#fde047] flex items-center justify-between gap-2 shrink-0"
+        className="md:hidden px-3 py-2 bg-[var(--state-warning-bg)] border-b border-[var(--state-warning-border)] text-[11px] text-[#fde047] flex items-center justify-between gap-2 shrink-0"
       >
         <span>IDE layout works best at 768px+ viewport width.</span>
         <button
@@ -1337,10 +1442,17 @@ export function WorkspacePage() {
 
           <button
             type="button"
-            onClick={() => setSidebarOpen((prev) => !prev)}
+            onClick={toggleLeftPanel}
             aria-label={sidebarOpen ? 'Hide side panel' : 'Show side panel'}
+            aria-pressed={sidebarOpen}
+            aria-expanded={sidebarOpen}
+            aria-controls="workspace-left-panel"
             title="Toggle Side Panel (⌘B / Ctrl+B)"
-            className="p-1.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] transition-mechanical cursor-pointer"
+            className={`p-1.5 rounded-md border transition-mechanical cursor-pointer ${
+              sidebarOpen
+                ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
+                : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+            }`}
           >
             {sidebarOpen ? (
               <PanelLeftClose className="w-3.5 h-3.5" strokeWidth={1.5} />
@@ -1509,6 +1621,32 @@ export function WorkspacePage() {
             <kbd className="font-mono text-[10px]">⌘K</kbd>
           </button>
 
+          <Tooltip
+            label={bottomPanelVisible ? 'Hide bottom panel (⌘J)' : 'Show bottom panel (⌘J)'}
+            side="bottom"
+          >
+            <button
+              type="button"
+              onClick={() => setBottomPanelVisible((prev) => !prev)}
+              aria-label={bottomPanelVisible ? 'Hide bottom panel' : 'Show bottom panel'}
+              aria-pressed={bottomPanelVisible}
+              aria-expanded={bottomPanelVisible}
+              aria-controls="workspace-bottom-panel"
+              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[12px] font-medium transition-mechanical cursor-pointer shrink-0 ${
+                bottomPanelVisible
+                  ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
+                  : 'bg-[var(--surface-base)] hover:bg-[var(--surface-hover)] border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {bottomPanelVisible ? (
+                <PanelBottomClose className="w-3.5 h-3.5" strokeWidth={1.5} />
+              ) : (
+                <PanelBottomOpen className="w-3.5 h-3.5" strokeWidth={1.5} />
+              )}
+              <span className="hidden xl:inline">Panel</span>
+            </button>
+          </Tooltip>
+
           {featureFlags.aiAssistant && (
             <Tooltip
               label={aiPanelOpen ? 'Close AI Assistant (⌘⇧A)' : 'Open AI Assistant (⌘⇧A)'}
@@ -1610,15 +1748,10 @@ export function WorkspacePage() {
                   type="button"
                   aria-label={item.label}
                   aria-pressed={isActive}
+                  aria-expanded={isActive}
+                  aria-controls="workspace-left-panel"
                   title={item.label}
-                  onClick={() => {
-                    if (isActive) {
-                      setSidebarOpen(false);
-                    } else {
-                      setActiveSidePanel(item.id);
-                      setSidebarOpen(true);
-                    }
-                  }}
+                  onClick={() => toggleLeftTool(item.id)}
                   className={`w-8 h-8 rounded-lg flex items-center justify-center transition-mechanical cursor-pointer ${
                     isActive
                       ? 'bg-[var(--accent-soft)] text-[#c7d2fe] border border-[var(--accent-primary)]/40'
@@ -1631,9 +1764,35 @@ export function WorkspacePage() {
             })}
         </nav>
 
-        {/* Active Side Panel */}
-        {sidebarOpen && activeSidePanel === 'explorer' && (
-          <FileExplorer
+        {/* Compact Left Panel Backdrop */}
+        {isCompactViewport && sidebarOpen && (
+          <div
+            aria-hidden="true"
+            onClick={() => setSidebarOpen(false)}
+            className="absolute inset-0 left-11 z-30 bg-black/50"
+          />
+        )}
+
+        {/* Active Side Panel (keeps visited panels mounted to preserve debug/git/env/explorer state) */}
+        <div
+          id="workspace-left-panel"
+          role={isCompactViewport && sidebarOpen ? 'dialog' : undefined}
+          aria-modal={isCompactViewport && sidebarOpen ? true : undefined}
+          aria-label="Workspace tool panel"
+          aria-hidden={!sidebarOpen}
+          className={
+            !sidebarOpen
+              ? 'hidden'
+              : isCompactViewport
+              ? 'absolute inset-y-0 left-11 z-40 max-w-[calc(100vw-3rem)] bg-[var(--surface-base)] border-r border-[var(--border-glass-strong)] shadow-[var(--shadow-elevated)] flex overflow-hidden'
+              : 'shrink-0 flex overflow-hidden'
+          }
+        >
+          <div
+            className={activeSidePanel === 'explorer' ? 'flex min-h-0 overflow-hidden' : 'hidden'}
+            aria-hidden={activeSidePanel !== 'explorer'}
+          >
+            <FileExplorer
             nodes={treeNodes}
             languages={languages}
             activeFileId={activeFileId}
@@ -1737,46 +1896,71 @@ export function WorkspacePage() {
             externalRenameTrigger={renameTrigger}
             externalDeleteTrigger={deleteTrigger}
           />
-        )}
+          </div>
 
-        {sidebarOpen && activeSidePanel === 'git' && (
-          <aside className="w-[272px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden">
-            <GitPanel projectId={projectId} permissions={perms} />
-          </aside>
-        )}
-
-        {sidebarOpen && activeSidePanel === 'debug' && (
-          <aside className="w-[272px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden">
-            <DebugPanel
-              projectId={projectId}
-              activeFile={
-                activeEditorFile
-                  ? {
-                      id: activeEditorFile.id,
-                      name: activeEditorFile.name,
-                      language: activeEditorFile.language,
-                    }
-                  : null
+          {featureFlags.git && mountedSidePanels.git && (
+            <aside
+              aria-label="Source Control panel"
+              aria-hidden={activeSidePanel !== 'git'}
+              className={
+                activeSidePanel === 'git'
+                  ? 'w-[272px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden'
+                  : 'hidden'
               }
-              breakpoints={breakpointsQuery.data?.breakpoints ?? []}
-              onToggleBreakpoint={(line) => {
-                if (activeFileId) void handleToggleBreakpoint(activeFileId, line);
-              }}
-              onUpdateBreakpoints={(next) => {
-                if (activeFileId) return handleUpdateBreakpoints(activeFileId, next);
-              }}
-              permissions={perms}
-              socket={realtime.socketRef.current}
-              socketConnected={realtime.connectionState === 'connected'}
-            />
-          </aside>
-        )}
+            >
+              <GitPanel projectId={projectId} permissions={perms} />
+            </aside>
+          )}
 
-        {sidebarOpen && activeSidePanel === 'env' && (
-          <aside className="w-[272px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden">
-            <EnvironmentPanel projectId={projectId} nodes={treeNodes} permissions={perms} />
-          </aside>
-        )}
+          {featureFlags.debug && mountedSidePanels.debug && (
+            <aside
+              aria-label="Debugger panel"
+              aria-hidden={activeSidePanel !== 'debug'}
+              className={
+                activeSidePanel === 'debug'
+                  ? 'w-[272px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden'
+                  : 'hidden'
+              }
+            >
+              <DebugPanel
+                projectId={projectId}
+                activeFile={
+                  activeEditorFile
+                    ? {
+                        id: activeEditorFile.id,
+                        name: activeEditorFile.name,
+                        language: activeEditorFile.language,
+                      }
+                    : null
+                }
+                breakpoints={breakpointsQuery.data?.breakpoints ?? []}
+                onToggleBreakpoint={(line) => {
+                  if (activeFileId) void handleToggleBreakpoint(activeFileId, line);
+                }}
+                onUpdateBreakpoints={(next) => {
+                  if (activeFileId) return handleUpdateBreakpoints(activeFileId, next);
+                }}
+                permissions={perms}
+                socket={realtime.socketRef.current}
+                socketConnected={realtime.connectionState === 'connected'}
+              />
+            </aside>
+          )}
+
+          {featureFlags.environment && mountedSidePanels.env && (
+            <aside
+              aria-label="Environment panel"
+              aria-hidden={activeSidePanel !== 'env'}
+              className={
+                activeSidePanel === 'env'
+                  ? 'w-[272px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden'
+                  : 'hidden'
+              }
+            >
+              <EnvironmentPanel projectId={projectId} nodes={treeNodes} permissions={perms} />
+            </aside>
+          )}
+        </div>
 
         {/* Editor + Bottom Execution & Xterm Panel */}
         <div className="flex-1 min-w-0 min-h-0 flex flex-col">
@@ -1828,6 +2012,7 @@ export function WorkspacePage() {
 
           <div className={bottomPanelVisible ? 'contents' : 'hidden'} aria-hidden={!bottomPanelVisible}>
             <ExecutionPanel
+              id="workspace-bottom-panel"
               projectId={projectId}
               nodes={treeNodes}
               activeFile={
@@ -1841,7 +2026,12 @@ export function WorkspacePage() {
               }
               permissions={perms}
               activeTab={bottomTab}
-              onTabChange={setBottomTab}
+              onTabChange={(nextTab) => {
+                setBottomTab(nextTab);
+                setBottomPanelVisible(true);
+              }}
+              collapsed={!bottomPanelVisible}
+              onCollapsedChange={(nextCollapsed) => setBottomPanelVisible(!nextCollapsed)}
               latestExecution={latestExecution}
               latestFallback={latestFallback}
               remoteRunner={remoteRunner}
