@@ -35,6 +35,7 @@ import { ApiClientError } from '../api/errors';
 import type { ApiExecutionFallback, ApiExecutionRecord } from '../api/types';
 import { featureFlags } from '../config/features';
 import { useActiveDebugSessionQuery, useBreakpointsQuery, useDebugMutations } from '../hooks/useDebugAndGit';
+import { useDebugSession } from '../hooks/useDebugSession';
 import { useGitRepoQuery, useGitStatusQuery } from '../hooks/useDebugAndGit';
 import { queryKeys } from '../lib/queryClient';
 import { useRunFileMutation } from '../hooks/useExecutions';
@@ -64,6 +65,7 @@ import { MonacoCodeEditor, type FileSaveState, type MonacoModelBindingContext, t
 import { ProjectErrorState } from './ProjectErrorState';
 import { Dialog, GlassButton, GlassPanel, RoleChip, Skeleton, StatusChip, Tooltip } from './ui';
 import { AiAssistantPanel } from './workspace/AiAssistantPanel';
+import { DebugConsolePanel } from './workspace/DebugConsolePanel';
 import { DebugPanel } from './workspace/DebugPanel';
 import { EnvironmentPanel } from './workspace/EnvironmentPanel';
 import { GitPanel } from './workspace/GitPanel';
@@ -98,7 +100,15 @@ export function WorkspacePage() {
   const initialDeepLinkRef = useRef({
     fileId: searchParams.get('file'),
     panel: searchParams.get('panel') || location.hash.replace('#', ''),
-    tab: searchParams.get('tab') || (location.hash === '#history' ? 'history' : ''),
+    tab:
+      searchParams.get('tab') ||
+      (location.hash === '#history'
+        ? 'history'
+        : location.hash === '#terminal'
+          ? 'terminal'
+          : location.hash === '#debug-console'
+            ? 'debug-console'
+            : ''),
     ai: searchParams.get('ai'),
   });
 
@@ -155,12 +165,15 @@ export function WorkspacePage() {
   const aiPanelHadFocusRef = useRef(false);
   const prevAiOpenRef = useRef(aiPanelOpen);
   const lastHandledDeepPanelRef = useRef<string | null>(initialDeepLinkRef.current.panel || null);
+  const lastHandledDeepTabRef = useRef<string | null>(initialDeepLinkRef.current.tab || null);
   const openAiFocusTargetRef = useRef<'drawer' | 'shortcut' | null>(
     aiPanelOpen ? 'drawer' : null
   );
   const [bottomTab, setBottomTab] = useState<WorkspaceBottomTab>(() => {
     const t = initialDeepLinkRef.current.tab;
-    return t === 'history' || t === 'terminal' ? t : 'output';
+    if (t === 'history' || t === 'terminal') return t;
+    if (t === 'debug-console' && featureFlags.debug) return 'debug-console';
+    return 'output';
   });
   const [bottomPanelVisible, setBottomPanelVisible] = useState(true);
   const [openTabIds, setOpenTabIds] = useState<string[]>([]);
@@ -559,12 +572,27 @@ export function WorkspacePage() {
         openAiPanel(isCompactViewport ? 'drawer' : null);
       }
     }
-    if (location.hash === '#history' || searchParams.get('tab') === 'history') {
-      setBottomPanelVisible(true);
-      setBottomTab('history');
-    } else if (location.hash === '#terminal' || searchParams.get('tab') === 'terminal') {
-      setBottomPanelVisible(true);
-      setBottomTab('terminal');
+    const deepTab =
+      searchParams.get('tab') ||
+      (location.hash === '#history'
+        ? 'history'
+        : location.hash === '#terminal'
+          ? 'terminal'
+          : location.hash === '#debug-console'
+            ? 'debug-console'
+            : '');
+    if (deepTab !== lastHandledDeepTabRef.current) {
+      lastHandledDeepTabRef.current = deepTab || null;
+      if (deepTab === 'history') {
+        setBottomPanelVisible(true);
+        setBottomTab('history');
+      } else if (deepTab === 'terminal') {
+        setBottomPanelVisible(true);
+        setBottomTab('terminal');
+      } else if (deepTab === 'debug-console' && featureFlags.debug) {
+        setBottomPanelVisible(true);
+        setBottomTab('debug-console');
+      }
     }
   }, [isCompactViewport, location.hash, openAiPanel, searchParams, treeNodes]);
 
@@ -734,6 +762,28 @@ export function WorkspacePage() {
       [file.id]: file.content,
     }));
   }, [activeFileDetailQuery.data?.file, realtime.yjsManager]);
+
+  const activeDebugFileMeta = useMemo(() => {
+    if (!activeFileId) return null;
+    const node = treeNodes.find((n) => n.id === activeFileId && n.type === 'file');
+    if (!node) return null;
+    return {
+      id: node.id,
+      name: node.name,
+      language: node.language ?? 'text',
+    };
+  }, [activeFileId, treeNodes]);
+
+  const debugSession = useDebugSession({
+    projectId,
+    activeFile: activeDebugFileMeta,
+    breakpoints: breakpointsQuery.data?.breakpoints ?? [],
+    permissions: perms,
+    socket: realtime.socketRef.current,
+    socketConnected: realtime.connectionState === 'connected',
+    connectionState: realtime.connectionState,
+    enabled: Boolean(projectQuery.data) && !accessRevoked && featureFlags.debug,
+  });
 
   const yjsManagedFileIds = useMemo(() => {
     const set = new Set<string>(yjsManagedDocIds);
@@ -1123,6 +1173,13 @@ export function WorkspacePage() {
           e.preventDefault();
           setBottomPanelVisible((prev) => !prev || bottomTab !== 'history');
           setBottomTab('history');
+          break;
+        case 'toggle-debug-console':
+          if (featureFlags.debug) {
+            e.preventDefault();
+            setBottomPanelVisible((prev) => !prev || bottomTab !== 'debug-console');
+            setBottomTab('debug-console');
+          }
           break;
         case 'debug-toggle-breakpoint': {
           e.preventDefault();
@@ -1946,6 +2003,8 @@ export function WorkspacePage() {
                 permissions={perms}
                 socket={realtime.socketRef.current}
                 socketConnected={realtime.connectionState === 'connected'}
+                connectionState={realtime.connectionState}
+                debugSession={debugSession}
               />
             </aside>
           )}
@@ -1993,8 +2052,8 @@ export function WorkspacePage() {
             onGutterMouseDown={(fileId, line) => void handleToggleBreakpoint(fileId, line)}
             breakpoints={activeBreakpointLines}
             activeDebugLine={
-              activeDebugQuery.data?.session?.fileId === activeFileId
-                ? activeDebugQuery.data.session.currentLine
+              debugSession.session?.fileId === activeFileId
+                ? (debugSession.displayedLine ?? debugSession.session?.currentLine ?? null)
                 : null
             }
             yjsManagedFileIds={yjsManagedFileIds}
@@ -2042,6 +2101,21 @@ export function WorkspacePage() {
               stdin={stdin}
               onStdinChange={setStdin}
               onOpenFile={openFile}
+              showDebugConsole={featureFlags.debug}
+              debugActive={Boolean(
+                debugSession.session &&
+                  debugSession.consolePhase !== 'ended' &&
+                  debugSession.consolePhase !== 'no-session'
+              )}
+              debugConsoleSlot={
+                <DebugConsolePanel
+                  debugSession={debugSession}
+                  permissions={perms}
+                  activeFileName={activeEditorFile?.name ?? null}
+                  onOpenDebugPanel={() => openLeftPanel('debug')}
+                  featureEnabled={featureFlags.debug}
+                />
+              }
               terminalSlot={
                 <XtermTerminalPanel
                   projectId={projectId}

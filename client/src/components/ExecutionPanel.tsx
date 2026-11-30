@@ -1,6 +1,7 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import {
   AlertCircle,
+  Bug,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -21,7 +22,7 @@ import { getLanguageMeta } from '../utils/fileTree';
 import type { FileNode, SupportedLanguage } from '../types/devsync';
 import { Dialog, EmptyState, GlassButton, Skeleton, StatusChip, type StatusTone } from './ui';
 
-export type WorkspaceBottomTab = 'output' | 'history' | 'terminal';
+export type WorkspaceBottomTab = 'output' | 'debug-console' | 'history' | 'terminal';
 
 interface ExecutionPanelProps {
   id?: string;
@@ -40,6 +41,9 @@ interface ExecutionPanelProps {
   stdin: string;
   onStdinChange: (value: string) => void;
   onOpenFile: (fileId: string) => void;
+  debugConsoleSlot?: ReactNode;
+  showDebugConsole?: boolean;
+  debugActive?: boolean;
   terminalSlot?: ReactNode;
 }
 
@@ -97,10 +101,14 @@ export function ExecutionPanel({
   stdin,
   onStdinChange,
   onOpenFile,
+  debugConsoleSlot,
+  showDebugConsole = true,
+  debugActive = false,
   terminalSlot,
 }: ExecutionPanelProps) {
   const [height, setHeight] = useState(248);
   const [internalCollapsed, setInternalCollapsed] = useState(false);
+  const tabRefs = useRef<Partial<Record<WorkspaceBottomTab, HTMLButtonElement | null>>>({});
   const collapsed = controlledCollapsed ?? internalCollapsed;
   const setCollapsed = (next: boolean | ((prev: boolean) => boolean)) => {
     const resolved = typeof next === 'function' ? next(collapsed) : next;
@@ -158,10 +166,48 @@ export function ExecutionPanel({
   const totalExecutions = historyQuery.data?.total ?? 0;
   const selectedDetail = detailQuery.data?.execution ?? null;
 
+  const visibleTabs = useMemo<WorkspaceBottomTab[]>(
+    () =>
+      showDebugConsole
+        ? ['output', 'debug-console', 'history', 'terminal']
+        : ['output', 'history', 'terminal'],
+    [showDebugConsole]
+  );
+
+  const handleTabListKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (
+      e.key !== 'ArrowRight' &&
+      e.key !== 'ArrowLeft' &&
+      e.key !== 'Home' &&
+      e.key !== 'End'
+    ) {
+      return;
+    }
+    const currentIdx = visibleTabs.indexOf(activeTab);
+    if (currentIdx === -1) return;
+
+    let nextIdx = currentIdx;
+    if (e.key === 'ArrowRight') {
+      nextIdx = (currentIdx + 1) % visibleTabs.length;
+    } else if (e.key === 'ArrowLeft') {
+      nextIdx = (currentIdx - 1 + visibleTabs.length) % visibleTabs.length;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = visibleTabs.length - 1;
+    }
+    const nextTab = visibleTabs[nextIdx];
+    if (!nextTab) return;
+    e.preventDefault();
+    onTabChange(nextTab);
+    setCollapsed(false);
+    tabRefs.current[nextTab]?.focus();
+  };
+
   return (
     <section
       id={id}
-      aria-label="Execution, history, and terminal panel"
+      aria-label="Execution, debug console, history, and terminal panel"
       className="shrink-0 bg-[var(--surface-canvas)] border-t border-[var(--border-hairline)] flex flex-col"
       style={{ height: collapsed ? '38px' : `${height}px` }}
     >
@@ -176,17 +222,27 @@ export function ExecutionPanel({
       )}
 
       {/* Panel Tabs Header */}
-      <div className="h-9 px-3 border-b border-[var(--border-hairline)] bg-[var(--surface-base)] flex items-center justify-between shrink-0">
-        <div role="tablist" aria-label="Bottom panel views" className="flex items-center gap-1">
+      <div className="h-9 px-3 border-b border-[var(--border-hairline)] bg-[var(--surface-base)] flex items-center justify-between gap-2 shrink-0">
+        <div
+          role="tablist"
+          aria-label="Bottom panel views"
+          onKeyDown={handleTabListKeyDown}
+          className="flex items-center gap-1 min-w-0 overflow-x-auto"
+        >
           <button
+            ref={(el) => {
+              tabRefs.current.output = el;
+            }}
+            id="bottom-tab-output"
             type="button"
             role="tab"
             aria-selected={!collapsed && activeTab === 'output'}
+            aria-controls="bottom-tabpanel-output"
             onClick={() => {
               onTabChange('output');
               setCollapsed(false);
             }}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-mechanical cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-mechanical cursor-pointer shrink-0 whitespace-nowrap ${
               !collapsed && activeTab === 'output'
                 ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -196,15 +252,51 @@ export function ExecutionPanel({
             <span>Output</span>
           </button>
 
+          {showDebugConsole && (
+            <button
+              ref={(el) => {
+                tabRefs.current['debug-console'] = el;
+              }}
+              id="bottom-tab-debug-console"
+              type="button"
+              role="tab"
+              aria-selected={!collapsed && activeTab === 'debug-console'}
+              aria-controls="bottom-tabpanel-debug-console"
+              onClick={() => {
+                onTabChange('debug-console');
+                setCollapsed(false);
+              }}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-mechanical cursor-pointer shrink-0 whitespace-nowrap ${
+                !collapsed && activeTab === 'debug-console'
+                  ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Bug className="w-3.5 h-3.5" strokeWidth={1.5} />
+              <span>Debug Console</span>
+              {debugActive && (
+                <span
+                  aria-hidden="true"
+                  className="w-1.5 h-1.5 rounded-full bg-[#22C55E]"
+                />
+              )}
+            </button>
+          )}
+
           <button
+            ref={(el) => {
+              tabRefs.current.history = el;
+            }}
+            id="bottom-tab-history"
             type="button"
             role="tab"
             aria-selected={!collapsed && activeTab === 'history'}
+            aria-controls="bottom-tabpanel-history"
             onClick={() => {
               onTabChange('history');
               setCollapsed(false);
             }}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-mechanical cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-mechanical cursor-pointer shrink-0 whitespace-nowrap ${
               !collapsed && activeTab === 'history'
                 ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -218,14 +310,19 @@ export function ExecutionPanel({
           </button>
 
           <button
+            ref={(el) => {
+              tabRefs.current.terminal = el;
+            }}
+            id="bottom-tab-terminal"
             type="button"
             role="tab"
             aria-selected={!collapsed && activeTab === 'terminal'}
+            aria-controls="bottom-tabpanel-terminal"
             onClick={() => {
               onTabChange('terminal');
               setCollapsed(false);
             }}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-mechanical cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-mechanical cursor-pointer shrink-0 whitespace-nowrap ${
               !collapsed && activeTab === 'terminal'
                 ? 'bg-[var(--surface-hover)] text-[var(--text-primary)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
@@ -242,7 +339,7 @@ export function ExecutionPanel({
           aria-label={collapsed ? 'Expand bottom panel' : 'Collapse bottom panel'}
           aria-expanded={!collapsed}
           aria-pressed={!collapsed}
-          className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-mechanical cursor-pointer"
+          className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-mechanical cursor-pointer shrink-0"
         >
           {collapsed ? (
             <ChevronUp className="w-4 h-4" strokeWidth={1.5} />
@@ -255,7 +352,12 @@ export function ExecutionPanel({
       <div className={collapsed ? 'hidden' : 'flex-1 min-h-0 overflow-hidden flex flex-col'}>
         {/* Output Tab */}
         {activeTab === 'output' && (
-            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
+            <div
+              id="bottom-tabpanel-output"
+              role="tabpanel"
+              aria-labelledby="bottom-tab-output"
+              className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 overflow-hidden"
+            >
               {/* Stdin Input */}
               <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-[var(--border-hairline)] p-3 flex flex-col bg-[#08080C]">
                 <label
@@ -387,9 +489,33 @@ export function ExecutionPanel({
             </div>
           )}
 
+          {/* Debug Console Tab */}
+          {showDebugConsole && activeTab === 'debug-console' && (
+            <div
+              id="bottom-tabpanel-debug-console"
+              role="tabpanel"
+              aria-labelledby="bottom-tab-debug-console"
+              className="flex-1 min-h-0 flex flex-col overflow-hidden"
+            >
+              {debugConsoleSlot ?? (
+                <div className="flex-1 flex items-center justify-center p-6 text-center">
+                  <EmptyState
+                    title="Debug Console"
+                    description="Start a debug session to view runtime events, logs, and evaluate expressions."
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Execution History Tab */}
           {activeTab === 'history' && (
-            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <div
+              id="bottom-tabpanel-history"
+              role="tabpanel"
+              aria-labelledby="bottom-tab-history"
+              className="flex-1 min-h-0 flex flex-col overflow-hidden"
+            >
               {/* Filter Bar */}
               <div className="px-4 py-2 border-b border-[var(--border-hairline)] bg-[#08080C] flex flex-wrap items-center justify-between gap-2 shrink-0">
                 <div className="flex flex-wrap items-center gap-2 text-[12px]">
@@ -570,6 +696,9 @@ export function ExecutionPanel({
 
           {/* Terminal Tab (kept mounted while panel is hidden or collapsed to preserve terminal session) */}
           <div
+            id="bottom-tabpanel-terminal"
+            role="tabpanel"
+            aria-labelledby="bottom-tab-terminal"
             className={activeTab === 'terminal' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}
             aria-hidden={activeTab !== 'terminal'}
           >

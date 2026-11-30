@@ -78,6 +78,13 @@ test('workspace shortcuts resolve cleanly across macOS, Windows, and Linux witho
     );
     assert.equal(
       matchWorkspaceShortcut(
+        { key: 'Y', metaKey: primaryMeta, ctrlKey: primaryCtrl, altKey: false, shiftKey: true },
+        platform
+      ),
+      'toggle-debug-console'
+    );
+    assert.equal(
+      matchWorkspaceShortcut(
         { key: 'F5', metaKey: false, ctrlKey: false, altKey: false, shiftKey: false },
         platform
       ),

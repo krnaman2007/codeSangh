@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -15,16 +15,10 @@ import {
   Users,
 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
-import type {
-  DebugBreakpoint,
-  DebugParticipant,
-  DebugScopeInfo,
-  DebugStackFrame,
-} from '../../api/debug.api';
-import { ApiClientError } from '../../api/errors';
-import { useActiveDebugSessionQuery, useDebugMutations } from '../../hooks/useDebugAndGit';
+import type { DebugBreakpoint } from '../../api/debug.api';
+import { useDebugSession, type UseDebugSessionResult } from '../../hooks/useDebugSession';
 import type { WorkspaceCapabilities } from '../../hooks/usePermissions';
-import { useUiStore } from '../../state/uiStore';
+import type { RealtimeConnectionState } from '../../realtime/socketClient';
 import { EmptyState, GlassButton, StatusChip, Tooltip } from '../ui';
 
 interface DebugPanelProps {
@@ -37,6 +31,8 @@ interface DebugPanelProps {
   permissions: WorkspaceCapabilities;
   socket: Socket | null;
   socketConnected: boolean;
+  connectionState?: RealtimeConnectionState;
+  debugSession?: UseDebugSessionResult;
 }
 
 export function DebugPanel({
@@ -49,337 +45,67 @@ export function DebugPanel({
   permissions,
   socket,
   socketConnected,
+  connectionState,
+  debugSession: externalDebugSession,
 }: DebugPanelProps) {
-  const { pushToast } = useUiStore();
-  const activeQuery = useActiveDebugSessionQuery(projectId);
-  const { startSession, stopSession } = useDebugMutations(projectId);
+  const internalDebugSession = useDebugSession({
+    projectId,
+    activeFile,
+    breakpoints,
+    permissions,
+    socket: externalDebugSession ? null : socket,
+    socketConnected: externalDebugSession ? false : socketConnected,
+    connectionState,
+    enabled: !externalDebugSession,
+  });
+  const dbg = externalDebugSession ?? internalDebugSession;
 
   const [newWatch, setNewWatch] = useState('');
   const [consoleInput, setConsoleInput] = useState('');
-  const [unavailableError, setUnavailableError] = useState<string | null>(null);
-  const [joinedSessionId, setJoinedSessionId] = useState<string | null>(null);
-  const [participants, setParticipants] = useState<DebugParticipant[]>([]);
-  const [liveVariables, setLiveVariables] = useState<Record<string, unknown>>({});
-  const [liveScopes, setLiveScopes] = useState<DebugScopeInfo[]>([]);
-  const [liveStack, setLiveStack] = useState<DebugStackFrame[]>([]);
-  const [liveLine, setLiveLine] = useState<number | null>(null);
-  const [liveStatus, setLiveStatus] = useState<string | null>(null);
-  const [watchExprs, setWatchExprs] = useState<string[]>([]);
-  const [watchResults, setWatchResults] = useState<Record<string, string>>({});
-  const [staleCode, setStaleCode] = useState(false);
   const [editingBpLine, setEditingBpLine] = useState<number | null>(null);
   const [bpConditionDraft, setBpConditionDraft] = useState('');
   const [bpLogDraft, setBpLogDraft] = useState('');
-  const [consoleLog, setConsoleLog] = useState<string[]>([
-    'Debug console ready. Click a line gutter in the editor to manage persisted breakpoints.',
-  ]);
 
-  const normalizedBreakpoints = useMemo<DebugBreakpoint[]>(
-    () =>
-      breakpoints.map((b) =>
-        typeof b === 'number'
-          ? { line: b, condition: null, logMessage: null, enabled: true, verified: true }
-          : {
-              line: b.line,
-              condition: b.condition ?? null,
-              logMessage: b.logMessage ?? null,
-              enabled: b.enabled !== false,
-              verified: b.verified ?? true,
-            }
-      ),
-    [breakpoints]
-  );
+  const {
+    session,
+    needsJoin,
+    participants,
+    normalizedBreakpoints,
+    displayedStatus,
+    displayedLine,
+    displayedStack,
+    displayedVariables,
+    liveScopes,
+    watchExprs,
+    watchResults,
+    staleCode,
+    effectiveError,
+    consoleEntries,
+    canEvaluate,
+    startPending,
+    stopPending,
+    joinDebugSession,
+    handleStart,
+    handleStop,
+    handleDapCommand,
+    handleAddWatch,
+    handleRemoveWatch,
+    evaluateExpression,
+    clearConsole,
+  } = dbg;
 
-  const session = activeQuery.data?.session ?? null;
-
-  // Hydrate state from fetched active session snapshot
-  useEffect(() => {
-    if (!session) {
-      setJoinedSessionId(null);
-      setParticipants([]);
-      setLiveVariables({});
-      setLiveScopes([]);
-      setLiveStack([]);
-      setLiveLine(null);
-      setLiveStatus(null);
-      setStaleCode(false);
-      return;
-    }
-    setLiveVariables(session.variables ?? {});
-    setLiveScopes(session.scopes ?? []);
-    setLiveStack(session.callStack ?? []);
-    setLiveLine(session.currentLine ?? null);
-    setLiveStatus(session.status);
-    setStaleCode(Boolean(session.staleCode));
-    if (session.watchExpressions) setWatchExprs(session.watchExpressions);
-    if (session.watchResults) setWatchResults(session.watchResults);
-  }, [session?.id]);
-
-  // Real-time DAP socket event subscriptions
-  useEffect(() => {
-    if (!socket || !socketConnected) return;
-
-    const handleParticipants = (payload: { sessionId?: string; users?: DebugParticipant[] }) => {
-      if (payload?.sessionId && session?.id && payload.sessionId !== session.id) return;
-      if (Array.isArray(payload?.users)) {
-        setParticipants(payload.users);
-      }
-    };
-
-    const handleDebugEvent = (payload: {
-      sessionId?: string;
-      event?: string;
-      body?: Record<string, unknown>;
-      by?: string | null;
-    }) => {
-      if (!payload?.event) return;
-      const body = payload.body || {};
-
-      if (payload.event === 'stopped') {
-        setLiveStatus('paused');
-        if (typeof body.line === 'number') setLiveLine(body.line);
-        if (Array.isArray(body.callStack)) setLiveStack(body.callStack as DebugStackFrame[]);
-        if (Array.isArray(body.scopes)) setLiveScopes(body.scopes as DebugScopeInfo[]);
-        if (body.variables && typeof body.variables === 'object') {
-          setLiveVariables(body.variables as Record<string, unknown>);
-        }
-        if (body.watchResults && typeof body.watchResults === 'object') {
-          setWatchResults(body.watchResults as Record<string, string>);
-        }
-        const actor = payload.by ? ` — stepped by ${payload.by}` : '';
-        setConsoleLog((prev) => [
-          ...prev,
-          `[Paused] ${String(body.reason || 'breakpoint')} at line ${String(body.line ?? '?')}${actor}`,
-        ]);
-      } else if (payload.event === 'continued') {
-        setLiveStatus('running');
-        const actor = payload.by ? ` by ${payload.by}` : '';
-        setConsoleLog((prev) => [...prev, `[Running] Continued${actor}`]);
-      } else if (payload.event === 'output') {
-        const text = String(body.output || '').trimEnd();
-        if (text) {
-          setConsoleLog((prev) => [...prev.slice(-199), text]);
-        }
-      } else if (payload.event === 'stale') {
-        setStaleCode(true);
-        setConsoleLog((prev) => [
-          ...prev,
-          '[Warning] Code changed since session started — Restart to debug updated code.',
-        ]);
-      } else if (payload.event === 'restarted') {
-        setStaleCode(false);
-        setLiveStatus('running');
-        const actor = payload.by ? ` by ${payload.by}` : '';
-        setConsoleLog((prev) => [...prev, `[Restarted] Session restarted${actor}`]);
-      } else if (payload.event === 'watch-updated') {
-        if (Array.isArray(body.watchExpressions)) {
-          setWatchExprs(body.watchExpressions as string[]);
-        }
-        if (body.watchResults && typeof body.watchResults === 'object') {
-          setWatchResults(body.watchResults as Record<string, string>);
-        }
-      }
-    };
-
-    const handleEnded = (payload: { reason?: string; exitCode?: number }) => {
-      setJoinedSessionId(null);
-      setLiveStatus('ended');
-      setConsoleLog((prev) => [
-        ...prev,
-        `[Session Ended] ${payload?.reason || 'stopped'}${
-          payload?.exitCode !== undefined ? ` (exit code ${payload.exitCode})` : ''
-        }`,
-      ]);
-      void activeQuery.refetch();
-    };
-
-    socket.on('debug:participants', handleParticipants);
-    socket.on('debug:event', handleDebugEvent);
-    socket.on('debug:ended', handleEnded);
-
-    return () => {
-      socket.off('debug:participants', handleParticipants);
-      socket.off('debug:event', handleDebugEvent);
-      socket.off('debug:ended', handleEnded);
-    };
-  }, [socket, socketConnected, session?.id, activeQuery]);
-
-  const joinDebugSession = (targetSessionId: string) => {
-    if (!socket || !socketConnected) {
-      const msg = 'Realtime debug socket is disconnected.';
-      setUnavailableError(msg);
-      pushToast('Debug unavailable', 'error', msg);
-      return;
-    }
-
-    setUnavailableError(null);
-    socket.emit(
-      'debug:join',
-      { sessionId: targetSessionId },
-      (ack?: {
-        ok: boolean;
-        code?: string;
-        message?: string;
-        participants?: DebugParticipant[];
-        state?: {
-          status?: string;
-          currentLine?: number | null;
-          variables?: Record<string, unknown>;
-          scopes?: DebugScopeInfo[];
-          callStack?: DebugStackFrame[];
-          watchExpressions?: string[];
-          watchResults?: Record<string, string>;
-          outputTail?: string;
-          staleCode?: boolean;
-        };
-      }) => {
-        if (!ack?.ok) {
-          const msg = ack?.message || 'Could not join debug session.';
-          setUnavailableError(msg);
-          pushToast('Debug join failed', 'error', msg);
-          return;
-        }
-
-        setJoinedSessionId(targetSessionId);
-        if (ack.participants) setParticipants(ack.participants);
-        if (ack.state) {
-          if (ack.state.status) setLiveStatus(ack.state.status);
-          if (ack.state.currentLine !== undefined) setLiveLine(ack.state.currentLine);
-          if (ack.state.variables) setLiveVariables(ack.state.variables);
-          if (ack.state.scopes) setLiveScopes(ack.state.scopes);
-          if (ack.state.callStack) setLiveStack(ack.state.callStack);
-          if (ack.state.watchExpressions) setWatchExprs(ack.state.watchExpressions);
-          if (ack.state.watchResults) setWatchResults(ack.state.watchResults);
-          if (ack.state.staleCode !== undefined) setStaleCode(Boolean(ack.state.staleCode));
-          if (ack.state.outputTail) {
-            setConsoleLog((prev) => [
-              ...prev,
-              ...ack.state!.outputTail!.split(/\r?\n/).filter(Boolean),
-            ]);
-          }
-        }
-      }
-    );
-  };
-
-  const handleStart = async () => {
-    if (!permissions.canDebug || !activeFile) return;
-    setUnavailableError(null);
-    try {
-      const res = await startSession.mutateAsync({
-        fileId: activeFile.id,
-        breakpoints: normalizedBreakpoints,
-      });
-      setConsoleLog((prev) => [
-        ...prev,
-        `[Session Started] ${activeFile.name} (${res.session.debugAdapter})`,
-      ]);
-      if (socket?.connected) {
-        joinDebugSession(res.session.id);
-      }
-      pushToast('Debug session started', 'success', `Adapter: ${res.session.debugAdapter}`);
-    } catch (err) {
-      if (err instanceof ApiClientError && err.code === 'DEBUG_SESSION_ACTIVE') {
-        const runningId = (err.details?.[0] as { activeSessionId?: string } | undefined)?.activeSessionId;
-        if (runningId && socket?.connected) {
-          joinDebugSession(runningId);
-          return;
-        }
-      }
-      const msg = err instanceof ApiClientError ? err.userMessage : 'Could not start debug session.';
-      setUnavailableError(msg);
-      pushToast('Debug unavailable', 'error', msg);
-    }
-  };
-
-  const handleStop = async () => {
-    if (!session || !permissions.canDebug) return;
-    try {
-      await stopSession.mutateAsync(session.id);
-      setJoinedSessionId(null);
-      setConsoleLog((prev) => [...prev, '[Session Stopped]']);
-      pushToast('Debug session stopped', 'info');
-    } catch (err) {
-      const msg = err instanceof ApiClientError ? err.userMessage : 'Could not stop debug session.';
-      pushToast('Stop failed', 'error', msg);
-    }
-  };
-
-  const handleDapCommand = (
-    label: string,
-    command: 'continue' | 'next' | 'stepIn' | 'stepOut' | 'pause' | 'restart' | 'evaluate',
-    commandArgs?: Record<string, unknown>,
-    onResult?: (res: unknown) => void
-  ) => {
-    if (!session || !permissions.canDebug) return;
-    if (!socket || !socketConnected) {
-      const msg = 'Realtime debug socket is disconnected.';
-      setUnavailableError(msg);
-      pushToast('Debug unavailable', 'error', msg);
-      return;
-    }
-
-    socket.emit(
-      'debug:request',
-      { sessionId: session.id, command, arguments: commandArgs },
-      (ack?: { ok: boolean; code?: string; message?: string; result?: unknown }) => {
-        if (!ack?.ok) {
-          const msg = ack?.message || 'DAP runtime unavailable.';
-          setUnavailableError(msg);
-          setConsoleLog((prev) => [...prev, `[${label} unavailable] ${msg}`]);
-          pushToast('DAP step unavailable', 'error', msg);
-          return;
-        }
-        onResult?.(ack.result);
-      }
-    );
-  };
-
-  const handleAddWatch = () => {
+  const onSubmitWatch = () => {
     const expr = newWatch.trim();
     if (!expr || !permissions.canDebug) return;
     setNewWatch('');
-
-    if (session && socketConnected) {
-      handleDapCommand('Watch', 'evaluate', {
-        expression: expr,
-        context: 'watch',
-        watchAction: 'add',
-      });
-    } else if (!watchExprs.includes(expr)) {
-      setWatchExprs((prev) => [...prev, expr]);
-    }
-  };
-
-  const handleRemoveWatch = (expr: string) => {
-    if (session && socketConnected && permissions.canDebug) {
-      handleDapCommand('Remove Watch', 'evaluate', {
-        expression: expr,
-        watchAction: 'remove',
-      });
-    } else {
-      setWatchExprs((prev) => prev.filter((x) => x !== expr));
-    }
+    handleAddWatch(expr);
   };
 
   const handleEvaluateConsole = (e: FormEvent) => {
     e.preventDefault();
-    const expr = consoleInput.trim();
-    if (!expr || !session || !permissions.canDebug) return;
-    setConsoleInput('');
-    setConsoleLog((prev) => [...prev, `> ${expr}`]);
-    handleDapCommand(
-      'Evaluate',
-      'evaluate',
-      { expression: expr, context: 'repl' },
-      (res) => {
-        const resultText =
-          typeof res === 'object' && res !== null && 'result' in res
-            ? String((res as { result: unknown }).result)
-            : String(res ?? '');
-        setConsoleLog((prev) => [...prev, resultText]);
-      }
-    );
+    if (evaluateExpression(consoleInput)) {
+      setConsoleInput('');
+    }
   };
 
   const saveBreakpointVariant = async (line: number) => {
@@ -404,13 +130,6 @@ export function DebugPanel({
     );
     await onUpdateBreakpoints(next);
   };
-
-  const displayedStatus = liveStatus || session?.status;
-  const displayedLine = liveLine ?? session?.currentLine;
-  const displayedStack = liveStack.length > 0 ? liveStack : session?.callStack ?? [];
-  const displayedVariables =
-    Object.keys(liveVariables).length > 0 ? liveVariables : session?.variables ?? {};
-  const needsJoin = Boolean(session && joinedSessionId !== session.id && socketConnected);
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--surface-base)]">
@@ -454,7 +173,7 @@ export function DebugPanel({
                 size="sm"
                 variant="primary"
                 disabled={!activeFile}
-                loading={startSession.isPending}
+                loading={startPending}
                 onClick={() => void handleStart()}
               >
                 <Play className="w-3 h-3" />
@@ -520,7 +239,7 @@ export function DebugPanel({
               <GlassButton
                 size="sm"
                 variant="danger"
-                loading={stopSession.isPending}
+                loading={stopPending}
                 onClick={() => void handleStop()}
               >
                 <Square className="w-3 h-3" />
@@ -532,7 +251,7 @@ export function DebugPanel({
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 space-y-4 text-[12px]">
-        {unavailableError && (
+        {effectiveError && (
           <div
             role="alert"
             className="rounded-lg bg-[var(--state-danger-bg)] border border-[var(--state-danger-border)] p-2.5 text-[11px] text-[#fca5a5] flex items-start gap-2"
@@ -540,7 +259,7 @@ export function DebugPanel({
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
             <div>
               <p className="font-semibold">Debugger runtime unavailable</p>
-              <p className="text-[var(--text-primary)] mt-0.5">{unavailableError}</p>
+              <p className="text-[var(--text-primary)] mt-0.5">{effectiveError}</p>
             </div>
           </div>
         )}
@@ -629,7 +348,7 @@ export function DebugPanel({
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault();
-                    handleAddWatch();
+                    onSubmitWatch();
                   }
                 }}
                 placeholder="Evaluate & watch expression…"
@@ -637,7 +356,7 @@ export function DebugPanel({
               />
               <button
                 type="button"
-                onClick={handleAddWatch}
+                onClick={onSubmitWatch}
                 aria-label="Add watch expression"
                 className="px-2 rounded bg-[var(--surface-hover)] text-[var(--text-primary)] cursor-pointer"
               >
@@ -815,26 +534,55 @@ export function DebugPanel({
           )}
         </section>
 
-        {/* Debug Console & REPL Evaluate */}
+        {/* Debug Console & REPL Evaluate (shared with bottom Debug Console tab) */}
         <section>
-          <h3 className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)] mb-1.5">
-            Debug Console
-          </h3>
-          <div className="rounded-lg bg-[#050507] border border-[var(--border-hairline)] p-2.5 font-mono text-[11px] text-[var(--text-secondary)] space-y-1 max-h-32 overflow-y-auto">
-            {consoleLog.map((line, i) => (
-              <div key={i} className="whitespace-pre-wrap break-all">
-                {line}
-              </div>
-            ))}
+          <div className="flex items-center justify-between mb-1.5">
+            <h3 className="text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+              Debug Console
+            </h3>
+            {consoleEntries.length > 0 && (
+              <button
+                type="button"
+                onClick={clearConsole}
+                aria-label="Clear debug panel console"
+                className="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                Clear
+              </button>
+            )}
           </div>
-          {session && permissions.canDebug && (
+          <div className="rounded-lg bg-[#050507] border border-[var(--border-hairline)] p-2.5 font-mono text-[11px] text-[var(--text-secondary)] space-y-1 max-h-32 overflow-y-auto">
+            {consoleEntries.length === 0 ? (
+              <p className="text-[var(--text-muted)]">Console cleared.</p>
+            ) : (
+              consoleEntries.map((entry) => (
+                <div
+                  key={entry.id}
+                  className={`whitespace-pre-wrap break-all ${
+                    entry.kind === 'error' || entry.kind === 'stderr'
+                      ? 'text-[#fca5a5]'
+                      : entry.kind === 'warning'
+                        ? 'text-[#fde047]'
+                        : entry.kind === 'input'
+                          ? 'text-[#93c5fd]'
+                          : entry.kind === 'result'
+                            ? 'text-[#86efac]'
+                            : ''
+                  }`}
+                >
+                  {entry.text}
+                </div>
+              ))
+            )}
+          </div>
+          {canEvaluate && (
             <form onSubmit={handleEvaluateConsole} className="mt-1.5 flex gap-1.5">
               <input
                 type="text"
                 value={consoleInput}
                 onChange={(e) => setConsoleInput(e.target.value)}
                 placeholder="Evaluate expression in frame…"
-                aria-label="Evaluate debug expression"
+                aria-label="Evaluate debug expression in sidebar"
                 className="flex-1 rounded bg-[#08080C] border border-[var(--border-hairline)] px-2 py-1 text-[11px] font-mono text-[var(--text-primary)]"
               />
               <GlassButton type="submit" size="sm" variant="ghost">

@@ -5,6 +5,7 @@ export type ShortcutAction =
   | 'save-file'
   | 'toggle-sidebar'
   | 'toggle-terminal'
+  | 'toggle-debug-console'
   | 'toggle-history'
   | 'panel-explorer'
   | 'panel-git'
@@ -87,6 +88,11 @@ export const WORKSPACE_SHORTCUTS: ShortcutBinding[] = [
     action: 'toggle-history',
     label: 'Toggle Execution History',
     keyDisplay: { mac: '⌘⇧H', windows: 'Ctrl+Shift+H', linux: 'Ctrl+Shift+H' },
+  },
+  {
+    action: 'toggle-debug-console',
+    label: 'Toggle Debug Console',
+    keyDisplay: { mac: '⌘⇧Y', windows: 'Ctrl+Shift+Y', linux: 'Ctrl+Shift+Y' },
   },
   {
     action: 'panel-explorer',
@@ -199,6 +205,7 @@ export function matchWorkspaceShortcut(
     if (key === 'd') return 'panel-debug';
     if (key === 'a') return 'panel-ai';
     if (key === 'h') return 'toggle-history';
+    if (key === 'y') return 'toggle-debug-console';
   }
 
   if (!e.metaKey && !e.ctrlKey && !e.altKey) {
