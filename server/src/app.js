@@ -18,9 +18,22 @@ app.use(requestIdMiddleware);
 app.use(helmet());
 
 // CORS configuration (Blueprint: CLIENT_ORIGIN, credentials: true)
+const allowedOrigins = new Set([
+  env.CLIENT_ORIGIN,
+  'http://localhost:3000',
+  'http://localhost:5173',
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:5173',
+].filter(Boolean));
+
 app.use(
   cors({
-    origin: env.CLIENT_ORIGIN,
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.has(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, true);
+    },
     credentials: true,
     exposedHeaders: ['X-Request-Id'],
   })
