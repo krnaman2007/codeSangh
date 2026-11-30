@@ -13,17 +13,14 @@ import {
   Bug,
   Check,
   Container,
-  Eye,
   FolderTree,
   GitBranch,
   Loader2,
-  Lock,
   LogOut,
   PanelBottomClose,
   PanelBottomOpen,
   PanelLeftClose,
   PanelLeftOpen,
-  Pause,
   Pencil,
   Play,
   RefreshCw,
@@ -71,6 +68,7 @@ import { Dialog, GlassButton, GlassPanel, RoleChip, Skeleton, StatusChip, Toolti
 import { AiAssistantPanel } from './workspace/AiAssistantPanel';
 import { DebugConsolePanel } from './workspace/DebugConsolePanel';
 import { DebugPanel } from './workspace/DebugPanel';
+import { DebugStartChoiceDialog, TopBarDebugButton } from './workspace/TopBarDebugControl';
 import { EnvironmentPanel } from './workspace/EnvironmentPanel';
 import { GitPanel } from './workspace/GitPanel';
 import { VoiceControl } from './workspace/VoiceControl';
@@ -1829,43 +1827,7 @@ export function WorkspacePage() {
             </GlassButton>
           </Tooltip>
 
-          {topBarDebugState.visible && (
-            <Tooltip label={topBarDebugState.tooltip} side="bottom">
-              <GlassButton
-                variant="glass"
-                size="sm"
-                disabled={topBarDebugState.disabled}
-                loading={topBarDebugState.kind === 'starting'}
-                onClick={handleDebugControlAction}
-                aria-label={topBarDebugState.ariaLabel}
-                aria-pressed={topBarDebugState.hasActiveSession}
-                className={
-                  topBarDebugState.kind === 'paused' || topBarDebugState.kind === 'observing'
-                    ? 'border-[var(--state-warning-border)] bg-[var(--state-warning-bg)] text-[#fde047] hover:bg-[var(--state-warning-bg)]'
-                    : topBarDebugState.kind === 'running'
-                      ? 'border-[var(--state-success-border)] bg-[var(--state-success-bg)] text-[#86efac] hover:bg-[var(--state-success-bg)]'
-                      : topBarDebugState.kind === 'disconnected'
-                        ? 'border-[var(--state-danger-border)] bg-[var(--state-danger-bg)] text-[#fca5a5] hover:bg-[var(--state-danger-bg)]'
-                        : ''
-                }
-              >
-                {topBarDebugState.kind === 'starting' ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.75} />
-                ) : topBarDebugState.kind === 'paused' ? (
-                  <Pause className="w-3.5 h-3.5" strokeWidth={1.75} />
-                ) : topBarDebugState.kind === 'observing' ? (
-                  <Eye className="w-3.5 h-3.5" strokeWidth={1.75} />
-                ) : topBarDebugState.kind === 'disconnected' ? (
-                  <WifiOff className="w-3.5 h-3.5" strokeWidth={1.75} />
-                ) : topBarDebugState.kind === 'permission-denied' ? (
-                  <Lock className="w-3.5 h-3.5" strokeWidth={1.75} />
-                ) : (
-                  <Bug className="w-3.5 h-3.5" strokeWidth={1.75} />
-                )}
-                <span className="hidden sm:inline">{topBarDebugState.label}</span>
-              </GlassButton>
-            </Tooltip>
-          )}
+          <TopBarDebugButton state={topBarDebugState} onClick={handleDebugControlAction} />
 
           {perms.canShareProject ? (
             <GlassButton variant="glass" size="sm" onClick={() => setShareOpen(true)}>
@@ -2381,89 +2343,32 @@ export function WorkspacePage() {
         />
       )}
 
-      <Dialog
-        open={debugChoiceReason !== null}
+      <DebugStartChoiceDialog
+        reason={debugChoiceReason}
+        fileName={activeEditorFile?.name ?? null}
         onClose={() => setDebugChoiceReason(null)}
-        title={
-          debugChoiceReason === 'disconnected'
-            ? 'Debug socket is disconnected'
-            : debugChoiceReason === 'save-error'
-              ? 'File save failed — start debug anyway?'
-              : 'Unsaved changes before debugging'
-        }
-        description={
-          debugChoiceReason === 'disconnected'
-            ? 'Realtime collaboration and live DAP events are disconnected. You can reconnect first, or start a debug session anyway.'
-            : activeEditorFile
-              ? `${activeEditorFile.name} has ${
-                  debugChoiceReason === 'save-error'
-                    ? 'an unsaved edit due to a previous save error'
-                    : 'unsaved changes'
-                }. Save before starting the debug session so breakpoints and lines match your latest code.`
-              : 'Save your changes before starting the debug session.'
-        }
-        maxWidthClass="max-w-[440px]"
-      >
-        <div className="flex flex-wrap items-center justify-end gap-2 pt-3">
-          <GlassButton variant="ghost" onClick={() => setDebugChoiceReason(null)}>
-            Cancel
-          </GlassButton>
-          {debugChoiceReason === 'disconnected' ? (
-            <>
-              <GlassButton
-                variant="glass"
-                onClick={() => {
-                  realtime.reconnectNow();
-                  setDebugChoiceReason(null);
-                }}
-              >
-                Reconnect
-              </GlassButton>
-              <GlassButton
-                variant="primary"
-                autoFocus
-                onClick={() => {
-                  setDebugChoiceReason(null);
-                  void debugSession.handleStart();
-                }}
-              >
-                Start Anyway
-              </GlassButton>
-            </>
-          ) : (
-            <>
-              <GlassButton
-                variant="glass"
-                onClick={() => {
-                  setDebugChoiceReason(null);
-                  void debugSession.handleStart();
-                }}
-              >
-                Start Without Saving
-              </GlassButton>
-              <GlassButton
-                variant="primary"
-                autoFocus
-                onClick={() => {
-                  const targetId = activeEditorFile?.id;
-                  if (!targetId) {
-                    setDebugChoiceReason(null);
-                    return;
-                  }
-                  void saveFileNow(targetId).then((saved) => {
-                    if (saved) {
-                      setDebugChoiceReason(null);
-                      void debugSession.handleStart();
-                    }
-                  });
-                }}
-              >
-                Save &amp; Start Debug
-              </GlassButton>
-            </>
-          )}
-        </div>
-      </Dialog>
+        onReconnect={() => {
+          realtime.reconnectNow();
+          setDebugChoiceReason(null);
+        }}
+        onStartAnyway={() => {
+          setDebugChoiceReason(null);
+          void debugSession.handleStart();
+        }}
+        onSaveAndStart={() => {
+          const targetId = activeEditorFile?.id;
+          if (!targetId) {
+            setDebugChoiceReason(null);
+            return;
+          }
+          void saveFileNow(targetId).then((saved) => {
+            if (saved) {
+              setDebugChoiceReason(null);
+              void debugSession.handleStart();
+            }
+          });
+        }}
+      />
 
       <Dialog
         open={leaveConfirmOpen}
