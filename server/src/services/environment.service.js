@@ -175,8 +175,8 @@ export function dockerfileFor(spec) {
   if (apt.length) {
     lines.push(
       'RUN apt-get update && apt-get install -y --no-install-recommends ' +
-        apt.map((d) => `${d.name}=${d.version}`).join(' ') +
-        ' && rm -rf /var/lib/apt/lists/*'
+      apt.map((d) => `${d.name}=${d.version}`).join(' ') +
+      ' && rm -rf /var/lib/apt/lists/*'
     );
   }
 
@@ -283,7 +283,7 @@ export async function saveProjectEnvironment({ projectId, spec, user }) {
     updatedByName: user?.name || 'DevSync Developer',
   });
 
-  executeDockerBuild({ projectId, imageTag, dockerfile, configHash }).catch(() => {});
+  executeDockerBuild({ projectId, imageTag, dockerfile, configHash }).catch(() => { });
 
   return {
     ...saved,
@@ -327,7 +327,7 @@ export async function rebuildProjectEnvironment({ projectId, user, skipDockerChe
     imageTag: current.imageTag,
     dockerfile,
     configHash: current.configHash,
-  }).catch(() => {});
+  }).catch(() => { });
 
   return { status: 'building' };
 }
@@ -370,8 +370,8 @@ export async function resetProjectEnvironment({ projectId }) {
     if (dockerAvailable) {
       try {
         const container = docker.getContainer(`devsync-${projectId}`);
-        await container.stop().catch(() => {});
-        await container.remove({ force: true }).catch(() => {});
+        await container.stop().catch(() => { });
+        await container.remove({ force: true }).catch(() => { });
       } catch {
         // Ignore container cleanup errors
       }
@@ -379,7 +379,7 @@ export async function resetProjectEnvironment({ projectId }) {
       if (current.imageTag) {
         try {
           const img = docker.getImage(current.imageTag);
-          await img.remove({ force: true }).catch(() => {});
+          await img.remove({ force: true }).catch(() => { });
         } catch {
           // Ignore image cleanup errors
         }

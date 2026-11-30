@@ -26,63 +26,14 @@ import {
   resetProjectEnvironment,
   computeConfigHash,
   dockerfileFor,
-  setEnvironmentRepository,
 } from '../src/services/environment.service.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const inMemoryEnvs = new Map();
-const mockEnvRepo = {
-  async get(projectId) {
-    return inMemoryEnvs.get(projectId) || { configured: false };
-  },
-  async upsert(data) {
-    const record = {
-      configured: true,
-      projectId: data.projectId,
-      runtime: data.runtime,
-      runtimeVersion: data.runtimeVersion,
-      dependencies: data.dependencies || [],
-      envVars: data.envVars || {},
-      setupCommand: data.setupCommand || null,
-      runCommand: data.runCommand || null,
-      executionMode: data.executionMode || 'environment',
-      configHash: data.configHash || null,
-      imageTag: data.imageTag || null,
-      status: data.status || 'draft',
-      buildLog: data.buildLog || '',
-      builtAt: data.builtAt ? new Date(data.builtAt).toISOString() : null,
-      updatedBy: { id: data.updatedById || null, name: data.updatedByName || 'DevSync Developer' },
-      updatedAt: new Date().toISOString(),
-    };
-    inMemoryEnvs.set(data.projectId, record);
-    return record;
-  },
-  async updateBuildState(projectId, patch) {
-    const cur = inMemoryEnvs.get(projectId);
-    if (!cur) throw new Error('Environment not found');
-    const next = {
-      ...cur,
-      ...(patch.status !== undefined ? { status: patch.status } : {}),
-      ...(patch.buildLog !== undefined ? { buildLog: patch.buildLog.slice(-200 * 1024) } : {}),
-      ...(patch.builtAt !== undefined
-        ? { builtAt: patch.builtAt ? new Date(patch.builtAt).toISOString() : null }
-        : {}),
-      ...(patch.updatedById !== undefined
-        ? { updatedBy: { id: patch.updatedById, name: patch.updatedByName || cur.updatedBy?.name } }
-        : {}),
-      updatedAt: new Date().toISOString(),
-    };
-    inMemoryEnvs.set(projectId, next);
-    return next;
-  },
-  async appendBuildLog(projectId, chunk) {
-    const cur = inMemoryEnvs.get(projectId);
-    if (!cur) return;
-    cur.buildLog = ((cur.buildLog || '') + chunk).slice(-200 * 1024);
-  },
-  async delete(projectId) {
-    inMemoryEnvs.delete(projectId);
-  },
-};
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ENV_STORAGE_DIR = path.resolve(__dirname, '../storage/environments');
 
 test('Endpoint #55: Environments Runtime Catalogue (Blueprint Section 7.10 & Page 32)', async (t) => {
   await t.test('should contain all required runtimes from the Blueprint', () => {
@@ -297,8 +248,10 @@ test('Endpoint #55: Environments Runtime Catalogue (Blueprint Section 7.10 & Pag
   });
 
   await t.test('Real Project Environment Service & Dockerfile Generation (Endpoints 56 & 57)', async () => {
-    setEnvironmentRepository(mockEnvRepo);
-    inMemoryEnvs.delete(testProjectId);
+    const envFile = path.join(ENV_STORAGE_DIR, `${testProjectId}.json`);
+    if (fs.existsSync(envFile)) {
+      await fs.promises.unlink(envFile);
+    }
 
     // 1. Endpoint #56: Initial unconfigured state
     const initial = await getProjectEnvironment(testProjectId);
@@ -355,8 +308,9 @@ test('Endpoint #55: Environments Runtime Catalogue (Blueprint Section 7.10 & Pag
     assert.equal(current.imageTag, saved.imageTag);
 
     // 5. Cleanup
-    inMemoryEnvs.delete(testProjectId);
-    setEnvironmentRepository(null);
+    if (fs.existsSync(envFile)) {
+      await fs.promises.unlink(envFile);
+    }
   });
 
   await t.test('Environment Permissions Matrix (Blueprint 6.2 & Page 19)', async () => {
@@ -394,9 +348,13 @@ test('Endpoint #55: Environments Runtime Catalogue (Blueprint Section 7.10 & Pag
   });
 
   await t.test('Endpoints #58-#60: Force Rebuild, Build Log & Reset Environment (Mastermind M3)', async () => {
-    setEnvironmentRepository(mockEnvRepo);
     const testProjectId = '77777777-7777-4777-a777-777777777777';
-    inMemoryEnvs.delete(testProjectId);
+    const envFile = path.join(ENV_STORAGE_DIR, `${testProjectId}.json`);
+
+    // Clean up any stale state
+    if (fs.existsSync(envFile)) {
+      await fs.promises.unlink(envFile);
+    }
 
     // 1. Endpoint #58 on unconfigured project -> throws 404 NOT_FOUND
     await assert.rejects(
@@ -453,12 +411,11 @@ test('Endpoint #55: Environments Runtime Catalogue (Blueprint Section 7.10 & Pag
     await new Promise((r) => setTimeout(r, 60));
 
     // Simulate build completion to 'ready'
-    const envData = await mockEnvRepo.get(testProjectId);
-    await mockEnvRepo.updateBuildState(testProjectId, {
-      status: 'ready',
-      builtAt: new Date().toISOString(),
-      buildLog: (envData.buildLog || '') + 'Successfully installed fastapi==0.115.0\n',
-    });
+    const envData = JSON.parse(await fs.promises.readFile(envFile, 'utf8'));
+    envData.status = 'ready';
+    envData.builtAt = new Date().toISOString();
+    envData.buildLog += 'Successfully installed fastapi==0.115.0\n';
+    await fs.promises.writeFile(envFile, JSON.stringify(envData, null, 2), 'utf8');
 
     // 5. Endpoint #58 Force rebuild -> successfully transitions to building
     const rebuildResult = await rebuildProjectEnvironment({
@@ -479,7 +436,8 @@ test('Endpoint #55: Environments Runtime Catalogue (Blueprint Section 7.10 & Pag
 
     // Test log capping on huge log > 200 KB
     const hugeLog = 'X'.repeat(250 * 1024);
-    await mockEnvRepo.updateBuildState(testProjectId, { buildLog: hugeLog });
+    envData.buildLog = hugeLog;
+    await fs.promises.writeFile(envFile, JSON.stringify(envData, null, 2), 'utf8');
 
     const cappedLogData = await getProjectBuildLog(testProjectId);
     assert.equal(cappedLogData.log.length, 200 * 1024);
@@ -488,7 +446,7 @@ test('Endpoint #55: Environments Runtime Catalogue (Blueprint Section 7.10 & Pag
     await resetProjectEnvironment({ projectId: testProjectId });
     const resetEnv = await getProjectEnvironment(testProjectId);
     assert.equal(resetEnv.configured, false);
-    assert.equal(inMemoryEnvs.has(testProjectId), false);
+    assert.equal(fs.existsSync(envFile), false);
 
     // Post-reset build log returns none
     const postResetLog = await getProjectBuildLog(testProjectId);
@@ -508,6 +466,5 @@ test('Endpoint #55: Environments Runtime Catalogue (Blueprint Section 7.10 & Pag
       assert.ok(failedEnv.buildLog.includes('DOCKER_UNAVAILABLE'));
       await resetProjectEnvironment({ projectId: testProjectId });
     }
-    setEnvironmentRepository(null);
   });
 });
