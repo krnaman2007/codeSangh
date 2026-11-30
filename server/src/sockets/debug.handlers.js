@@ -1,5 +1,29 @@
 import { findDebugSessionById } from '../repositories/debug.repo.js';
 import { isDockerRunning } from '../config/docker.js';
+import { createSocketThrottle } from './contracts.js';
+
+const debugThrottle = createSocketThrottle(20, 1000);
+
+export function clearDebugThrottle(socketId) {
+  debugThrottle.clear(socketId);
+}
+
+export function leaveDebugRoomsForSocket(io, socket, filterProjectId = null) {
+  if (socket?.id) {
+    debugThrottle.clear(socket.id);
+  }
+  if (!socket?.rooms) return;
+  for (const room of Array.from(socket.rooms)) {
+    if (typeof room === 'string' && room.startsWith('debug:')) {
+      socket.leave(room);
+    }
+  }
+}
+
+export function updateDebugParticipantRole(io, projectId, userId, role) {
+  if (!io) return;
+  io.to(`project:${projectId}`).emit('debug:role-updated', { projectId, userId, role });
+}
 
 const WHITELISTED_DAP_COMMANDS = new Set([
   'continue',
@@ -78,7 +102,6 @@ export function registerDebugHandlers(io, socket, resolveSocketRole) {
     }
 
     const session = await findDebugSessionById(sessionId, projectId);
-    if (!session || session.status !== 'active') {
     if (!session || !['starting', 'running', 'paused'].includes(session.status)) {
       return ack?.({ ok: false, code: 'NOT_FOUND', message: 'No active debug session found' });
     }
