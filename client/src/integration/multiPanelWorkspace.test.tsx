@@ -302,7 +302,7 @@ test('Desktop combinations (Explorer+Editor+AI & Debug+Editor+AI), independent b
 
   // 3. Bottom panel toggles independently without altering side panels; terminal/stdin preserved
   fireEvent.click(within(bottomPanel).getByRole('tab', { name: /Terminal/i }));
-  const terminalHost = bottomPanel.querySelector('[aria-label="Interactive terminal"]');
+  const terminalHost = bottomPanel.querySelector('[aria-label="Integrated workspace terminal"]');
   assert.ok(terminalHost);
 
   fireEvent.click(bottomToggle);
@@ -313,7 +313,7 @@ test('Desktop combinations (Explorer+Editor+AI & Debug+Editor+AI), independent b
 
   fireEvent.click(screen.getByRole('button', { name: 'Show bottom panel' }));
   assert.equal(screen.getByRole('button', { name: 'Hide bottom panel' }).getAttribute('aria-pressed'), 'true');
-  assert.ok(bottomPanel.querySelector('[aria-label="Interactive terminal"]'));
+  assert.equal(bottomPanel.querySelector('[aria-label="Integrated workspace terminal"]'), terminalHost);
   fireEvent.click(within(bottomPanel).getByRole('tab', { name: /Output/i }));
   assert.equal(
     (within(bottomPanel).getByLabelText(/Standard Input/i) as HTMLTextAreaElement).value,
