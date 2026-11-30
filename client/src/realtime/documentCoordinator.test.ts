@@ -8,7 +8,7 @@ import {
   resolveSaveCompletion,
   shouldAcceptSaveFailure,
 } from './documentCoordinator';
-import { YjsWorkspaceManager } from './yjsManager';
+import { YjsWorkspaceManager, renderRemoteCursorStyles } from './yjsManager';
 
 test('Document coordinator keeps current text unified and guards stale hydration & out-of-order saves', () => {
   // 1. Live Y.Doc content wins over stale draft or loaded baseline across Monaco, Run, Preview, AI
@@ -118,4 +118,47 @@ test('YjsWorkspaceManager buffers pre-creation remote updates/awareness and pres
   serverAwareness.destroy();
   serverDoc.destroy();
   manager.destroyAll();
+});
+
+test('two editors converge while a read-only viewer receives edits and distinct live cursors', () => {
+  const editorA = new YjsWorkspaceManager();
+  const editorB = new YjsWorkspaceManager();
+  const viewer = new YjsWorkspaceManager();
+  const updatesA: Uint8Array[] = [];
+  const updatesB: Uint8Array[] = [];
+  const awarenessA: Uint8Array[] = [];
+  const awarenessB: Uint8Array[] = [];
+
+  const a = editorA.getOrCreateDoc('shared-file', { id: 'user-a', name: 'Asha' },
+    (_file, update) => updatesA.push(update), (_file, update) => awarenessA.push(update));
+  const b = editorB.getOrCreateDoc('shared-file', { id: 'user-b', name: 'Bilal' },
+    (_file, update) => updatesB.push(update), (_file, update) => awarenessB.push(update));
+  viewer.getOrCreateDoc('shared-file', { id: 'user-v', name: 'Viewer' });
+
+  a.yText.insert(0, 'A');
+  b.yText.insert(0, 'B');
+  for (const update of updatesA) {
+    editorB.applyRemoteUpdate('shared-file', update);
+    viewer.applyRemoteUpdate('shared-file', update);
+  }
+  for (const update of updatesB) {
+    editorA.applyRemoteUpdate('shared-file', update);
+    viewer.applyRemoteUpdate('shared-file', update);
+  }
+  assert.equal(editorA.getContent('shared-file'), editorB.getContent('shared-file'));
+  assert.equal(viewer.getContent('shared-file'), editorA.getContent('shared-file'));
+
+  editorA.broadcastLocalAwareness('shared-file');
+  editorB.broadcastLocalAwareness('shared-file');
+  viewer.applyRemoteAwareness('shared-file', awarenessA.at(-1)!);
+  viewer.applyRemoteAwareness('shared-file', awarenessB.at(-1)!);
+  const viewerEntry = viewer.getDocIfLoaded('shared-file')!;
+  const css = renderRemoteCursorStyles(viewerEntry.awareness, viewerEntry.doc.clientID);
+  assert.match(css, /Asha/);
+  assert.match(css, /Bilal/);
+  assert.match(css, /#818CF8/);
+  assert.match(css, /#2DD4BF/);
+  editorA.destroyAll();
+  editorB.destroyAll();
+  viewer.destroyAll();
 });

@@ -61,6 +61,11 @@ export function useRealtimeWorkspace({
   const [connectionState, setConnectionState] = useState<RealtimeConnectionState>('connecting');
   const [participants, setParticipants] = useState<PresenceParticipant[]>([]);
   const [offlineQueuedEdits, setOfflineQueuedEdits] = useState(0);
+  const [syncedFileIds, setSyncedFileIds] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    setSyncedFileIds(new Set());
+  }, [projectId]);
 
   const socketRef = useRef<Socket | null>(null);
   const yjsManagerRef = useRef<YjsWorkspaceManager | null>(null);
@@ -112,6 +117,7 @@ export function useRealtimeWorkspace({
             fileId: fid,
             stateVector: Array.from(sv),
           });
+          yjsManagerRef.current?.broadcastLocalAwareness(fid);
         }
       });
     },
@@ -317,7 +323,12 @@ export function useRealtimeWorkspace({
       yjsManagerRef.current?.applyRemoteUpdate(payload.fileId, bytes, origin);
     };
 
-    socket.on(SOCKET_EVENTS.YJS_SYNC, (payload) => applyYjsBytes(payload, 'sync'));
+    socket.on(SOCKET_EVENTS.YJS_SYNC, (payload) => {
+      applyYjsBytes(payload, 'sync');
+      if (payload?.fileId) {
+        setSyncedFileIds((prev) => new Set(prev).add(payload.fileId));
+      }
+    });
     socket.on(SOCKET_EVENTS.YJS_SYNC_STEP2, (payload) => applyYjsBytes(payload, 'remote'));
     socket.on(SOCKET_EVENTS.YJS_UPDATE, (payload) => applyYjsBytes(payload, 'remote'));
 
@@ -359,6 +370,12 @@ export function useRealtimeWorkspace({
         yjsManagerRef.current?.applyRemoteAwareness(payload.fileId, bytes);
       }
     );
+
+    socket.on(SOCKET_EVENTS.FILE_AWARENESS_REQUEST, (payload: { fileId?: string }) => {
+      if (payload?.fileId && payload.fileId === activeFileRef.current) {
+        yjsManagerRef.current?.broadcastLocalAwareness(payload.fileId);
+      }
+    });
 
     setConnectionState(navigator.onLine ? 'connecting' : 'offline');
     if (navigator.onLine) {
@@ -416,6 +433,7 @@ export function useRealtimeWorkspace({
     yjsManager: yjsManagerRef.current,
     connectionState,
     participants,
+    syncedFileIds,
     offlineQueuedEdits,
     markLocalTreeMutation,
     recordOfflineEdit,

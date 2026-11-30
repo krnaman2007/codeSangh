@@ -794,17 +794,19 @@ export function WorkspacePage() {
     return set;
   }, [yjsManagedDocIds, realtime.connectionState, activeFileId]);
 
+  const activeFileSynced = activeFileId ? realtime.syncedFileIds.has(activeFileId) : false;
+
   const handleModelAttached = useCallback(
     ({ editor, model, fileId }: MonacoModelBindingContext) => {
       const hasDoc = Boolean(realtime.yjsManager.getDocIfLoaded(fileId));
-      if ((realtime.connectionState !== 'connected' && !hasDoc) || !user) {
+      if ((!activeFileSynced && !hasDoc) || !user) {
         return;
       }
-      const socket = realtime.socketRef.current;
       realtime.yjsManager.getOrCreateDoc(
         fileId,
-        { id: user.id, name: user.name, color: user.avatarColor },
+        { id: user.id, name: user.name },
         (fid, update) => {
+          const socket = realtime.socketRef.current;
           if (socket?.connected && permsRef.current.canEditCode) {
             socket.emit('yjs:update', { projectId, fileId: fid, update: Array.from(update) });
           } else if (!socket?.connected && permsRef.current.canEditCode) {
@@ -812,6 +814,7 @@ export function WorkspacePage() {
           }
         },
         (fid, awarenessUpdate) => {
+          const socket = realtime.socketRef.current;
           if (socket?.connected) {
             socket.emit('awareness:update', {
               projectId,
@@ -824,7 +827,7 @@ export function WorkspacePage() {
       setYjsManagedDocIds((prev) => (prev.includes(fileId) ? prev : [...prev, fileId]));
       return realtime.yjsManager.attachMonaco(fileId, editor, model);
     },
-    [projectId, realtime, user]
+    [activeFileSynced, projectId, realtime.yjsManager, realtime.recordOfflineEdit, realtime.socketRef, user?.id, user?.name]
   );
 
   const openFile = useCallback((fileId: string) => {
