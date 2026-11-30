@@ -40,11 +40,15 @@ const WHITELISTED_DAP_COMMANDS = new Set([
 ]);
 
 export function registerDebugHandlers(io, socket, resolveSocketRole) {
-  socket.on('debug:join', async ({ sessionId } = {}, ack) => {
-    if (!sessionId) {
-      return ack?.({ ok: false, code: 'VALIDATION_ERROR', message: 'sessionId is required' });
-    }
+  if (!socket.data.joinedDebugSessions) {
+    socket.data.joinedDebugSessions = new Set();
+  }
 
+  socket.on(SOCKET_EVENTS.DEBUG_JOIN, async (payload = {}, ack) => {
+    const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.DEBUG_JOIN], payload);
+    if (!validated.ok) return ack?.(validated);
+
+    const { sessionId } = validated.data;
     const projectId = socket.data.projectId;
     if (!projectId) {
       return ack?.({ ok: false, code: 'NOT_FOUND', message: 'Join a project first' });
@@ -55,45 +59,119 @@ export function registerDebugHandlers(io, socket, resolveSocketRole) {
       return ack?.({ ok: false, code: 'NOT_FOUND', message: 'Project not found' });
     }
 
+    if (!isUuid(sessionId)) {
+      return ack?.({ ok: false, code: 'NOT_FOUND', message: 'Debug session not found' });
+    }
+
     const session = await findDebugSessionById(sessionId, projectId);
-    if (!session) {
+    if (!session || !['starting', 'running', 'paused'].includes(session.status)) {
       return ack?.({ ok: false, code: 'NOT_FOUND', message: 'Debug session not found' });
     }
 
     await socket.join(`debug:${sessionId}`);
+    socket.data.joinedDebugSessions.add(sessionId);
+
+    if (!debugRooms.has(sessionId)) {
+      debugRooms.set(sessionId, new Map());
+    }
+    const room = debugRooms.get(sessionId);
+    room.set(socket.id, {
+      socketId: socket.id,
+      userId: socket.data.user.id,
+      name: socket.data.user.name,
+      role,
+      projectId,
+    });
+
+    notifyDebugParticipantJoined(sessionId, room.size);
+
+    try {
+      await ensureDapConfigured(sessionId);
+    } catch (err) {
+      return ack?.({
+        ok: false,
+        code: err?.code || 'DOCKER_UNAVAILABLE',
+        message: err?.message || 'Failed to initialize DAP adapter',
+      });
+    }
+
+    const users = serializeParticipants(sessionId);
+    io.to(`debug:${sessionId}`).emit(SOCKET_EVENTS.DEBUG_PARTICIPANTS, {
+      sessionId,
+      users,
+    });
+
+    const live = getDapRuntimeSnapshot(sessionId);
+
     return ack?.({
       ok: true,
       role,
+      participants: users,
       state: {
         id: session.id,
-        status: session.status,
-        currentLine: session.currentLine,
-        variables: session.variables,
-        callStack: session.callStack,
+        fileId: session.fileId,
+        status: live?.status ?? session.status,
+        currentLine: live?.currentLine ?? session.currentLine,
+        variables: live?.variables ?? session.variables,
+        scopes: live?.scopes ?? [],
+        callStack: live?.callStack ?? session.callStack,
+        watchExpressions: live?.watchExpressions ?? [],
+        watchResults: live?.watchResults ?? {},
+        outputTail: live?.outputTail ?? '',
+        staleCode: live?.staleCode ?? false,
         breakpoints: session.breakpoints,
       },
     });
   });
 
-  socket.on('debug:leave', ({ sessionId } = {}, ack) => {
+  socket.on(SOCKET_EVENTS.DEBUG_LEAVE, (payload = {}, ack) => {
+    const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.DEBUG_LEAVE], payload);
+    if (!validated.ok) return ack?.(validated);
+
+    const { sessionId } = validated.data;
     if (sessionId) {
       socket.leave(`debug:${sessionId}`);
+      socket.data.joinedDebugSessions?.delete(sessionId);
+      const room = debugRooms.get(sessionId);
+      if (room?.delete(socket.id)) {
+        if (room.size === 0) {
+          debugRooms.delete(sessionId);
+          notifyDebugRoomEmpty(sessionId);
+        } else {
+          notifyDebugParticipantJoined(sessionId, room.size);
+          io.to(`debug:${sessionId}`).emit(SOCKET_EVENTS.DEBUG_PARTICIPANTS, {
+            sessionId,
+            users: serializeParticipants(sessionId),
+          });
+        }
+      }
     }
     return ack?.({ ok: true });
   });
 
-  socket.on('debug:request', async ({ sessionId, command } = {}, ack) => {
-    if (!sessionId || !command) {
-      return ack?.({ ok: false, code: 'VALIDATION_ERROR', message: 'sessionId and command are required' });
+  socket.on(SOCKET_EVENTS.DEBUG_REQUEST, async (payload = {}, ack) => {
+    const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.DEBUG_REQUEST], payload);
+    if (!validated.ok) return ack?.(validated);
+
+    if (!debugRequestThrottle.allow(socket.id)) {
+      return ack?.({
+        ok: false,
+        code: 'RATE_LIMITED',
+        message: 'Debug request rate limit exceeded.',
+      });
     }
 
+    const { sessionId, command, arguments: commandArgs } = validated.data;
     if (!WHITELISTED_DAP_COMMANDS.has(command)) {
       return ack?.({ ok: false, code: 'FORBIDDEN', message: `Unsupported debug command: ${command}` });
     }
 
     const projectId = socket.data.projectId;
     const role = projectId ? await resolveSocketRole(socket, projectId) : null;
-    if (!role || !['owner', 'editor'].includes(role)) {
+    if (!role) {
+      return ack?.({ ok: false, code: 'NOT_FOUND', message: 'Project not found' });
+    }
+    if (!['owner', 'editor'].includes(role)) {
       return ack?.({
         ok: false,
         code: 'FORBIDDEN',
@@ -101,24 +179,28 @@ export function registerDebugHandlers(io, socket, resolveSocketRole) {
       });
     }
 
+    if (!isUuid(sessionId)) {
+      return ack?.({ ok: false, code: 'NOT_FOUND', message: 'No active debug session found' });
+    }
+
     const session = await findDebugSessionById(sessionId, projectId);
     if (!session || !['starting', 'running', 'paused'].includes(session.status)) {
       return ack?.({ ok: false, code: 'NOT_FOUND', message: 'No active debug session found' });
     }
 
-    const dockerAvailable = await isDockerRunning();
-    if (!dockerAvailable) {
+    try {
+      const result = await sendSerializedDapCommand(sessionId, {
+        command,
+        arguments: commandArgs || {},
+        userName: socket.data.user.name,
+      });
+      return ack?.({ ok: true, result, by: socket.data.user.name });
+    } catch (err) {
       return ack?.({
         ok: false,
-        code: 'DOCKER_UNAVAILABLE',
-        message: 'Docker daemon is unavailable. Live DAP stepping requires a running container runtime.',
+        code: err?.code || 'DOCKER_UNAVAILABLE',
+        message: err?.message || 'Live DAP adapter error.',
       });
     }
-
-    return ack?.({
-      ok: false,
-      code: 'DOCKER_UNAVAILABLE',
-      message: 'Live DAP adapter process is not attached to this session.',
-    });
   });
 }

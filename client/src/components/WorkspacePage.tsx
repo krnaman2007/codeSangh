@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
@@ -61,7 +68,22 @@ import { GitPanel } from './workspace/GitPanel';
 import { VoiceControl } from './workspace/VoiceControl';
 import { XtermTerminalPanel } from './workspace/XtermTerminalPanel';
 
-type SideRailPanel = 'explorer' | 'git' | 'debug' | 'env' | 'ai';
+type SideRailPanel = 'explorer' | 'git' | 'debug' | 'env';
+
+const AI_PANEL_DEFAULT_WIDTH = 360;
+const AI_PANEL_MIN_WIDTH = 280;
+const AI_PANEL_MAX_WIDTH = 640;
+const MIN_EDITOR_WIDTH = 360;
+const AI_DRAWER_BREAKPOINT = 1024;
+const AI_RESIZE_STEP_PX = 24;
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const selector =
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]):not([disabled])';
+  return Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
+    (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true'
+  );
+}
 
 export function WorkspacePage() {
   const { projectId = '' } = useParams<{ projectId: string }>();
@@ -89,10 +111,29 @@ export function WorkspacePage() {
 
   const [activeSidePanel, setActiveSidePanel] = useState<SideRailPanel>(() => {
     const p = initialDeepLinkRef.current.panel;
-    return p === 'git' || p === 'debug' || p === 'env' || p === 'ai' ? p : 'explorer';
+    return p === 'git' || p === 'debug' || p === 'env' ? p : 'explorer';
   });
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280
+  );
   const [sidebarOpen, setSidebarOpen] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+    typeof window !== 'undefined' ? window.innerWidth >= AI_DRAWER_BREAKPOINT : true
+  );
+  const [aiPanelOpen, setAiPanelOpen] = useState<boolean>(() =>
+    Boolean(featureFlags.aiAssistant && initialDeepLinkRef.current.panel === 'ai')
+  );
+  const [aiPanelMounted, setAiPanelMounted] = useState<boolean>(() =>
+    Boolean(featureFlags.aiAssistant && initialDeepLinkRef.current.panel === 'ai')
+  );
+  const [aiPanelWidth, setAiPanelWidth] = useState<number>(AI_PANEL_DEFAULT_WIDTH);
+  const aiToggleButtonRef = useRef<HTMLButtonElement | null>(null);
+  const aiCloseButtonRef = useRef<HTMLButtonElement | null>(null);
+  const aiPanelRef = useRef<HTMLElement | null>(null);
+  const aiPanelHadFocusRef = useRef(false);
+  const prevAiOpenRef = useRef(aiPanelOpen);
+  const lastHandledDeepPanelRef = useRef<string | null>(initialDeepLinkRef.current.panel || null);
+  const openAiFocusTargetRef = useRef<'drawer' | 'shortcut' | null>(
+    aiPanelOpen ? 'drawer' : null
   );
   const [bottomTab, setBottomTab] = useState<WorkspaceBottomTab>(() => {
     const t = initialDeepLinkRef.current.tab;
@@ -122,6 +163,180 @@ export function WorkspacePage() {
       Boolean((user?.preferences as { aiSuggestions?: boolean } | undefined)?.aiSuggestions ?? true)
     );
   }, [user?.preferences]);
+
+  const isCompactViewport = viewportWidth < AI_DRAWER_BREAKPOINT;
+  const leftChromeWidth =
+    44 + (sidebarOpen ? (activeSidePanel === 'explorer' ? 252 : 272) : 0);
+  const maxAiPanelWidth = isCompactViewport
+    ? AI_PANEL_MAX_WIDTH
+    : Math.max(
+        AI_PANEL_MIN_WIDTH,
+        Math.min(AI_PANEL_MAX_WIDTH, viewportWidth - leftChromeWidth - MIN_EDITOR_WIDTH)
+      );
+  const effectiveAiWidth = Math.min(
+    Math.max(aiPanelWidth, AI_PANEL_MIN_WIDTH),
+    maxAiPanelWidth
+  );
+
+  const openAiPanel = useCallback((focusSource: 'drawer' | 'shortcut' | null = null) => {
+    if (!featureFlags.aiAssistant) return;
+    openAiFocusTargetRef.current = focusSource;
+    setAiPanelMounted(true);
+    setAiPanelOpen(true);
+  }, []);
+
+  const closeAiPanel = useCallback(() => {
+    setAiPanelOpen(false);
+    if (searchParams.get('panel') === 'ai') {
+      const next = new URLSearchParams(searchParams);
+      next.delete('panel');
+      setSearchParams(next, { replace: true });
+    } else if (location.hash === '#ai') {
+      navigate(
+        {
+          pathname: location.pathname,
+          search: searchParams.toString() ? `?${searchParams.toString()}` : '',
+          hash: '',
+        },
+        { replace: true }
+      );
+    }
+  }, [location.hash, location.pathname, navigate, searchParams, setSearchParams]);
+
+  const toggleAiPanel = useCallback(() => {
+    if (aiPanelOpen) {
+      closeAiPanel();
+    } else {
+      openAiPanel(isCompactViewport ? 'drawer' : null);
+    }
+  }, [aiPanelOpen, closeAiPanel, isCompactViewport, openAiPanel]);
+
+  const startAiResize = useCallback(
+    (startX: number) => {
+      const startWidth = effectiveAiWidth;
+      const onMove = (ev: MouseEvent) => {
+        const delta = startX - ev.clientX;
+        const clamped = Math.max(
+          AI_PANEL_MIN_WIDTH,
+          Math.min(maxAiPanelWidth, startWidth + delta)
+        );
+        setAiPanelWidth(clamped);
+      };
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    },
+    [effectiveAiWidth, maxAiPanelWidth]
+  );
+
+  const handleAiResizeKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setAiPanelWidth((prev) =>
+          Math.min(maxAiPanelWidth, Math.max(AI_PANEL_MIN_WIDTH, prev + AI_RESIZE_STEP_PX))
+        );
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setAiPanelWidth((prev) =>
+          Math.max(AI_PANEL_MIN_WIDTH, Math.min(maxAiPanelWidth, prev - AI_RESIZE_STEP_PX))
+        );
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        setAiPanelWidth(AI_PANEL_MIN_WIDTH);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        setAiPanelWidth(maxAiPanelWidth);
+      }
+    },
+    [maxAiPanelWidth]
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleResize = () => {
+      setViewportWidth(window.innerWidth);
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  useEffect(() => {
+    const handleFocusIn = (e: FocusEvent) => {
+      const panelEl = aiPanelRef.current;
+      if (!panelEl) return;
+      aiPanelHadFocusRef.current = panelEl.contains(e.target as Node);
+    };
+    document.addEventListener('focusin', handleFocusIn);
+    return () => document.removeEventListener('focusin', handleFocusIn);
+  }, []);
+
+  useEffect(() => {
+    if (projectQuery.isLoading) return;
+    const wasOpen = prevAiOpenRef.current;
+    prevAiOpenRef.current = aiPanelOpen;
+
+    if (aiPanelOpen && (!wasOpen || openAiFocusTargetRef.current !== null)) {
+      const mode = openAiFocusTargetRef.current;
+      openAiFocusTargetRef.current = null;
+      if (isCompactViewport || mode === 'drawer') {
+        aiCloseButtonRef.current?.focus();
+      } else if (mode === 'shortcut') {
+        const promptEl = aiPanelRef.current?.querySelector<HTMLInputElement>(
+          'input[aria-label="Ask AI coding assistant"]'
+        );
+        if (promptEl && !promptEl.disabled) {
+          promptEl.focus();
+        } else {
+          aiCloseButtonRef.current?.focus();
+        }
+      }
+      return;
+    }
+
+    if (wasOpen && !aiPanelOpen) {
+      if (isCompactViewport || aiPanelHadFocusRef.current) {
+        aiPanelHadFocusRef.current = false;
+        aiToggleButtonRef.current?.focus();
+      }
+    }
+  }, [aiPanelOpen, isCompactViewport, projectQuery.isLoading]);
+
+  useEffect(() => {
+    if (!isCompactViewport || !aiPanelOpen) return;
+    const handleDrawerKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('dialog[open]')) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeAiPanel();
+        return;
+      }
+      if (e.key === 'Tab' && aiPanelRef.current) {
+        const focusables = getFocusableElements(aiPanelRef.current);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || !aiPanelRef.current.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+          return;
+        }
+        if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    document.addEventListener('keydown', handleDrawerKeyDown);
+    return () => document.removeEventListener('keydown', handleDrawerKeyDown);
+  }, [aiPanelOpen, closeAiPanel, isCompactViewport]);
 
   const [explorerFocused, setExplorerFocused] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -219,12 +434,27 @@ export function WorkspacePage() {
     }
   }, [treeNodes, openTabIds.length, activeFileId, searchParams]);
 
-  // Respond cleanly to URL deep-link hash/query changes (#history, ?file=...)
+  // Respond cleanly to URL deep-link hash/query changes (#history, ?file=..., ?panel=...)
   useEffect(() => {
     const deepFile = searchParams.get('file');
     if (deepFile && treeNodes.some((n) => n.id === deepFile && n.type === 'file')) {
       setOpenTabIds((prev) => (prev.includes(deepFile) ? prev : [...prev, deepFile]));
       setActiveFileId((prev) => (prev === deepFile ? prev : deepFile));
+    }
+    const deepPanel = searchParams.get('panel') || (location.hash ? location.hash.replace('#', '') : '');
+    if (deepPanel !== lastHandledDeepPanelRef.current) {
+      lastHandledDeepPanelRef.current = deepPanel || null;
+      if (deepPanel === 'ai' && featureFlags.aiAssistant) {
+        openAiPanel(isCompactViewport ? 'drawer' : null);
+      } else if (
+        deepPanel === 'explorer' ||
+        deepPanel === 'git' ||
+        deepPanel === 'debug' ||
+        deepPanel === 'env'
+      ) {
+        setActiveSidePanel(deepPanel);
+        setSidebarOpen(true);
+      }
     }
     if (location.hash === '#history' || searchParams.get('tab') === 'history') {
       setBottomPanelVisible(true);
@@ -233,7 +463,7 @@ export function WorkspacePage() {
       setBottomPanelVisible(true);
       setBottomTab('terminal');
     }
-  }, [location.hash, searchParams, treeNodes]);
+  }, [isCompactViewport, location.hash, openAiPanel, searchParams, treeNodes]);
 
   // Sync active file into ?file= deep link without spamming history stack
   useEffect(() => {
@@ -699,7 +929,8 @@ export function WorkspacePage() {
         target?.tagName === 'INPUT' ||
         target?.tagName === 'TEXTAREA' ||
         target?.tagName === 'SELECT';
-      const inMonaco = Boolean(target?.closest('.monaco-editor'));
+      const inMonaco =
+        typeof target?.closest === 'function' ? Boolean(target.closest('.monaco-editor')) : false;
 
       const action = matchWorkspaceShortcut(e, platform, {
         inExplorer: explorerFocused,
@@ -772,9 +1003,14 @@ export function WorkspacePage() {
           setActiveSidePanel('debug');
           break;
         case 'panel-ai':
-          e.preventDefault();
-          setSidebarOpen(true);
-          setActiveSidePanel('ai');
+          if (featureFlags.aiAssistant) {
+            e.preventDefault();
+            if (aiPanelOpen) {
+              closeAiPanel();
+            } else {
+              openAiPanel(isCompactViewport ? 'drawer' : 'shortcut');
+            }
+          }
           break;
         case 'toggle-history':
           e.preventDefault();
@@ -830,12 +1066,16 @@ export function WorkspacePage() {
     activeBreakpointLines,
     activeDebugQuery.data?.session,
     activeFileId,
+    aiPanelOpen,
     bottomTab,
+    closeAiPanel,
     debugMutations.startSession,
     debugMutations.stopSession,
     explorerFocused,
     handleRunActiveFile,
     handleToggleBreakpoint,
+    isCompactViewport,
+    openAiPanel,
     perms.canDebug,
     perms.canEditCode,
     perms.canManageFiles,
@@ -1020,7 +1260,6 @@ export function WorkspacePage() {
     { id: 'git', label: 'Source Control', icon: GitBranch, enabled: featureFlags.git },
     { id: 'debug', label: 'Debug', icon: Bug, enabled: featureFlags.debug },
     { id: 'env', label: 'Environment', icon: Container, enabled: featureFlags.environment },
-    { id: 'ai', label: 'AI Assistant', icon: Sparkles, enabled: featureFlags.aiAssistant },
   ];
 
   const paletteProjects: Project[] = [
@@ -1066,7 +1305,10 @@ export function WorkspacePage() {
   return (
     <div className="h-screen w-screen overflow-hidden bg-[var(--surface-canvas)] text-[var(--text-primary)] flex flex-col">
       {/* Minimum-width notice on narrow mobile screens */}
-      <div className="sm:hidden px-3 py-2 bg-[var(--state-warning-bg)] border-b border-[var(--state-warning-border)] text-[11px] text-[#fde047] flex items-center justify-between gap-2 shrink-0">
+      <div
+        inert={isCompactViewport && aiPanelOpen ? true : undefined}
+        className="sm:hidden px-3 py-2 bg-[var(--state-warning-bg)] border-b border-[var(--state-warning-border)] text-[11px] text-[#fde047] flex items-center justify-between gap-2 shrink-0"
+      >
         <span>IDE layout works best at 768px+ viewport width.</span>
         <button
           type="button"
@@ -1078,7 +1320,10 @@ export function WorkspacePage() {
       </div>
 
       {/* Top Workspace Bar */}
-      <header className="h-12 px-3 glass-toolbar border-b flex items-center justify-between gap-3 shrink-0">
+      <header
+        inert={isCompactViewport && aiPanelOpen ? true : undefined}
+        className="h-12 px-3 glass-toolbar border-b flex items-center justify-between gap-3 shrink-0"
+      >
         <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
@@ -1264,6 +1509,31 @@ export function WorkspacePage() {
             <kbd className="font-mono text-[10px]">⌘K</kbd>
           </button>
 
+          {featureFlags.aiAssistant && (
+            <Tooltip
+              label={aiPanelOpen ? 'Close AI Assistant (⌘⇧A)' : 'Open AI Assistant (⌘⇧A)'}
+              side="bottom"
+            >
+              <button
+                ref={aiToggleButtonRef}
+                type="button"
+                onClick={toggleAiPanel}
+                aria-label={aiPanelOpen ? 'Hide AI Assistant' : 'Open AI Assistant'}
+                aria-pressed={aiPanelOpen}
+                aria-expanded={aiPanelOpen}
+                aria-controls="workspace-ai-panel"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[12px] font-medium transition-mechanical cursor-pointer shrink-0 ${
+                  aiPanelOpen
+                    ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
+                    : 'bg-[var(--surface-base)] hover:bg-[var(--surface-hover)] border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5" strokeWidth={1.5} />
+                <span className="hidden sm:inline">AI</span>
+              </button>
+            </Tooltip>
+          )}
+
           <Tooltip label={runTooltip} side="bottom">
             <GlassButton
               variant="primary"
@@ -1319,7 +1589,11 @@ export function WorkspacePage() {
         </header>
 
       {/* Main IDE Body */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="flex-1 min-h-0 flex overflow-hidden relative">
+        <div
+          inert={isCompactViewport && aiPanelOpen ? true : undefined}
+          className="flex-1 min-w-0 min-h-0 flex overflow-hidden"
+        >
         {/* Activity Rail */}
         <nav
           aria-label="Workspace tools"
@@ -1504,75 +1778,6 @@ export function WorkspacePage() {
           </aside>
         )}
 
-        {sidebarOpen && activeSidePanel === 'ai' && (
-          <aside className="w-[300px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden">
-            <AiAssistantPanel
-              projectId={projectId}
-              aiEnabled={projectQuery.data?.settings?.aiEnabled ?? true}
-              activeFile={
-                activeEditorFile
-                  ? {
-                      id: activeEditorFile.id,
-                      name: activeEditorFile.name,
-                      language: activeEditorFile.language,
-                      content: activeEditorFile.content,
-                    }
-                  : null
-              }
-              activeSelection={editorSelection}
-              latestExecution={latestExecution}
-              permissions={perms}
-              inlineSuggestionsEnabled={inlineSuggestionsEnabled}
-              onToggleInlineSuggestions={setInlineSuggestionsEnabled}
-              onApplyCodeToActiveFile={(fileId, nextContent) => {
-                const appliedViaMonaco = editorActionsRef.current?.applyContent(fileId, nextContent);
-                if (!appliedViaMonaco) {
-                  if (realtime.yjsManager.getDocIfLoaded(fileId)) {
-                    realtime.yjsManager.replaceContent(fileId, nextContent, 'ai-apply');
-                  } else {
-                    handleContentEdit(fileId, nextContent);
-                  }
-                }
-                void saveFileNow(fileId);
-              }}
-              onInsertCodeAtCursor={(fileId, text) => {
-                const insertedViaMonaco = editorActionsRef.current?.insertAtCursor(fileId, text);
-                if (!insertedViaMonaco) {
-                  const base = draftsRef.current[fileId] ?? loadedContentsRef.current[fileId] ?? '';
-                  const combined = base ? `${base}\n${text}` : text;
-                  if (realtime.yjsManager.getDocIfLoaded(fileId)) {
-                    realtime.yjsManager.replaceContent(fileId, combined, 'ai-insert');
-                  } else {
-                    handleContentEdit(fileId, combined);
-                  }
-                }
-                void saveFileNow(fileId);
-              }}
-              onCreateFileFromAi={async (name, language, content) => {
-                try {
-                  const created = await nodeMutations.createFile.mutateAsync({
-                    name,
-                    language,
-                    parentId: null,
-                  });
-                  realtime.markLocalTreeMutation('node:created', created.node.id);
-                  await nodeMutations.updateContent.mutateAsync({
-                    fileId: created.node.id,
-                    content,
-                  });
-                  setLoadedContents((prev) => ({ ...prev, [created.node.id]: content }));
-                  openFile(created.node.id);
-                  pushToast(`Created ${created.node.name}`, 'success');
-                } catch (err) {
-                  const msg =
-                    err instanceof ApiClientError ? err.userMessage : 'Could not create file.';
-                  pushToast('File creation failed', 'error', msg);
-                }
-              }}
-            />
-          </aside>
-        )}
-
         {/* Editor + Bottom Execution & Xterm Panel */}
         <div className="flex-1 min-w-0 min-h-0 flex flex-col">
           <MonacoCodeEditor
@@ -1657,6 +1862,131 @@ export function WorkspacePage() {
             />
           </div>
         </div>
+        </div>
+
+        {/* Compact AI Drawer Backdrop */}
+        {featureFlags.aiAssistant && isCompactViewport && aiPanelOpen && (
+          <div
+            aria-hidden="true"
+            onClick={closeAiPanel}
+            className="fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px]"
+          />
+        )}
+
+        {/* Right-Side AI Assistant Panel / Compact Drawer (Single Instance) */}
+        {featureFlags.aiAssistant && aiPanelMounted && (
+          <aside
+            ref={aiPanelRef}
+            id="workspace-ai-panel"
+            role={isCompactViewport && aiPanelOpen ? 'dialog' : undefined}
+            aria-modal={isCompactViewport && aiPanelOpen ? true : undefined}
+            aria-label="AI Assistant panel"
+            aria-hidden={!aiPanelOpen}
+            onFocusCapture={() => {
+              aiPanelHadFocusRef.current = true;
+            }}
+            style={
+              !aiPanelOpen
+                ? undefined
+                : isCompactViewport
+                ? { width: 'min(380px, calc(100vw - 24px))' }
+                : { width: `${effectiveAiWidth}px` }
+            }
+            className={
+              !aiPanelOpen
+                ? 'hidden'
+                : isCompactViewport
+                ? 'fixed inset-y-0 right-0 z-50 max-w-full bg-[var(--surface-base)] border-l border-[var(--border-glass-strong)] shadow-[var(--shadow-elevated)] flex flex-row overflow-hidden'
+                : 'shrink-0 border-l border-[var(--border-hairline)] bg-[var(--surface-base)] flex flex-row relative overflow-hidden'
+            }
+          >
+            {!isCompactViewport && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize AI Assistant panel"
+                aria-valuemin={AI_PANEL_MIN_WIDTH}
+                aria-valuemax={maxAiPanelWidth}
+                aria-valuenow={effectiveAiWidth}
+                tabIndex={0}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  startAiResize(e.clientX);
+                }}
+                onKeyDown={handleAiResizeKeyDown}
+                className="w-1.5 -ml-0.5 shrink-0 cursor-col-resize hover:bg-[var(--accent-primary)]/60 focus-visible:bg-[var(--accent-primary)] transition-mechanical z-10"
+              />
+            )}
+            <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+              <AiAssistantPanel
+                projectId={projectId}
+                aiEnabled={projectQuery.data?.settings?.aiEnabled ?? true}
+                activeFile={
+                  activeEditorFile
+                    ? {
+                        id: activeEditorFile.id,
+                        name: activeEditorFile.name,
+                        language: activeEditorFile.language,
+                        content: activeEditorFile.content,
+                      }
+                    : null
+                }
+                activeSelection={editorSelection}
+                latestExecution={latestExecution}
+                permissions={perms}
+                inlineSuggestionsEnabled={inlineSuggestionsEnabled}
+                onToggleInlineSuggestions={setInlineSuggestionsEnabled}
+                onClose={closeAiPanel}
+                closeButtonRef={aiCloseButtonRef}
+                onApplyCodeToActiveFile={(fileId, nextContent) => {
+                  const appliedViaMonaco = editorActionsRef.current?.applyContent(fileId, nextContent);
+                  if (!appliedViaMonaco) {
+                    if (realtime.yjsManager.getDocIfLoaded(fileId)) {
+                      realtime.yjsManager.replaceContent(fileId, nextContent, 'ai-apply');
+                    } else {
+                      handleContentEdit(fileId, nextContent);
+                    }
+                  }
+                  void saveFileNow(fileId);
+                }}
+                onInsertCodeAtCursor={(fileId, text) => {
+                  const insertedViaMonaco = editorActionsRef.current?.insertAtCursor(fileId, text);
+                  if (!insertedViaMonaco) {
+                    const base = draftsRef.current[fileId] ?? loadedContentsRef.current[fileId] ?? '';
+                    const combined = base ? `${base}\n${text}` : text;
+                    if (realtime.yjsManager.getDocIfLoaded(fileId)) {
+                      realtime.yjsManager.replaceContent(fileId, combined, 'ai-insert');
+                    } else {
+                      handleContentEdit(fileId, combined);
+                    }
+                  }
+                  void saveFileNow(fileId);
+                }}
+                onCreateFileFromAi={async (name, language, content) => {
+                  try {
+                    const created = await nodeMutations.createFile.mutateAsync({
+                      name,
+                      language,
+                      parentId: null,
+                    });
+                    realtime.markLocalTreeMutation('node:created', created.node.id);
+                    await nodeMutations.updateContent.mutateAsync({
+                      fileId: created.node.id,
+                      content,
+                    });
+                    setLoadedContents((prev) => ({ ...prev, [created.node.id]: content }));
+                    openFile(created.node.id);
+                    pushToast(`Created ${created.node.name}`, 'success');
+                  } catch (err) {
+                    const msg =
+                      err instanceof ApiClientError ? err.userMessage : 'Could not create file.';
+                    pushToast('File creation failed', 'error', msg);
+                  }
+                }}
+              />
+            </div>
+          </aside>
+        )}
       </div>
 
       {perms.canShareProject && (

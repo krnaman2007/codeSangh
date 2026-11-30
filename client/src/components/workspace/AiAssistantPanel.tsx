@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type Ref } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -13,6 +13,7 @@ import {
   TextCursorInput,
   Trash2,
   Wand2,
+  X,
 } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { aiApi, type AiChatContext, type AiChatMode, type AiConversationSummary } from '../../api/ai.api';
@@ -54,6 +55,8 @@ interface AiAssistantPanelProps {
     language: SupportedLanguage,
     content: string
   ) => Promise<void> | void;
+  onClose?: () => void;
+  closeButtonRef?: Ref<HTMLButtonElement>;
 }
 
 const LANG_EXT_MAP: Record<string, { ext: string; language: SupportedLanguage }> = {
@@ -92,6 +95,8 @@ export function AiAssistantPanel({
   onApplyCodeToActiveFile,
   onInsertCodeAtCursor,
   onCreateFileFromAi,
+  onClose,
+  closeButtonRef,
 }: AiAssistantPanelProps) {
   const { user, refreshUser, updateCurrentUser } = useAuth();
   const { pushToast } = useUiStore();
@@ -395,6 +400,19 @@ export function AiAssistantPanel({
           >
             Ghost: {inlineSuggestionsEnabled && aiEnabled ? 'On' : 'Off'}
           </button>
+
+          {onClose && (
+            <button
+              ref={closeButtonRef}
+              type="button"
+              onClick={onClose}
+              aria-label="Close AI Assistant"
+              title="Close AI Assistant"
+              className="p-1 rounded border border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer transition-mechanical"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
