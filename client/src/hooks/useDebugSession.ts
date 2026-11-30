@@ -653,9 +653,7 @@ export function useDebugSession({
     unavailableError || sessionQueryError || (displayedStatus === 'failed' ? 'Debug session failed.' : null);
 
   let consolePhase: DebugConsolePhase = 'no-session';
-  if (isConnecting && !session) {
-    consolePhase = 'connecting';
-  } else if (isConnecting && isJoining) {
+  if (isConnecting && (!session || !socketConnected || isJoining)) {
     consolePhase = 'connecting';
   } else if (isDisconnected) {
     consolePhase = 'disconnected';
