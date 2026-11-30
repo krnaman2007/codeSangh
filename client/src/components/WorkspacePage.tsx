@@ -68,6 +68,7 @@ import { Dialog, GlassButton, GlassPanel, RoleChip, Skeleton, StatusChip, Toolti
 import { AiAssistantPanel } from './workspace/AiAssistantPanel';
 import { DebugConsolePanel } from './workspace/DebugConsolePanel';
 import { DebugPanel } from './workspace/DebugPanel';
+import { DebugStartChoiceDialog, TopBarDebugButton } from './workspace/TopBarDebugControl';
 import { EnvironmentPanel } from './workspace/EnvironmentPanel';
 import { GitPanel } from './workspace/GitPanel';
 import { VoiceControl } from './workspace/VoiceControl';
@@ -875,8 +876,8 @@ export function WorkspacePage() {
   );
 
   const saveFileNow = useCallback(
-    async (fileId: string) => {
-      if (!perms.canEditCode) return;
+    async (fileId: string): Promise<boolean> => {
+      if (!perms.canEditCode) return false;
       const content = resolveCurrentDocumentContent({
         fileId,
         yjsContent: realtime.yjsManager.getContent(fileId),
@@ -908,7 +909,7 @@ export function WorkspacePage() {
           snapshotDocRev,
           currentDocRev: docRevRef.current[fileId] ?? snapshotDocRev,
         });
-        if (!completion.accept) return;
+        if (!completion.accept) return true;
 
         setLoadedContents((prev) => ({ ...prev, [fileId]: content }));
         if (completion.nextSaveState === 'saved') {
@@ -919,9 +920,10 @@ export function WorkspacePage() {
         if (gitInitializedRef.current) {
           void qc.invalidateQueries({ queryKey: queryKeys.gitStatus(projectId) });
         }
+        return true;
       } catch (err) {
         if (!shouldAcceptSaveFailure({ saveSeq: seq, latestSaveSeq: saveSeqRef.current[fileId] ?? seq })) {
-          return;
+          return false;
         }
         setSaveStates((prev) => ({ ...prev, [fileId]: 'error' }));
         if (!navigator.onLine) {
@@ -929,9 +931,10 @@ export function WorkspacePage() {
         }
         const msg = err instanceof ApiClientError ? err.userMessage : 'Could not save file.';
         pushToast('Save failed', 'error', msg);
+        return false;
       }
     },
-    [nodeMutations.updateContent, perms.canEditCode, pushToast, realtime]
+    [nodeMutations.updateContent, perms.canEditCode, projectId, pushToast, qc, realtime]
   );
 
   const handleContentEdit = useCallback(
@@ -1824,6 +1827,8 @@ export function WorkspacePage() {
             </GlassButton>
           </Tooltip>
 
+          <TopBarDebugButton state={topBarDebugState} onClick={handleDebugControlAction} />
+
           {perms.canShareProject ? (
             <GlassButton variant="glass" size="sm" onClick={() => setShareOpen(true)}>
               <Share2 className="w-3.5 h-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
@@ -2112,7 +2117,9 @@ export function WorkspacePage() {
             onSelectTab={setActiveFileId}
             onCloseTab={closeTab}
             onChangeContent={handleContentEdit}
-            onSaveFile={(fileId) => saveFileNow(fileId)}
+            onSaveFile={async (fileId) => {
+              await saveFileNow(fileId);
+            }}
             onModelAttached={handleModelAttached}
             onSelectionChange={setEditorSelection}
             onRegisterEditorActions={(acts) => {
@@ -2335,6 +2342,33 @@ export function WorkspacePage() {
           canManageCollaborators={perms.canManageCollaborators}
         />
       )}
+
+      <DebugStartChoiceDialog
+        reason={debugChoiceReason}
+        fileName={activeEditorFile?.name ?? null}
+        onClose={() => setDebugChoiceReason(null)}
+        onReconnect={() => {
+          realtime.reconnectNow();
+          setDebugChoiceReason(null);
+        }}
+        onStartAnyway={() => {
+          setDebugChoiceReason(null);
+          void debugSession.handleStart();
+        }}
+        onSaveAndStart={() => {
+          const targetId = activeEditorFile?.id;
+          if (!targetId) {
+            setDebugChoiceReason(null);
+            return;
+          }
+          void saveFileNow(targetId).then((saved) => {
+            if (saved) {
+              setDebugChoiceReason(null);
+              void debugSession.handleStart();
+            }
+          });
+        }}
+      />
 
       <Dialog
         open={leaveConfirmOpen}
