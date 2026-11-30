@@ -120,45 +120,57 @@ test('YjsWorkspaceManager buffers pre-creation remote updates/awareness and pres
   manager.destroyAll();
 });
 
-test('two editors converge while a read-only viewer receives edits and distinct live cursors', () => {
-  const editorA = new YjsWorkspaceManager();
-  const editorB = new YjsWorkspaceManager();
+test('two editors converge while a viewer sees both named, distinct live cursors', () => {
+  const a = new YjsWorkspaceManager();
+  const b = new YjsWorkspaceManager();
   const viewer = new YjsWorkspaceManager();
-  const updatesA: Uint8Array[] = [];
-  const updatesB: Uint8Array[] = [];
-  const awarenessA: Uint8Array[] = [];
-  const awarenessB: Uint8Array[] = [];
+  const aUpdates: Uint8Array[] = [];
+  const bUpdates: Uint8Array[] = [];
+  const aAwareness: Uint8Array[] = [];
+  const bAwareness: Uint8Array[] = [];
+  const aDoc = a.getOrCreateDoc('shared', { id: 'user-a', name: 'Asha' },
+    (_fileId, update) => aUpdates.push(update),
+    (_fileId, update) => aAwareness.push(update));
+  const bDoc = b.getOrCreateDoc('shared', { id: 'user-b', name: 'Bilal' },
+    (_fileId, update) => bUpdates.push(update),
+    (_fileId, update) => bAwareness.push(update));
+  const viewerDoc = viewer.getOrCreateDoc('shared', { id: 'user-c', name: 'Viewer' });
 
-  const a = editorA.getOrCreateDoc('shared-file', { id: 'user-a', name: 'Asha' },
-    (_file, update) => updatesA.push(update), (_file, update) => awarenessA.push(update));
-  const b = editorB.getOrCreateDoc('shared-file', { id: 'user-b', name: 'Bilal' },
-    (_file, update) => updatesB.push(update), (_file, update) => awarenessB.push(update));
-  viewer.getOrCreateDoc('shared-file', { id: 'user-v', name: 'Viewer' });
-
-  a.yText.insert(0, 'A');
-  b.yText.insert(0, 'B');
-  for (const update of updatesA) {
-    editorB.applyRemoteUpdate('shared-file', update);
-    viewer.applyRemoteUpdate('shared-file', update);
+  aDoc.yText.insert(0, 'A');
+  bDoc.yText.insert(0, 'B');
+  for (const update of aUpdates) {
+    b.applyRemoteUpdate('shared', update);
+    viewer.applyRemoteUpdate('shared', update);
   }
-  for (const update of updatesB) {
-    editorA.applyRemoteUpdate('shared-file', update);
-    viewer.applyRemoteUpdate('shared-file', update);
+  for (const update of bUpdates) {
+    a.applyRemoteUpdate('shared', update);
+    viewer.applyRemoteUpdate('shared', update);
   }
-  assert.equal(editorA.getContent('shared-file'), editorB.getContent('shared-file'));
-  assert.equal(viewer.getContent('shared-file'), editorA.getContent('shared-file'));
+  assert.equal(aDoc.yText.toString(), bDoc.yText.toString());
+  assert.equal(viewerDoc.yText.toString(), aDoc.yText.toString());
+  assert.equal(viewerDoc.yText.length, 2);
 
-  editorA.broadcastLocalAwareness('shared-file');
-  editorB.broadcastLocalAwareness('shared-file');
-  viewer.applyRemoteAwareness('shared-file', awarenessA.at(-1)!);
-  viewer.applyRemoteAwareness('shared-file', awarenessB.at(-1)!);
-  const viewerEntry = viewer.getDocIfLoaded('shared-file')!;
-  const css = renderRemoteCursorStyles(viewerEntry.awareness, viewerEntry.doc.clientID);
+  aDoc.awareness.setLocalStateField('selection', {
+    anchor: Y.createRelativePositionFromTypeIndex(aDoc.yText, 0),
+    head: Y.createRelativePositionFromTypeIndex(aDoc.yText, 0),
+  });
+  bDoc.awareness.setLocalStateField('selection', {
+    anchor: Y.createRelativePositionFromTypeIndex(bDoc.yText, 1),
+    head: Y.createRelativePositionFromTypeIndex(bDoc.yText, 1),
+  });
+  a.broadcastLocalAwareness('shared');
+  b.broadcastLocalAwareness('shared');
+  viewer.applyRemoteAwareness('shared', aAwareness.at(-1)!);
+  viewer.applyRemoteAwareness('shared', bAwareness.at(-1)!);
+  assert.ok(viewerDoc.awareness.getStates().get(aDoc.doc.clientID)?.selection);
+  assert.ok(viewerDoc.awareness.getStates().get(bDoc.doc.clientID)?.selection);
+  const css = renderRemoteCursorStyles(viewerDoc.awareness, viewerDoc.doc.clientID);
   assert.match(css, /Asha/);
   assert.match(css, /Bilal/);
   assert.match(css, /#818CF8/);
   assert.match(css, /#2DD4BF/);
-  editorA.destroyAll();
-  editorB.destroyAll();
+
+  a.destroyAll();
+  b.destroyAll();
   viewer.destroyAll();
 });
