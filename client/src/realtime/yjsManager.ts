@@ -293,7 +293,7 @@ export class YjsWorkspaceManager {
     refreshCursorStyles();
 
     void import('y-monaco').then(({ MonacoBinding: RuntimeMonacoBinding }) => {
-      if (cancelled || this.entries.get(fileId) !== entry) return;
+      if (cancelled || this.entries.get(fileId) !== entry || model.isDisposed()) return;
       activeBinding = new RuntimeMonacoBinding(
         entry.yText,
         model,
@@ -309,6 +309,10 @@ export class YjsWorkspaceManager {
           head: Y.createRelativePositionFromTypeIndex(entry.yText, offset),
         });
       }
+      refreshCursorStyles();
+      (
+        activeBinding as unknown as { _rerenderDecorations?: () => void }
+      )._rerenderDecorations?.();
       this.broadcastLocalAwareness(fileId);
     });
 
@@ -320,6 +324,14 @@ export class YjsWorkspaceManager {
         entry.awareness.setLocalStateField('selection', null);
       }
       if (activeBinding && entry.binding === activeBinding) {
+        const prevDecorations = (
+          activeBinding as unknown as {
+            _decorations?: Map<monaco.editor.IStandaloneCodeEditor, string[]>;
+          }
+        )._decorations?.get(editor);
+        if (prevDecorations?.length && !model.isDisposed()) {
+          editor.deltaDecorations(prevDecorations, []);
+        }
         activeBinding.destroy();
         entry.binding = null;
       }

@@ -50,6 +50,28 @@ if (typeof nodeModule.registerHooks === 'function') {
           `,
         };
       }
+      if (url.includes('/y-monaco/')) {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: `
+            export class MonacoBinding {
+              constructor(ytext, monacoModel, editors = new Set(), awareness = null) {
+                this.ytext = ytext;
+                this.monacoModel = monacoModel;
+                this.editors = editors;
+                this.awareness = awareness;
+                this._decorations = new Map();
+                if (monacoModel && ytext && monacoModel.getValue() !== ytext.toString()) {
+                  monacoModel.setValue(ytext.toString());
+                }
+              }
+              _rerenderDecorations() {}
+              destroy() {}
+            }
+          `,
+        };
+      }
       if (url.includes('/monaco-editor/')) {
         return {
           format: 'module',
@@ -77,10 +99,15 @@ if (typeof nodeModule.registerHooks === 'function') {
                   _disposed: false,
                   getValue() { return this._val; },
                   setValue(v) { this._val = String(v); this._ver++; },
+                  getLanguageId() { return this._lang; },
                   getValueInRange() { return this._val; },
                   getVersionId() { return this._ver; },
                   getOffsetAt() { return this._val.length; },
+                  getPositionAt() { return { lineNumber: 1, column: 1 }; },
                   getFullModelRange() { return new Range(1, 1, 1, 1); },
+                  applyEdits() { return []; },
+                  onDidChangeContent() { return new Disposable(); },
+                  onWillDispose() { return new Disposable(); },
                   isDisposed() { return this._disposed; },
                   dispose() { this._disposed = true; },
                 };
@@ -106,6 +133,7 @@ if (typeof nodeModule.registerHooks === 'function') {
                   trigger() {},
                   getSelection: () => new Range(1, 1, 1, 1),
                   getPosition: () => ({ lineNumber: 1, column: 1 }),
+                  deltaDecorations: () => [],
                   createDecorationsCollection: () => ({ set() {}, clear() {} }),
                   onDidChangeModelContent: () => new Disposable(),
                   onDidChangeCursorPosition: () => new Disposable(),

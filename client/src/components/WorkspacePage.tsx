@@ -191,6 +191,8 @@ export function WorkspacePage() {
   const [shareOpen, setShareOpen] = useState(false);
   const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
   const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
+  const [onlineRosterOpen, setOnlineRosterOpen] = useState(false);
+  const onlineRosterRef = useRef<HTMLDivElement | null>(null);
   const [accessRevoked, setAccessRevoked] = useState(false);
   const [inlineSuggestionsEnabled, setInlineSuggestionsEnabled] = useState(() =>
     Boolean((user?.preferences as { aiSuggestions?: boolean } | undefined)?.aiSuggestions ?? true)
@@ -710,7 +712,7 @@ export function WorkspacePage() {
       docRevRef.current[fid] = (docRevRef.current[fid] ?? 0) + 1;
       setDrafts((prev) => ({ ...prev, [fid]: content }));
       setSaveStates((prev) => ({ ...prev, [fid]: 'dirty' }));
-      if (!navigator.onLine) {
+      if (navigator.onLine === false) {
         realtime.recordOfflineEdit();
       }
     },
@@ -795,12 +797,47 @@ export function WorkspacePage() {
     return set;
   }, [yjsManagedDocIds, realtime.syncedFileIds, activeFileId]);
 
+  const onlineParticipants = useMemo(() => {
+    if (realtime.participants.length > 0) return realtime.participants;
+    if (realtime.connectionState === 'connected' && user) {
+      return [
+        {
+          userId: user.id,
+          name: user.name,
+          email: user.email,
+          avatarColor: user.avatarColor,
+          role,
+          activeFileId,
+        },
+      ];
+    }
+    return [];
+  }, [activeFileId, realtime.connectionState, realtime.participants, role, user]);
+
+  useEffect(() => {
+    if (!onlineRosterOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (onlineRosterRef.current && !onlineRosterRef.current.contains(e.target as Node)) {
+        setOnlineRosterOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOnlineRosterOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [onlineRosterOpen]);
+
   const activeFileSynced = Boolean(activeFileId && realtime.syncedFileIds.has(activeFileId));
-  const onlineUserIds = realtime.participants.map((participant) => participant.userId);
-  const fileUserIds = realtime.participants
+  const onlineUserIds = onlineParticipants.map((participant) => participant.userId);
+  const fileUserIds = onlineParticipants
     .filter((participant) => participant.activeFileId === activeFileId)
     .map((participant) => participant.userId);
-  const collaboratorsInFile = realtime.participants
+  const collaboratorsInFile = onlineParticipants
     .filter((participant) => participant.userId !== user?.id && participant.activeFileId === activeFileId)
     .map((participant) => ({
       userId: participant.userId,
@@ -811,7 +848,9 @@ export function WorkspacePage() {
   const handleModelAttached = useCallback(
     ({ editor, model, fileId }: MonacoModelBindingContext) => {
       const hasDoc = Boolean(realtime.yjsManager.getDocIfLoaded(fileId));
-      if ((!activeFileSynced && !hasDoc) || !user) {
+      const readyForLiveAttach =
+        activeFileSynced || (realtime.connectionState !== 'connected' && hasDoc);
+      if (!readyForLiveAttach || !user) {
         return;
       }
       realtime.yjsManager.getOrCreateDoc(
@@ -839,7 +878,16 @@ export function WorkspacePage() {
       setYjsManagedDocIds((prev) => (prev.includes(fileId) ? prev : [...prev, fileId]));
       return realtime.yjsManager.attachMonaco(fileId, editor, model);
     },
-    [activeFileSynced, projectId, realtime.yjsManager, realtime.recordOfflineEdit, realtime.socketRef, user?.id, user?.name]
+    [
+      activeFileSynced,
+      projectId,
+      realtime.connectionState,
+      realtime.yjsManager,
+      realtime.recordOfflineEdit,
+      realtime.socketRef,
+      user?.id,
+      user?.name,
+    ]
   );
 
   const openFile = useCallback((fileId: string) => {
@@ -1687,22 +1735,90 @@ export function WorkspacePage() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {realtime.participants.length > 0 && (
-            <div
-              className="hidden sm:flex items-center -space-x-1.5 mr-1"
-              aria-label={`${realtime.participants.length} collaborators online`}
-            >
-              {realtime.participants.slice(0, 4).map((p) => (
+          {onlineParticipants.length > 0 && (
+            <div ref={onlineRosterRef} className="relative flex items-center mr-0.5">
+              <button
+                type="button"
+                onClick={() => setOnlineRosterOpen((prev) => !prev)}
+                aria-label={`${onlineParticipants.length} collaborators online`}
+                aria-expanded={onlineRosterOpen}
+                title={onlineParticipants.map((p) => `${p.name} (${p.role})`).join(', ')}
+                className="flex items-center -space-x-1.5 rounded-full p-0.5 hover:bg-white/[0.06] transition-mechanical cursor-pointer"
+              >
+                {onlineParticipants.slice(0, isCompactViewport ? 3 : 5).map((p) => (
+                  <div
+                    key={p.userId}
+                    className="relative w-6 h-6 rounded-full bg-[var(--surface-hover)] border border-white/[0.16] flex items-center justify-center text-[10px] font-mono font-semibold text-[var(--text-primary)]"
+                    style={{
+                      borderColor: getCollaboratorColor(
+                        p.userId,
+                        p.activeFileId === activeFileId ? fileUserIds : onlineUserIds
+                      ),
+                    }}
+                  >
+                    {getInitials(p.name)}
+                    <span className="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-[var(--state-success)] ring-1 ring-[var(--surface-canvas)]" />
+                  </div>
+                ))}
+                {onlineParticipants.length > (isCompactViewport ? 3 : 5) && (
+                  <span className="w-6 h-6 rounded-full bg-[var(--surface-elevated)] border border-white/[0.16] flex items-center justify-center text-[10px] font-mono text-[var(--text-secondary)]">
+                    +{onlineParticipants.length - (isCompactViewport ? 3 : 5)}
+                  </span>
+                )}
+              </button>
+
+              {onlineRosterOpen && (
                 <div
-                  key={p.userId}
-                  title={`${p.name} (${p.role}) — Online`}
-                  className="relative w-6 h-6 rounded-full bg-[var(--surface-hover)] border border-white/[0.14] flex items-center justify-center text-[10px] font-mono text-[var(--text-primary)]"
-                  style={{ borderColor: getCollaboratorColor(p.userId, p.activeFileId === activeFileId ? fileUserIds : onlineUserIds) }}
+                  role="dialog"
+                  aria-label="Online project collaborators"
+                  className="absolute right-0 top-9 z-50 w-64 rounded-lg glass-surface-elevated border border-[var(--border-glass-strong)] p-2 shadow-[var(--shadow-elevated)]"
                 >
-                  {getInitials(p.name)}
-                  <span className="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-[var(--state-success)] ring-1 ring-[var(--surface-canvas)]" />
+                  <div className="px-2 py-1 border-b border-[var(--border-hairline)] flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
+                    <span>Online in project</span>
+                    <span className="font-mono text-[10px] text-[var(--state-success)]">
+                      {onlineParticipants.length} online
+                    </span>
+                  </div>
+                  <ul className="mt-1.5 max-h-56 overflow-y-auto space-y-1">
+                    {onlineParticipants.map((p) => {
+                      const activeFileName = p.activeFileId
+                        ? treeNodes.find((n) => n.id === p.activeFileId)?.name
+                        : undefined;
+                      const dotColor = getCollaboratorColor(
+                        p.userId,
+                        p.activeFileId === activeFileId ? fileUserIds : onlineUserIds
+                      );
+                      return (
+                        <li
+                          key={p.userId}
+                          className="px-2 py-1.5 rounded-md bg-white/[0.02] flex items-center justify-between gap-2 text-[11px]"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="w-5 h-5 rounded-full bg-[var(--surface-hover)] border flex items-center justify-center text-[9px] font-mono text-[var(--text-primary)] shrink-0"
+                              style={{ borderColor: dotColor }}
+                            >
+                              {getInitials(p.name)}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="truncate font-medium text-[var(--text-primary)]">
+                                {p.name}
+                                {p.userId === user?.id ? ' (You)' : ''}
+                              </div>
+                              {activeFileName && (
+                                <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                                  Editing {activeFileName}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          <RoleChip role={p.role} />
+                        </li>
+                      );
+                    })}
+                  </ul>
                 </div>
-              ))}
+              )}
             </div>
           )}
 
@@ -1721,7 +1837,8 @@ export function WorkspacePage() {
             {realtime.connectionState === 'connected' ? (
               <>
                 <Wifi className="w-3 h-3" strokeWidth={1.75} />
-                <span>Live · {realtime.participants.length} online</span>
+                <span className="sm:hidden">Live · {onlineParticipants.length}</span>
+                <span className="hidden sm:inline">Live · {onlineParticipants.length} online</span>
               </>
             ) : realtime.connectionState === 'offline' ? (
               <>

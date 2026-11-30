@@ -32,7 +32,16 @@ export function isSocketAuthError(err: unknown): boolean {
   return /token_expired|auth_required|401/i.test(msg);
 }
 
+let socketFactoryOverride: (() => Socket) | null = null;
+
+export function setSocketFactoryForTests(factory: (() => Socket) | null): void {
+  socketFactoryOverride = factory;
+}
+
 export function createWorkspaceSocket(): Socket {
+  if (socketFactoryOverride) {
+    return socketFactoryOverride();
+  }
   const url = clientEnv.socketUrl || undefined;
   return io(url, {
     path: '/socket.io',

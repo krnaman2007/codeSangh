@@ -187,6 +187,8 @@ export function MonacoCodeEditor({
   const modelsRef = useRef<Map<string, monaco.editor.ITextModel>>(new Map());
   const suppressingChangeRef = useRef(false);
   const decorationsRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
+  const editorCleanupRef = useRef<(() => void) | null>(null);
+  const aiCompleteBackoffUntilRef = useRef<number>(0);
 
   const [cursorCoords, setCursorCoords] = useState({ line: 1, col: 1 });
   const [showHtmlPreview, setShowHtmlPreview] = useState(true);
@@ -205,9 +207,11 @@ export function MonacoCodeEditor({
   const yjsManagedRef = useRef(yjsManagedFileIds);
   yjsManagedRef.current = yjsManagedFileIds;
 
-  // Mount Monaco Editor once
+  const hasActiveFile = Boolean(activeFile);
+
+  // Mount Monaco Editor once container exists (handles cold loads where activeFile starts null)
   useEffect(() => {
-    if (!containerRef.current) return;
+    if (editorRef.current || !containerRef.current) return;
     ensureMonacoEnvironment();
 
     const editor = monaco.editor.create(containerRef.current, {
@@ -223,7 +227,7 @@ export function MonacoCodeEditor({
       renderWhitespace: 'selection',
       smoothScrolling: false,
       glyphMargin: true,
-      padding: { top: 12, bottom: 12 },
+      padding: { top: 20, bottom: 12 },
       readOnly: !canEditCode,
       ariaLabel: 'Source code editor',
     });
@@ -307,18 +311,23 @@ export function MonacoCodeEditor({
       }
     });
 
-    return () => {
+    const disposables = [cursorDisposable, selectionDisposable, contentDisposable, mouseDisposable];
+    editorCleanupRef.current = () => {
       onRegisterEditorActionsRef.current?.(null);
-      cursorDisposable.dispose();
-      selectionDisposable?.dispose();
-      contentDisposable.dispose();
-      mouseDisposable.dispose();
+      for (const d of disposables) d?.dispose();
       for (const model of modelsRef.current.values()) {
         model.dispose();
       }
       modelsRef.current.clear();
       editor.dispose();
       editorRef.current = null;
+    };
+  }, [hasActiveFile]);
+
+  useEffect(() => {
+    return () => {
+      editorCleanupRef.current?.();
+      editorCleanupRef.current = null;
     };
   }, []);
 
@@ -344,6 +353,7 @@ export function MonacoCodeEditor({
         provideInlineCompletions(model, position, _context, token) {
           const currentFile = activeFileRef.current;
           if (!currentFile) return { items: [] };
+          if (Date.now() < aiCompleteBackoffUntilRef.current) return { items: [] };
 
           // Skip if selection is non-empty or file has < 3 chars
           const selection = editorRef.current?.getSelection();
@@ -412,7 +422,11 @@ export function MonacoCodeEditor({
                     },
                   ],
                 });
-              } catch {
+              } catch (err) {
+                const status = (err as { status?: number } | null)?.status;
+                if (status === 503 || status === 403 || status === 429) {
+                  aiCompleteBackoffUntilRef.current = Date.now() + 60_000;
+                }
                 // Silent fallback: keep Monaco local completions only
                 resolve({ items: [] });
               } finally {
@@ -488,17 +502,6 @@ export function MonacoCodeEditor({
     languages,
     yjsManagedFileIds,
   ]);
-
-  useEffect(() => {
-    const editor = editorRef.current;
-    if (!editor || !activeFile || activeFile.isLoading) return;
-    const model = modelsRef.current.get(activeFile.id);
-    if (!model || editor.getModel() !== model) return;
-    const cleanup = onModelAttached?.({ editor, model, fileId: activeFile.id });
-    return () => {
-      if (typeof cleanup === 'function') cleanup();
-    };
-  }, [activeFile?.id, activeFile?.isLoading, onModelAttached]);
 
   useEffect(() => {
     const editor = editorRef.current;
@@ -684,16 +687,17 @@ export function MonacoCodeEditor({
           <span
             role="status"
             aria-label={liveConnected ? `${collaboratorsInFile.length} other people viewing this file live` : 'Live cursors unavailable'}
-            className="hidden sm:inline-flex items-center gap-1.5 text-[var(--text-secondary)]"
+            className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]"
           >
             <Eye className="w-3 h-3" strokeWidth={1.5} />
-            <span>Live cursors: {liveConnected ? 'On' : 'Off'}</span>
+            <span className="hidden sm:inline">Live cursors: {liveConnected ? 'On' : 'Off'}</span>
+            <span className="sm:hidden">{liveConnected ? 'Live' : 'Off'}</span>
             {liveConnected && <span>· {collaboratorsInFile.length} here</span>}
           </span>
-          {liveConnected && collaboratorsInFile.slice(0, 2).map((collaborator) => (
+          {liveConnected && collaboratorsInFile.slice(0, 3).map((collaborator) => (
             <span
               key={collaborator.userId}
-              className="hidden lg:inline-flex items-center gap-1 truncate max-w-[100px]"
+              className="hidden sm:inline-flex items-center gap-1 truncate max-w-[100px]"
               title={`${collaborator.name} is viewing this file`}
             >
               <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: collaborator.color }} />
