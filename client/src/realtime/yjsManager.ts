@@ -27,7 +27,7 @@ type AwarenessChangeCallback = (fileId: string, update: Uint8Array) => void;
 type ContentChangeListener = (fileId: string, content: string, origin: YjsChangeOrigin) => void;
 
 export function pickCollaboratorColor(userId: string): string {
-  const palette = ['#5E5CE6', '#14B8A6', '#F59E0B', '#EC4899', '#38BDF8', '#A78BFA'];
+  const palette = ['#818CF8', '#2DD4BF', '#FBBF24', '#F472B6', '#38BDF8', '#C4B5FD'];
   let hash = 0;
   for (let i = 0; i < userId.length; i++) {
     hash = (hash * 31 + userId.charCodeAt(i)) | 0;
@@ -268,13 +268,22 @@ export class YjsWorkspaceManager {
     );
   }
 
+  broadcastLocalAwareness(fileId: string): void {
+    const entry = this.entries.get(fileId);
+    if (!entry?.awareness.getLocalState()) return;
+    this.callbacks.get(fileId)?.onAwarenessChange?.(
+      fileId,
+      encodeAwarenessUpdate(entry.awareness, [entry.doc.clientID])
+    );
+  }
+
   attachMonaco(
     fileId: string,
     editor: monaco.editor.IStandaloneCodeEditor,
     model: monaco.editor.ITextModel
   ): () => void {
     const entry = this.entries.get(fileId);
-    if (!entry) return () => {};
+    if (!entry) return () => { };
 
     if (entry.binding) {
       entry.binding.destroy();
@@ -283,6 +292,14 @@ export class YjsWorkspaceManager {
 
     let cancelled = false;
     let activeBinding: MonacoBinding | null = null;
+    const cursorStyles = document.createElement('style');
+    cursorStyles.dataset.devsyncCursors = fileId;
+    document.head.appendChild(cursorStyles);
+    const refreshCursorStyles = () => {
+      cursorStyles.textContent = renderRemoteCursorStyles(entry.awareness, entry.doc.clientID);
+    };
+    entry.awareness.on('change', refreshCursorStyles);
+    refreshCursorStyles();
     const cursorStyles = document.createElement('style');
     cursorStyles.dataset.devsyncCursors = fileId;
     document.head.appendChild(cursorStyles);
@@ -310,10 +327,21 @@ export class YjsWorkspaceManager {
         });
       }
       this.broadcastLocalAwareness(fileId);
+      const position = editor.getPosition();
+      if (position) {
+        const offset = model.getOffsetAt(position);
+        entry.awareness.setLocalStateField('selection', {
+          anchor: Y.createRelativePositionFromTypeIndex(entry.yText, offset),
+          head: Y.createRelativePositionFromTypeIndex(entry.yText, offset),
+        });
+      }
+      this.broadcastLocalAwareness(fileId);
     });
 
     return () => {
       cancelled = true;
+      entry.awareness.off('change', refreshCursorStyles);
+      cursorStyles.remove();
       entry.awareness.off('change', refreshCursorStyles);
       cursorStyles.remove();
       if (entry.awareness) {

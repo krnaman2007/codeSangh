@@ -9,6 +9,7 @@ import {
   shouldAcceptSaveFailure,
 } from './documentCoordinator';
 import { YjsWorkspaceManager, renderRemoteCursorStyles } from './yjsManager';
+import { YjsWorkspaceManager, renderRemoteCursorStyles } from './yjsManager';
 
 test('Document coordinator keeps current text unified and guards stale hydration & out-of-order saves', () => {
   // 1. Live Y.Doc content wins over stale draft or loaded baseline across Monaco, Run, Preview, AI

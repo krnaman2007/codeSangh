@@ -130,6 +130,7 @@ export function useRealtimeWorkspace({
             stateVector: Array.from(sv),
           });
           yjsManagerRef.current?.broadcastLocalAwareness(fid);
+          yjsManagerRef.current?.broadcastLocalAwareness(fid);
         }
       });
     },
@@ -395,6 +396,12 @@ export function useRealtimeWorkspace({
         yjsManagerRef.current?.applyRemoteAwareness(payload.fileId, bytes);
       }
     );
+
+    socket.on(SOCKET_EVENTS.FILE_AWARENESS_REQUEST, (payload: { fileId?: string }) => {
+      if (payload?.fileId && payload.fileId === activeFileRef.current) {
+        yjsManagerRef.current?.broadcastLocalAwareness(payload.fileId);
+      }
+    });
 
     socket.on(SOCKET_EVENTS.FILE_AWARENESS_REQUEST, (payload: { fileId?: string }) => {
       if (payload?.fileId && payload.fileId === activeFileRef.current) {

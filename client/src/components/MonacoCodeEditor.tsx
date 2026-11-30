@@ -421,7 +421,7 @@ export function MonacoCodeEditor({
             }, delayMs);
           });
         },
-        disposeInlineCompletions() {},
+        disposeInlineCompletions() { },
       }
     );
 
@@ -500,6 +500,17 @@ export function MonacoCodeEditor({
     };
   }, [activeFile?.id, activeFile?.isLoading, onModelAttached]);
 
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || !activeFile || activeFile.isLoading) return;
+    const model = modelsRef.current.get(activeFile.id);
+    if (!model || editor.getModel() !== model) return;
+    const cleanup = onModelAttached?.({ editor, model, fileId: activeFile.id });
+    return () => {
+      if (typeof cleanup === 'function') cleanup();
+    };
+  }, [activeFile?.id, activeFile?.isLoading, onModelAttached]);
+
   // Sync breakpoint & debug line decorations
   useEffect(() => {
     if (!decorationsRef.current || !activeFile) return;
@@ -539,10 +550,10 @@ export function MonacoCodeEditor({
   const htmlPreviewResult =
     isHtmlFile && activeFile
       ? buildSandboxedHtmlSrcDoc(
-          activeFile.content,
-          activeFile.path || activeFile.name,
-          previewAssetFiles ?? {}
-        )
+        activeFile.content,
+        activeFile.path || activeFile.name,
+        previewAssetFiles ?? {}
+      )
       : null;
 
   const requestCloseTab = (fileId: string) => {
@@ -606,11 +617,10 @@ export function MonacoCodeEditor({
               key={file.id}
               role="tab"
               aria-selected={isCurrent}
-              className={`group flex items-center gap-2 h-full px-3.5 border-r border-[var(--border-hairline)] text-[12px] font-mono transition-mechanical shrink-0 ${
-                isCurrent
+              className={`group flex items-center gap-2 h-full px-3.5 border-r border-[var(--border-hairline)] text-[12px] font-mono transition-mechanical shrink-0 ${isCurrent
                   ? 'bg-[var(--surface-base)] text-[var(--text-primary)] border-t-2 border-t-[var(--accent-primary)]'
                   : 'bg-[var(--surface-canvas)] text-[var(--text-secondary)] hover:bg-[var(--surface-base)]/60 hover:text-[var(--text-primary)] border-t-2 border-t-transparent'
-              }`}
+                }`}
             >
               <button
                 type="button"
