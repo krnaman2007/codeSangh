@@ -34,7 +34,7 @@ import { nodesApi } from '../api/nodes.api';
 import { ApiClientError } from '../api/errors';
 import type { ApiExecutionFallback, ApiExecutionRecord } from '../api/types';
 import { featureFlags } from '../config/features';
-import { useActiveDebugSessionQuery, useBreakpointsQuery, useDebugMutations } from '../hooks/useDebugAndGit';
+import { useBreakpointsQuery, useDebugMutations } from '../hooks/useDebugAndGit';
 import { useDebugSession } from '../hooks/useDebugSession';
 import { useGitRepoQuery, useGitStatusQuery } from '../hooks/useDebugAndGit';
 import { queryKeys } from '../lib/queryClient';
@@ -54,6 +54,7 @@ import { useUiStore } from '../state/uiStore';
 import type { FileNode, Project, SupportedLanguage } from '../types/devsync';
 import { getNodeBreadcrumb, getNodePath, getSortedChildren } from '../utils/fileTree';
 import { extractHtmlAssetRefs } from '../utils/htmlPreview';
+import { resolveTopBarDebugState, type DebugUnsafeChoiceReason } from '../utils/debugControl';
 import { detectPlatform, matchWorkspaceShortcut } from '../utils/shortcuts';
 import { BrandLogo } from './BrandMark';
 import { AccountSettingsDialog } from './AccountSettingsDialog';
@@ -487,8 +488,8 @@ export function WorkspacePage() {
 
   const activeFileDetailQuery = useFileDetailQuery(projectId, activeFileId);
   const breakpointsQuery = useBreakpointsQuery(projectId, activeFileId, featureFlags.debug);
-  const activeDebugQuery = useActiveDebugSessionQuery(projectId, featureFlags.debug);
   const debugMutations = useDebugMutations(projectId);
+  const [debugChoiceReason, setDebugChoiceReason] = useState<DebugUnsafeChoiceReason>(null);
 
   useEffect(() => {
     setOpenTabIds([]);
@@ -964,6 +965,73 @@ export function WorkspacePage() {
     return 'run';
   }, [activeNode?.language, languages]);
 
+  const activeLanguageDebuggable = useMemo(() => {
+    if (!activeNode?.language) return false;
+    const reg = languages.find((l) => l.key === activeNode.language);
+    if (reg && typeof reg.debug === 'boolean') return reg.debug;
+    return activeLanguageMode === 'run';
+  }, [activeLanguageMode, activeNode?.language, languages]);
+
+  const topBarDebugState = useMemo(
+    () =>
+      resolveTopBarDebugState({
+        featureEnabled: featureFlags.debug,
+        canDebug: perms.canDebug,
+        permissionDenialReason: perms.denialReason('debug'),
+        activeFile: activeDebugFileMeta,
+        activeLanguageDebuggable,
+        activeFileSaveState: activeFileId ? saveStates[activeFileId] : undefined,
+        debugSession,
+      }),
+    [
+      activeDebugFileMeta,
+      activeFileId,
+      activeLanguageDebuggable,
+      debugSession,
+      perms,
+      saveStates,
+    ]
+  );
+
+  const handleDebugControlAction = useCallback(() => {
+    if (!featureFlags.debug) return;
+    if (topBarDebugState.hasActiveSession) {
+      openLeftPanel('debug');
+      return;
+    }
+    if (!perms.canDebug) {
+      pushToast('Debug restricted', 'error', perms.denialReason('debug'));
+      return;
+    }
+    if (!activeDebugFileMeta) {
+      pushToast('No file selected', 'info', 'Open a debuggable file first.');
+      return;
+    }
+    if (!activeLanguageDebuggable) {
+      pushToast(
+        'Not debuggable',
+        'info',
+        `${activeDebugFileMeta.name} (${activeDebugFileMeta.language}) cannot be debugged directly.`
+      );
+      return;
+    }
+    openLeftPanel('debug');
+    if (topBarDebugState.unsafeChoiceReason) {
+      setDebugChoiceReason(topBarDebugState.unsafeChoiceReason);
+      return;
+    }
+    void debugSession.handleStart();
+  }, [
+    activeDebugFileMeta,
+    activeLanguageDebuggable,
+    debugSession,
+    openLeftPanel,
+    perms,
+    pushToast,
+    topBarDebugState.hasActiveSession,
+    topBarDebugState.unsafeChoiceReason,
+  ]);
+
   const handleRunActiveFile = useCallback(async () => {
     if (!perms.canRunCode) {
       pushToast('Execution blocked', 'error', perms.denialReason('runCode'));
@@ -1192,18 +1260,14 @@ export function WorkspacePage() {
         case 'debug-step-into':
         case 'debug-step-out': {
           e.preventDefault();
-          const activeDbg = activeDebugQuery.data?.session;
-          const sock = realtime.socketRef.current;
-          if (action === 'debug-continue' && !activeDbg && activeFileId && perms.canDebug && featureFlags.debug) {
-            openLeftPanel('debug');
-            void debugMutations.startSession
-              .mutateAsync({ fileId: activeFileId, breakpoints: activeBreakpointLines })
-              .catch(() => {});
+          if (!featureFlags.debug || !perms.canDebug) break;
+          if (action === 'debug-continue' && !topBarDebugState.hasActiveSession) {
+            handleDebugControlAction();
             break;
           }
-          if (!activeDbg || !sock?.connected || !perms.canDebug) break;
+          if (!topBarDebugState.hasActiveSession) break;
           if (action === 'debug-stop') {
-            void debugMutations.stopSession.mutateAsync(activeDbg.id).catch(() => {});
+            void debugSession.handleStop();
             break;
           }
           const cmd =
@@ -1214,7 +1278,15 @@ export function WorkspacePage() {
               : action === 'debug-step-into'
               ? 'stepIn'
               : 'stepOut';
-          sock.emit('debug:request', { sessionId: activeDbg.id, command: cmd });
+          const label =
+            action === 'debug-continue'
+              ? 'Continue'
+              : action === 'debug-step-over'
+              ? 'Step Over'
+              : action === 'debug-step-into'
+              ? 'Step Into'
+              : 'Step Out';
+          debugSession.handleDapCommand(label, cmd);
           break;
         }
       }
@@ -1223,15 +1295,13 @@ export function WorkspacePage() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    activeBreakpointLines,
-    activeDebugQuery.data?.session,
     activeFileId,
     aiPanelOpen,
     bottomTab,
     closeAiPanel,
-    debugMutations.startSession,
-    debugMutations.stopSession,
+    debugSession,
     explorerFocused,
+    handleDebugControlAction,
     handleRunActiveFile,
     handleToggleBreakpoint,
     isCompactViewport,
@@ -1240,10 +1310,10 @@ export function WorkspacePage() {
     perms.canDebug,
     perms.canEditCode,
     perms.canManageFiles,
-    realtime.socketRef,
     saveFileNow,
     setCommandPaletteOpen,
     toggleLeftPanel,
+    topBarDebugState.hasActiveSession,
   ]);
 
   const treePathToNodeId = useMemo(() => {
