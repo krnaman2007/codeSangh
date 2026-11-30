@@ -440,7 +440,7 @@ export function MonacoCodeEditor({
     }
   }, [openFiles]);
 
-  // Create/update and attach model for activeFile
+  // Keep the Monaco model current without tearing down the collaborative binding on each edit.
   useEffect(() => {
     const editor = editorRef.current;
     if (!editor || !activeFile) {
@@ -473,12 +473,6 @@ export function MonacoCodeEditor({
       editor.setModel(model);
     }
 
-    const cleanup = onModelAttached?.({ editor, model, fileId: activeFile.id });
-    return () => {
-      if (typeof cleanup === 'function') {
-        cleanup();
-      }
-    };
   }, [
     activeFile?.id,
     activeFile?.language,
@@ -486,9 +480,19 @@ export function MonacoCodeEditor({
     activeFile?.isLoading,
     activeFile?.name,
     languages,
-    onModelAttached,
     yjsManagedFileIds,
   ]);
+
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || !activeFile || activeFile.isLoading) return;
+    const model = modelsRef.current.get(activeFile.id);
+    if (!model || editor.getModel() !== model) return;
+    const cleanup = onModelAttached?.({ editor, model, fileId: activeFile.id });
+    return () => {
+      if (typeof cleanup === 'function') cleanup();
+    };
+  }, [activeFile?.id, activeFile?.isLoading, onModelAttached]);
 
   // Sync breakpoint & debug line decorations
   useEffect(() => {

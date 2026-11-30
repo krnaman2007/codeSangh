@@ -40,6 +40,7 @@ export const SOCKET_EVENTS = {
   FILE_LANGUAGE: 'file:language',
   FILE_DELETED: 'file:deleted',
   FILE_SAVED: 'file:saved',
+  FILE_AWARENESS_REQUEST: 'file:awareness-request',
   PROJECT_CREATED: 'project:created',
   PROJECT_RENAMED: 'project:renamed',
   PROJECT_DELETED: 'project:deleted',
