@@ -284,7 +284,7 @@ dialog::backdrop {
 .yRemoteSelectionHead::after {
   position: absolute;
   content: attr(data-user-name);
-  top: -16px;
+  top: 100%;
   left: -2px;
   padding: 1px 5px;
   border-radius: 3px 3px 3px 0;
@@ -296,6 +296,7 @@ dialog::backdrop {
   line-height: 14px;
   white-space: nowrap;
   pointer-events: none;
+  z-index: 10;
 }
 
 /* Card hover/focus-within action reveal */
