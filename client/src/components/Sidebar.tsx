@@ -10,8 +10,15 @@ import {
   Bug,
   Mic,
   Sparkles,
+  ArrowUpRight,
 } from 'lucide-react';
+import { featureFlags } from '../config/features';
 import type { UserAccount } from '../types/devsync';
+import {
+  WORKSPACE_MODULES,
+  isWorkspaceModuleEnabled,
+  type WorkspaceModuleId,
+} from '../utils/workspaceModules';
 import { BrandLogo } from './BrandMark';
 
 export type ProjectTabFilter = 'all' | 'owned' | 'shared';
@@ -28,6 +35,14 @@ interface SidebarProps {
   onSignOut: () => void;
   onOpenAccountSettings?: () => void;
   onOpenCommandPalette?: () => void;
+  onOpenModule?: (moduleId: WorkspaceModuleId) => void;
+  activeModuleId?: WorkspaceModuleId | null;
+  moduleFlags?: {
+    git: boolean;
+    debug: boolean;
+    voice: boolean;
+    aiAssistant: boolean;
+  };
 }
 
 const NAV_ITEMS: {
@@ -40,12 +55,12 @@ const NAV_ITEMS: {
     { id: 'shared', label: 'Shared with me', icon: Users },
   ];
 
-const UPCOMING_ITEMS = [
-  { id: 'git', label: 'Git Version Control', icon: GitBranch },
-  { id: 'debug', label: 'Collaborative Debug', icon: Bug },
-  { id: 'voice', label: 'Voice Channels', icon: Mic },
-  { id: 'ai', label: 'AI Code Assistant', icon: Sparkles },
-];
+const MODULE_ICONS: Record<WorkspaceModuleId, typeof GitBranch> = {
+  git: GitBranch,
+  debug: Bug,
+  voice: Mic,
+  ai: Sparkles,
+};
 
 export function Sidebar({
   user,
@@ -59,6 +74,9 @@ export function Sidebar({
   onSignOut,
   onOpenAccountSettings,
   onOpenCommandPalette,
+  onOpenModule,
+  activeModuleId = null,
+  moduleFlags = featureFlags,
 }: SidebarProps) {
   return (
     <aside
@@ -171,7 +189,7 @@ export function Sidebar({
           })}
         </nav>
 
-        {/* Quiet Workspace Capabilities Preview */}
+        {/* Workspace Module Shortcuts */}
         <div className="pt-3 border-t border-[var(--border-hairline)] hidden md:block">
           {!collapsed && (
             <div className="px-2.5 mb-2 flex items-center justify-between">
@@ -181,23 +199,56 @@ export function Sidebar({
               <span className="text-[10px] font-mono text-[var(--text-muted)]">IDE</span>
             </div>
           )}
-          <div className="space-y-0.5">
-            {UPCOMING_ITEMS.map((item) => {
-              const Icon = item.icon;
+          <nav aria-label="Workspace modules" className="space-y-0.5">
+            {WORKSPACE_MODULES.map((item) => {
+              const Icon = MODULE_ICONS[item.id];
+              const enabled = isWorkspaceModuleEnabled(item.id, moduleFlags);
+              const isSelected = activeModuleId === item.id;
               return (
-                <div
+                <button
                   key={item.id}
-                  title={item.label}
-                  className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--text-muted)] select-none"
+                  type="button"
+                  onClick={() => onOpenModule?.(item.id)}
+                  aria-label={enabled ? item.label : `${item.label} (Unavailable)`}
+                  aria-disabled={!enabled || undefined}
+                  aria-pressed={isSelected || undefined}
+                  title={enabled ? item.description : item.unavailableReason}
+                  className={`group w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[12px] transition-mechanical cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] active:scale-[0.99] ${
+                    !enabled
+                      ? 'text-[var(--text-muted)] opacity-60 hover:bg-[var(--surface-hover)]/35'
+                      : isSelected
+                        ? 'sidebar-active-item text-[var(--text-primary)]'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]/60 active:bg-[var(--surface-hover)] border border-transparent'
+                  }`}
                 >
                   <span className="flex items-center gap-2.5 min-w-0">
-                    <Icon className="w-3.5 h-3.5 shrink-0 opacity-70" strokeWidth={1.5} />
+                    <Icon
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        isSelected
+                          ? 'text-[var(--text-primary)]'
+                          : enabled
+                            ? 'text-[var(--text-muted)] group-hover:text-[var(--text-primary)]'
+                            : 'opacity-60'
+                      }`}
+                      strokeWidth={1.5}
+                    />
                     {!collapsed && <span className="truncate">{item.label}</span>}
                   </span>
-                </div>
+                  {!collapsed &&
+                    (enabled ? (
+                      <ArrowUpRight
+                        className="w-3 h-3 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-mechanical shrink-0"
+                        strokeWidth={1.5}
+                      />
+                    ) : (
+                      <span className="text-[10px] font-mono text-[var(--text-muted)] shrink-0">
+                        Off
+                      </span>
+                    ))}
+                </button>
               );
             })}
-          </div>
+          </nav>
         </div>
       </div>
 
