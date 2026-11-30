@@ -118,6 +118,9 @@ interface MonacoCodeEditorProps {
   activeDebugLine?: number | null;
   yjsManagedFileIds?: Set<string>;
   inlineSuggestionsEnabled?: boolean;
+  liveConnected?: boolean;
+  collaboratorsInFile?: Array<{ userId: string; name: string; color: string }>;
+  lastRemoteEditor?: string | null;
 }
 
 const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
@@ -175,6 +178,9 @@ export function MonacoCodeEditor({
   activeDebugLine = null,
   yjsManagedFileIds,
   inlineSuggestionsEnabled = false,
+  liveConnected = false,
+  collaboratorsInFile = [],
+  lastRemoteEditor = null,
 }: MonacoCodeEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
@@ -440,7 +446,7 @@ export function MonacoCodeEditor({
     }
   }, [openFiles]);
 
-  // Create/update and attach model for activeFile
+  // Keep the model current without detaching the Yjs binding on every keystroke.
   useEffect(() => {
     const editor = editorRef.current;
     if (!editor || !activeFile) {
@@ -473,12 +479,6 @@ export function MonacoCodeEditor({
       editor.setModel(model);
     }
 
-    const cleanup = onModelAttached?.({ editor, model, fileId: activeFile.id });
-    return () => {
-      if (typeof cleanup === 'function') {
-        cleanup();
-      }
-    };
   }, [
     activeFile?.id,
     activeFile?.language,
@@ -486,9 +486,19 @@ export function MonacoCodeEditor({
     activeFile?.isLoading,
     activeFile?.name,
     languages,
-    onModelAttached,
     yjsManagedFileIds,
   ]);
+
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || !activeFile || activeFile.isLoading) return;
+    const model = modelsRef.current.get(activeFile.id);
+    if (!model || editor.getModel() !== model) return;
+    const cleanup = onModelAttached?.({ editor, model, fileId: activeFile.id });
+    return () => {
+      if (typeof cleanup === 'function') cleanup();
+    };
+  }, [activeFile?.id, activeFile?.isLoading, onModelAttached]);
 
   // Sync breakpoint & debug line decorations
   useEffect(() => {
@@ -661,6 +671,30 @@ export function MonacoCodeEditor({
         </div>
 
         <div className="flex items-center gap-3 shrink-0">
+          <span
+            role="status"
+            aria-label={liveConnected ? `${collaboratorsInFile.length} other people viewing this file live` : 'Live cursors unavailable'}
+            className="hidden sm:inline-flex items-center gap-1.5 text-[var(--text-secondary)]"
+          >
+            <Eye className="w-3 h-3" strokeWidth={1.5} />
+            <span>Live cursors: {liveConnected ? 'On' : 'Off'}</span>
+            {liveConnected && <span>· {collaboratorsInFile.length} here</span>}
+          </span>
+          {liveConnected && collaboratorsInFile.slice(0, 2).map((collaborator) => (
+            <span
+              key={collaborator.userId}
+              className="hidden lg:inline-flex items-center gap-1 truncate max-w-[100px]"
+              title={`${collaborator.name} is viewing this file`}
+            >
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ backgroundColor: collaborator.color }} />
+              <span className="truncate" style={{ color: collaborator.color }}>{collaborator.name}</span>
+            </span>
+          ))}
+          {liveConnected && lastRemoteEditor && (
+            <span className="hidden md:inline truncate max-w-[150px] text-[#a5b4fc]" title={`${lastRemoteEditor} edited this file`}>
+              {lastRemoteEditor} editing
+            </span>
+          )}
           {isHtmlFile && (
             <button
               type="button"

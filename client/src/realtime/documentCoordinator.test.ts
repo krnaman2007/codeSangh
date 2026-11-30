@@ -8,7 +8,7 @@ import {
   resolveSaveCompletion,
   shouldAcceptSaveFailure,
 } from './documentCoordinator';
-import { YjsWorkspaceManager } from './yjsManager';
+import { YjsWorkspaceManager, renderRemoteCursorStyles } from './yjsManager';
 
 test('Document coordinator keeps current text unified and guards stale hydration & out-of-order saves', () => {
   // 1. Live Y.Doc content wins over stale draft or loaded baseline across Monaco, Run, Preview, AI
@@ -118,4 +118,59 @@ test('YjsWorkspaceManager buffers pre-creation remote updates/awareness and pres
   serverAwareness.destroy();
   serverDoc.destroy();
   manager.destroyAll();
+});
+
+test('two editors converge while a viewer sees both named, distinct live cursors', () => {
+  const a = new YjsWorkspaceManager();
+  const b = new YjsWorkspaceManager();
+  const viewer = new YjsWorkspaceManager();
+  const aUpdates: Uint8Array[] = [];
+  const bUpdates: Uint8Array[] = [];
+  const aAwareness: Uint8Array[] = [];
+  const bAwareness: Uint8Array[] = [];
+  const aDoc = a.getOrCreateDoc('shared', { id: 'user-a', name: 'Asha' },
+    (_fileId, update) => aUpdates.push(update),
+    (_fileId, update) => aAwareness.push(update));
+  const bDoc = b.getOrCreateDoc('shared', { id: 'user-b', name: 'Bilal' },
+    (_fileId, update) => bUpdates.push(update),
+    (_fileId, update) => bAwareness.push(update));
+  const viewerDoc = viewer.getOrCreateDoc('shared', { id: 'user-c', name: 'Viewer' });
+
+  aDoc.yText.insert(0, 'A');
+  bDoc.yText.insert(0, 'B');
+  for (const update of aUpdates) {
+    b.applyRemoteUpdate('shared', update);
+    viewer.applyRemoteUpdate('shared', update);
+  }
+  for (const update of bUpdates) {
+    a.applyRemoteUpdate('shared', update);
+    viewer.applyRemoteUpdate('shared', update);
+  }
+  assert.equal(aDoc.yText.toString(), bDoc.yText.toString());
+  assert.equal(viewerDoc.yText.toString(), aDoc.yText.toString());
+  assert.equal(viewerDoc.yText.length, 2);
+
+  aDoc.awareness.setLocalStateField('selection', {
+    anchor: Y.createRelativePositionFromTypeIndex(aDoc.yText, 0),
+    head: Y.createRelativePositionFromTypeIndex(aDoc.yText, 0),
+  });
+  bDoc.awareness.setLocalStateField('selection', {
+    anchor: Y.createRelativePositionFromTypeIndex(bDoc.yText, 1),
+    head: Y.createRelativePositionFromTypeIndex(bDoc.yText, 1),
+  });
+  a.broadcastLocalAwareness('shared');
+  b.broadcastLocalAwareness('shared');
+  viewer.applyRemoteAwareness('shared', aAwareness.at(-1)!);
+  viewer.applyRemoteAwareness('shared', bAwareness.at(-1)!);
+  assert.ok(viewerDoc.awareness.getStates().get(aDoc.doc.clientID)?.selection);
+  assert.ok(viewerDoc.awareness.getStates().get(bDoc.doc.clientID)?.selection);
+  const css = renderRemoteCursorStyles(viewerDoc.awareness, viewerDoc.doc.clientID);
+  assert.match(css, /Asha/);
+  assert.match(css, /Bilal/);
+  assert.match(css, /#818CF8/);
+  assert.match(css, /#2DD4BF/);
+
+  a.destroyAll();
+  b.destroyAll();
+  viewer.destroyAll();
 });

@@ -243,6 +243,7 @@ export function initSocketServer(httpServer) {
 
       await socket.join(`file:${fileId}`);
       socket.data.joinedFiles.add(fileId);
+      socket.to(`file:${fileId}`).emit(SOCKET_EVENTS.FILE_AWARENESS_REQUEST, { fileId });
 
       const presenceEntry = projectPresence.get(pid)?.get(socket.id);
       if (presenceEntry) {
@@ -347,6 +348,8 @@ export function initSocketServer(httpServer) {
         socket.to(`file:${fileId}`).emit(SOCKET_EVENTS.YJS_UPDATE, {
           fileId,
           update: Array.isArray(update) ? update : Array.from(new Uint8Array(update)),
+          userId: user.id,
+          userName: user.name,
         });
         yjsManager.schedulePersist(fileId, user.id);
         notifyDebugCodeChanged(pid, fileId);
@@ -367,6 +370,13 @@ export function initSocketServer(httpServer) {
 
       const role = socket.data.roles?.[pid] ?? (await resolveSocketRole(socket, pid));
       if (!role) return ack?.({ ok: false, code: 'NOT_FOUND', message: 'Project not found' });
+      if (!socket.data.joinedFiles.has(fileId)) {
+        return ack?.({ ok: false, code: 'FORBIDDEN', message: 'Join this file before sharing cursor awareness' });
+      }
+      const entry = await yjsManager.getOrLoadDoc(fileId);
+      if (!entry || entry.projectId !== pid) {
+        return ack?.({ ok: false, code: 'NOT_FOUND', message: 'File not found' });
+      }
 
       const ids = extractAwarenessClientIds(update);
       if (ids.length > 0) {

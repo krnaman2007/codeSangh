@@ -274,6 +274,7 @@ dialog::backdrop {
 
 .yRemoteSelectionHead {
   position: absolute;
+  z-index: 5;
   border-left: 2px solid #5e5ce6;
   border-top: 2px solid #5e5ce6;
   border-bottom: 2px solid #5e5ce6;
@@ -284,7 +285,7 @@ dialog::backdrop {
 .yRemoteSelectionHead::after {
   position: absolute;
   content: attr(data-user-name);
-  top: -16px;
+  top: 100%;
   left: -2px;
   padding: 1px 5px;
   border-radius: 3px 3px 3px 0;
