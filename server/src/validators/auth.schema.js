@@ -49,7 +49,7 @@ export const loginSchema = z.object({
 export const refreshSchema = z.object({
   cookies: z
     .object({
-      refreshToken: z.string({ required_error: 'Refresh token cookie is required' }),
+      refreshToken: z.string().optional(),
     })
     .passthrough(),
 });

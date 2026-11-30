@@ -1,11 +1,11 @@
 import { findDebugSessionById } from '../repositories/debug.repo.js';
 import {
+  WHITELISTED_DAP_COMMANDS,
   ensureDapConfigured,
   getDapRuntimeSnapshot,
   notifyDebugParticipantJoined,
   notifyDebugRoomEmpty,
   sendSerializedDapCommand,
-  WHITELISTED_DAP_COMMANDS,
 } from '../services/debug.service.js';
 import {
   SOCKET_EVENTS,
@@ -15,59 +15,54 @@ import {
   validateSocketPayload,
 } from './contracts.js';
 
-const debugThrottle = createSocketThrottle(20, 1000);
+/** @type {Map<string, Map<string, { socketId: string, userId: string, name: string, role: string, projectId: string }>>} */
 export const debugRooms = new Map();
+const debugRequestThrottle = createSocketThrottle(30, 1000);
 
 function serializeParticipants(sessionId) {
-  return Array.from(debugRooms.get(sessionId)?.values() || []).map(
-    ({ socketId, userId, name, role }) => ({ socketId, userId, name, role })
-  );
-}
-
-function leaveDebugSession(io, socket, sessionId) {
-  socket.leave(`debug:${sessionId}`);
-  socket.data.joinedDebugSessions?.delete(sessionId);
   const room = debugRooms.get(sessionId);
-  if (!room?.delete(socket.id)) return;
-
-  if (room.size === 0) {
-    debugRooms.delete(sessionId);
-    notifyDebugRoomEmpty(sessionId);
-  } else {
-    notifyDebugParticipantJoined(sessionId, room.size);
-    io.to(`debug:${sessionId}`).emit(SOCKET_EVENTS.DEBUG_PARTICIPANTS, {
-      sessionId,
-      users: serializeParticipants(sessionId),
+  if (!room) return [];
+  const byUser = new Map();
+  for (const u of room.values()) {
+    byUser.set(u.userId, {
+      userId: u.userId,
+      name: u.name,
+      role: u.role,
     });
   }
-}
-
-export function clearDebugThrottle(socketId) {
-  debugThrottle.clear(socketId);
+  return Array.from(byUser.values());
 }
 
 export function leaveDebugRoomsForSocket(io, socket, filterProjectId = null) {
-  if (socket?.id) {
-    debugThrottle.clear(socket.id);
-  }
-  if (!socket?.rooms) return;
-  for (const room of Array.from(socket.rooms)) {
-    if (typeof room === 'string' && room.startsWith('debug:')) {
-      const sessionId = room.slice('debug:'.length);
-      const participants = debugRooms.get(sessionId);
-      if (filterProjectId && participants?.get(socket.id)?.projectId !== filterProjectId) continue;
-      leaveDebugSession(io, socket, sessionId);
+  const joined = socket.data?.joinedDebugSessions;
+  for (const [sessionId, room] of debugRooms.entries()) {
+    const participant = room.get(socket.id);
+    if (!participant) continue;
+    if (filterProjectId && participant.projectId !== filterProjectId) continue;
+
+    room.delete(socket.id);
+    socket.leave(`debug:${sessionId}`);
+    joined?.delete(sessionId);
+
+    if (room.size === 0) {
+      debugRooms.delete(sessionId);
+      notifyDebugRoomEmpty(sessionId);
+    } else {
+      notifyDebugParticipantJoined(sessionId, room.size);
+      io.to(`debug:${sessionId}`).emit(SOCKET_EVENTS.DEBUG_PARTICIPANTS, {
+        sessionId,
+        users: serializeParticipants(sessionId),
+      });
     }
   }
 }
 
-export function updateDebugParticipantRole(io, projectId, userId, role) {
-  if (!io) return;
-  for (const [sessionId, participants] of debugRooms) {
+export function updateDebugParticipantRole(io, projectId, userId, nextRole) {
+  for (const [sessionId, room] of debugRooms.entries()) {
     let changed = false;
-    for (const participant of participants.values()) {
+    for (const participant of room.values()) {
       if (participant.projectId === projectId && participant.userId === userId) {
-        participant.role = role;
+        participant.role = nextRole;
         changed = true;
       }
     }
@@ -78,7 +73,10 @@ export function updateDebugParticipantRole(io, projectId, userId, role) {
       });
     }
   }
-  io.to(`project:${projectId}`).emit('debug:role-updated', { projectId, userId, role });
+}
+
+export function clearDebugThrottle(socketId) {
+  debugRequestThrottle.clear(socketId);
 }
 
 export function registerDebugHandlers(io, socket, resolveSocketRole) {
@@ -130,7 +128,6 @@ export function registerDebugHandlers(io, socket, resolveSocketRole) {
     try {
       await ensureDapConfigured(sessionId);
     } catch (err) {
-      leaveDebugSession(io, socket, sessionId);
       return ack?.({
         ok: false,
         code: err?.code || 'DOCKER_UNAVAILABLE',
@@ -173,7 +170,21 @@ export function registerDebugHandlers(io, socket, resolveSocketRole) {
 
     const { sessionId } = validated.data;
     if (sessionId) {
-      leaveDebugSession(io, socket, sessionId);
+      socket.leave(`debug:${sessionId}`);
+      socket.data.joinedDebugSessions?.delete(sessionId);
+      const room = debugRooms.get(sessionId);
+      if (room?.delete(socket.id)) {
+        if (room.size === 0) {
+          debugRooms.delete(sessionId);
+          notifyDebugRoomEmpty(sessionId);
+        } else {
+          notifyDebugParticipantJoined(sessionId, room.size);
+          io.to(`debug:${sessionId}`).emit(SOCKET_EVENTS.DEBUG_PARTICIPANTS, {
+            sessionId,
+            users: serializeParticipants(sessionId),
+          });
+        }
+      }
     }
     return ack?.({ ok: true });
   });
@@ -182,7 +193,7 @@ export function registerDebugHandlers(io, socket, resolveSocketRole) {
     const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.DEBUG_REQUEST], payload);
     if (!validated.ok) return ack?.(validated);
 
-    if (!debugThrottle.allow(socket.id)) {
+    if (!debugRequestThrottle.allow(socket.id)) {
       return ack?.({
         ok: false,
         code: 'RATE_LIMITED',
