@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ApiClientError } from '../api/errors';
+import type { DashboardProjectsResponse } from '../api/types';
 import { useDashboardRealtime } from '../hooks/useDashboardRealtime';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import {
@@ -12,8 +13,37 @@ import {
 } from '../hooks/useProjects';
 import { getInitials, useAuth } from '../state/authStore';
 import { useUiStore } from '../state/uiStore';
+import { buildWorkspaceModuleUrl } from '../utils/workspaceModules';
 import { AccountSettingsDialog } from './AccountSettingsDialog';
 import { Dashboard, type DashboardProjectItem } from './Dashboard';
+
+function normalizeProjectsResponse(
+  data: DashboardProjectsResponse | undefined,
+  currentUserName: string
+): DashboardProjectItem[] {
+  if (!data) return [];
+
+  const owned: DashboardProjectItem[] = data.owned.map((p) => ({
+    id: p.id,
+    name: p.name,
+    role: 'owner',
+    ownerName: currentUserName,
+    updatedAt: p.updatedAt,
+    fileCount: p.fileCount,
+    folderCount: p.folderCount,
+    collaboratorCount: p.collaboratorCount,
+  }));
+
+  const shared: DashboardProjectItem[] = data.shared.map((p) => ({
+    id: p.id,
+    name: p.name,
+    role: p.role,
+    ownerName: p.owner.name,
+    updatedAt: p.updatedAt,
+  }));
+
+  return [...owned, ...shared];
+}
 
 export function DashboardPage() {
   const navigate = useNavigate();
@@ -26,36 +56,21 @@ export function DashboardPage() {
   useDashboardRealtime(Boolean(user?.id));
 
   const projectsQuery = useProjectsQuery(debouncedSearch);
+  const allProjectsQuery = useProjectsQuery('');
   const createMutation = useCreateProjectMutation();
   const renameMutation = useRenameProjectMutation();
   const deleteMutation = useDeleteProjectMutation();
   const leaveMutation = useLeaveProjectMutation();
 
-  const normalizedProjects = useMemo<DashboardProjectItem[]>(() => {
-    const data = projectsQuery.data;
-    if (!data) return [];
+  const normalizedProjects = useMemo<DashboardProjectItem[]>(
+    () => normalizeProjectsResponse(projectsQuery.data, user?.name ?? 'You'),
+    [projectsQuery.data, user?.name]
+  );
 
-    const owned: DashboardProjectItem[] = data.owned.map((p) => ({
-      id: p.id,
-      name: p.name,
-      role: 'owner',
-      ownerName: user?.name ?? 'You',
-      updatedAt: p.updatedAt,
-      fileCount: p.fileCount,
-      folderCount: p.folderCount,
-      collaboratorCount: p.collaboratorCount,
-    }));
-
-    const shared: DashboardProjectItem[] = data.shared.map((p) => ({
-      id: p.id,
-      name: p.name,
-      role: p.role,
-      ownerName: p.owner.name,
-      updatedAt: p.updatedAt,
-    }));
-
-    return [...owned, ...shared];
-  }, [projectsQuery.data, user?.name]);
+  const allNormalizedProjects = useMemo<DashboardProjectItem[]>(
+    () => normalizeProjectsResponse(allProjectsQuery.data, user?.name ?? 'You'),
+    [allProjectsQuery.data, user?.name]
+  );
 
   const errorMessage =
     projectsQuery.error instanceof ApiClientError
@@ -92,6 +107,8 @@ export function DashboardPage() {
       <Dashboard
         user={account}
         projects={normalizedProjects}
+        allProjects={allNormalizedProjects}
+        isLoadingAllProjects={allProjectsQuery.isLoading}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         isLoading={projectsQuery.isLoading}
@@ -99,6 +116,9 @@ export function DashboardPage() {
         errorMessage={errorMessage}
         onRetry={() => void projectsQuery.refetch()}
         onOpenProject={(projectId) => navigate(`/project/${projectId}`)}
+        onOpenProjectModule={(projectId, moduleId) =>
+          navigate(buildWorkspaceModuleUrl(projectId, moduleId))
+        }
         onCreateProject={async (name) => {
           try {
             const res = await createMutation.mutateAsync(name);

@@ -12,10 +12,19 @@ import {
   Trash2,
   Users,
 } from 'lucide-react';
+import { featureFlags } from '../config/features';
 import type { Role, SupportedLanguage, UserAccount } from '../types/devsync';
 import { getLanguageMeta } from '../utils/fileTree';
 import { getPermissionsForRole } from '../utils/permissions';
+import {
+  isWorkspaceModuleEnabled,
+  type WorkspaceModuleId,
+} from '../utils/workspaceModules';
 import { Sidebar, type ProjectTabFilter } from './Sidebar';
+import {
+  WorkspaceModuleModal,
+  type WorkspaceModuleModalState,
+} from './WorkspaceModuleModal';
 import {
   Dialog,
   EmptyState,
@@ -42,6 +51,8 @@ export interface DashboardProjectItem {
 interface DashboardProps {
   user: UserAccount;
   projects: DashboardProjectItem[];
+  allProjects?: DashboardProjectItem[];
+  isLoadingAllProjects?: boolean;
   searchQuery: string;
   onSearchChange: (query: string) => void;
   isLoading?: boolean;
@@ -49,6 +60,13 @@ interface DashboardProps {
   errorMessage?: string | null;
   onRetry?: () => void;
   onOpenProject: (projectId: string) => void;
+  onOpenProjectModule?: (projectId: string, moduleId: WorkspaceModuleId) => void;
+  moduleFlags?: {
+    git: boolean;
+    debug: boolean;
+    voice: boolean;
+    aiAssistant: boolean;
+  };
   onCreateProject: (name: string) => Promise<{ error?: string }> | { error?: string };
   onRenameProject: (projectId: string, name: string) => Promise<{ error?: string }> | { error?: string };
   onDeleteProject: (projectId: string) => Promise<{ error?: string }> | { error?: string };
@@ -71,6 +89,8 @@ function formatRelativeTime(iso: string): string {
 export function Dashboard({
   user,
   projects,
+  allProjects,
+  isLoadingAllProjects,
   searchQuery,
   onSearchChange,
   isLoading = false,
@@ -78,6 +98,8 @@ export function Dashboard({
   errorMessage = null,
   onRetry,
   onOpenProject,
+  onOpenProjectModule,
+  moduleFlags = featureFlags,
   onCreateProject,
   onRenameProject,
   onDeleteProject,
@@ -89,6 +111,7 @@ export function Dashboard({
   const [filter, setFilter] = useState<ProjectTabFilter>('all');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [moduleModalState, setModuleModalState] = useState<WorkspaceModuleModalState>(null);
 
   // Create Project Dialog (Project Name ONLY)
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -185,6 +208,37 @@ export function Dashboard({
     setLeaveTarget(null);
   };
 
+  const accessibleProjects = allProjects ?? projects;
+  const openProjectWithModule = (projectId: string, moduleId: WorkspaceModuleId) => {
+    if (onOpenProjectModule) {
+      onOpenProjectModule(projectId, moduleId);
+    } else {
+      onOpenProject(projectId);
+    }
+  };
+
+  const handleOpenModule = (moduleId: WorkspaceModuleId) => {
+    if (!isWorkspaceModuleEnabled(moduleId, moduleFlags)) {
+      setModuleModalState({ kind: 'unavailable', moduleId });
+      return;
+    }
+    if (isLoadingAllProjects ?? isLoading) {
+      return;
+    }
+    if (errorMessage && accessibleProjects.length === 0) {
+      return;
+    }
+    if (accessibleProjects.length === 0) {
+      setModuleModalState({ kind: 'empty', moduleId });
+      return;
+    }
+    if (accessibleProjects.length === 1) {
+      openProjectWithModule(accessibleProjects[0].id, moduleId);
+      return;
+    }
+    setModuleModalState({ kind: 'picker', moduleId });
+  };
+
   return (
     <div className="min-h-screen bg-[var(--surface-canvas)] text-[var(--text-primary)] flex">
       <div className="hidden md:flex">
@@ -200,6 +254,9 @@ export function Dashboard({
           onSignOut={onSignOut}
           onOpenAccountSettings={onOpenAccountSettings}
           onOpenCommandPalette={onOpenCommandPalette}
+          onOpenModule={handleOpenModule}
+          activeModuleId={moduleModalState?.moduleId ?? null}
+          moduleFlags={moduleFlags}
         />
       </div>
 
@@ -737,6 +794,17 @@ export function Dashboard({
           </GlassButton>
         </div>
       </Dialog>
+      <WorkspaceModuleModal
+        state={moduleModalState}
+        projects={accessibleProjects}
+        onClose={() => setModuleModalState(null)}
+        onSelectProject={openProjectWithModule}
+        onCreateProject={() => {
+          setNewProjectName('');
+          setCreateError(null);
+          setShowCreateModal(true);
+        }}
+      />
     </div>
   );
 }

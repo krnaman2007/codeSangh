@@ -20,9 +20,19 @@ interface VoiceControlProps {
   projectId: string;
   socket: Socket | null;
   socketConnected: boolean;
+  highlighted?: boolean;
+  focusTrigger?: number;
+  onDismissHighlight?: () => void;
 }
 
-export function VoiceControl({ projectId, socket, socketConnected }: VoiceControlProps) {
+export function VoiceControl({
+  projectId,
+  socket,
+  socketConnected,
+  highlighted = false,
+  focusTrigger = 0,
+  onDismissHighlight,
+}: VoiceControlProps) {
   const { user } = useAuth();
   const { pushToast } = useUiStore();
 
@@ -39,6 +49,8 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
+  const joinButtonRef = useRef<HTMLButtonElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const joinedRef = useRef(false);
   joinedRef.current = joined;
   const mutedRef = useRef(false);
@@ -129,6 +141,16 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
     },
     [projectId, stopSpeakingDetector]
   );
+
+  // Focus the Voice control cleanly when opened via workspace deep link without auto-joining
+  useEffect(() => {
+    if (!highlighted) return;
+    if (!joined && socketConnected && joinButtonRef.current) {
+      joinButtonRef.current.focus();
+    } else if (containerRef.current) {
+      containerRef.current.focus();
+    }
+  }, [highlighted, focusTrigger, joined, socketConnected]);
 
   // Load initial voice session occupancy before joining
   useEffect(() => {
@@ -424,27 +446,72 @@ export function VoiceControl({ projectId, socket, socketConnected }: VoiceContro
 
   if (!joined) {
     return (
-      <Tooltip
-        label={
-          socketConnected
-            ? 'Join project WebRTC voice call'
-            : 'Voice unavailable: realtime socket disconnected'
-        }
+      <div
+        ref={containerRef}
+        tabIndex={highlighted && !socketConnected ? -1 : undefined}
+        data-voice-highlighted={highlighted ? 'true' : undefined}
+        className={`relative inline-flex items-center rounded-lg ${
+          highlighted ? 'ring-2 ring-[var(--accent-primary)] ring-offset-1 ring-offset-[var(--surface-canvas)]' : ''
+        }`}
       >
-        <GlassButton
-          size="sm"
-          variant="glass"
-          disabled={!socketConnected}
-          loading={joining}
-          onClick={() => void handleJoin()}
-          title={socketConnected ? 'Join voice session' : 'Voice unavailable without realtime socket'}
+        <Tooltip
+          label={
+            socketConnected
+              ? 'Join project WebRTC voice call'
+              : 'Voice unavailable: realtime socket disconnected'
+          }
         >
-          <Mic className="w-3.5 h-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
-          <span className="hidden xl:inline">
-            {remoteParticipants.length > 0 ? `Voice (${remoteParticipants.length})` : 'Voice'}
-          </span>
-        </GlassButton>
-      </Tooltip>
+          <GlassButton
+            ref={joinButtonRef}
+            size="sm"
+            variant="glass"
+            disabled={!socketConnected}
+            loading={joining}
+            onClick={() => {
+              onDismissHighlight?.();
+              void handleJoin();
+            }}
+            aria-label={
+              remoteParticipants.length > 0
+                ? `Voice (${remoteParticipants.length} in channel)`
+                : 'Voice'
+            }
+            title={socketConnected ? 'Join voice session' : 'Voice unavailable without realtime socket'}
+          >
+            <Mic className="w-3.5 h-3.5 text-[var(--text-secondary)]" strokeWidth={1.5} />
+            <span className="hidden xl:inline">
+              {remoteParticipants.length > 0 ? `Voice (${remoteParticipants.length})` : 'Voice'}
+            </span>
+          </GlassButton>
+        </Tooltip>
+
+        {highlighted && (
+          <GlassPanel
+            variant="elevated"
+            role="status"
+            className="absolute right-0 top-full mt-2 w-64 p-3 z-50 space-y-2 text-[12px]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-[var(--text-primary)]">Voice Channel Ready</span>
+              {onDismissHighlight && (
+                <button
+                  type="button"
+                  onClick={onDismissHighlight}
+                  aria-label="Dismiss voice highlight"
+                  className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+            <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+              {socketConnected
+                ? 'Click Voice above when you are ready to connect and enable audio.'
+                : 'Realtime socket is disconnected. Reconnect to join the project voice channel.'}
+            </p>
+          </GlassPanel>
+        )}
+      </div>
     );
   }
 
