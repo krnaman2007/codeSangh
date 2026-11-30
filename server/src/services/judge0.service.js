@@ -5,15 +5,29 @@ import ApiError from '../utils/ApiError.js';
 const MAX_OUTPUT_BYTES = 100 * 1024; // 100 KB per stream (Blueprint Section 5.6 & 9.1)
 
 function getJudge0Settings() {
-  const apiUrl = (process.env.JUDGE0_API_URL || env.JUDGE0_API_URL || '').trim().replace(/\/+$/, '');
-  const apiKey = (process.env.JUDGE0_API_KEY !== undefined ? process.env.JUDGE0_API_KEY : env.JUDGE0_API_KEY || '').trim();
+  const rawApiUrl =
+    process.env.ONLINECOMPILER_API_URL ||
+    process.env.JUDGE0_API_URL ||
+    env.ONLINECOMPILER_API_URL ||
+    env.JUDGE0_API_URL ||
+    'https://api.onlinecompiler.io/api/judge0';
+  const apiUrl = rawApiUrl.trim().replace(/\/+$/, '');
+
+  const rawApiKey =
+    process.env.ONLINECOMPILER_API_KEY ||
+    process.env.JUDGE0_API_KEY ||
+    env.ONLINECOMPILER_API_KEY ||
+    env.JUDGE0_API_KEY ||
+    '';
+  const apiKey = String(rawApiKey).trim();
+
   const apiHost = (process.env.JUDGE0_API_HOST !== undefined ? process.env.JUDGE0_API_HOST : env.JUDGE0_API_HOST || '').trim();
   const requestTimeoutMs =
-    parseInt(process.env.JUDGE0_REQUEST_TIMEOUT_MS, 10) || 5000;
+    parseInt(process.env.ONLINECOMPILER_REQUEST_TIMEOUT_MS || process.env.JUDGE0_REQUEST_TIMEOUT_MS, 10) || 5000;
   const pollIntervalMs =
-    parseInt(process.env.JUDGE0_POLL_INTERVAL_MS, 10) || 500;
+    parseInt(process.env.ONLINECOMPILER_POLL_INTERVAL_MS || process.env.JUDGE0_POLL_INTERVAL_MS, 10) || 500;
   const pollTimeoutMs =
-    parseInt(process.env.JUDGE0_POLL_TIMEOUT_MS, 10) || 15_000;
+    parseInt(process.env.ONLINECOMPILER_POLL_TIMEOUT_MS || process.env.JUDGE0_POLL_TIMEOUT_MS, 10) || 15_000;
 
   const isRapidApi = apiUrl.toLowerCase().includes('rapidapi');
 
@@ -29,8 +43,7 @@ function getJudge0Settings() {
 }
 
 /**
- * Returns true when Judge0 credentials/endpoint are configured cleanly.
- * RapidAPI endpoints require an API key; self-hosted / direct endpoints require a valid URL.
+ * Returns true when code execution credentials/endpoint are configured cleanly.
  */
 export function isJudge0Configured() {
   const { apiUrl, apiKey, isRapidApi } = getJudge0Settings();
@@ -38,6 +51,8 @@ export function isJudge0Configured() {
   if (isRapidApi && !apiKey) return false;
   return true;
 }
+
+export const isOnlineCompilerConfigured = isJudge0Configured;
 
 /**
  * Maps Judge0 status IDs to DevSync standard status strings (Blueprint Section 9.1)
@@ -81,6 +96,7 @@ function buildHeaders(settings) {
       if (settings.apiHost) headers['x-rapidapi-host'] = settings.apiHost;
     } else {
       headers['X-Auth-Token'] = settings.apiKey;
+      headers['Authorization'] = `Bearer ${settings.apiKey}`;
     }
   }
   return headers;
@@ -253,3 +269,5 @@ export async function executeCode({ sourceCode, judge0Id, stdin = '' }) {
     'Code execution timed out while waiting for Judge0 result.'
   );
 }
+
+export { executeCode as executeOnlineCompiler };
