@@ -657,7 +657,7 @@ export function useDebugSession({
     consolePhase = 'connecting';
   } else if (isDisconnected) {
     consolePhase = 'disconnected';
-  } else if (displayedStatus === 'failed' || (!session && effectiveError)) {
+  } else if (displayedStatus === 'failed') {
     consolePhase = 'error';
   } else if (session && displayedStatus === 'paused') {
     consolePhase = 'paused';
