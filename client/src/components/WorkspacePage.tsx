@@ -112,6 +112,7 @@ export function WorkspacePage() {
             ? 'debug-console'
             : ''),
     ai: searchParams.get('ai'),
+    voice: searchParams.get('voice'),
   });
 
   const qc = useQueryClient();
@@ -126,38 +127,48 @@ export function WorkspacePage() {
 
   const [activeSidePanel, setActiveSidePanel] = useState<SideRailPanel>(() => {
     const p = initialDeepLinkRef.current.panel;
-    return p === 'git' || p === 'debug' || p === 'env' ? p : 'explorer';
+    if (p === 'git' && featureFlags.git) return 'git';
+    if (p === 'debug' && featureFlags.debug) return 'debug';
+    if (p === 'env' && featureFlags.environment) return 'env';
+    return 'explorer';
   });
   const [mountedSidePanels, setMountedSidePanels] = useState<Record<SideRailPanel, boolean>>(() => {
     const p = initialDeepLinkRef.current.panel;
     return {
       explorer: true,
-      git: p === 'git',
-      debug: p === 'debug',
-      env: p === 'env',
+      git: p === 'git' && featureFlags.git,
+      debug: p === 'debug' && featureFlags.debug,
+      env: p === 'env' && featureFlags.environment,
     };
   });
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1280
   );
   const prevViewportWidthRef = useRef<number>(viewportWidth);
-  const [sidebarOpen, setSidebarOpen] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= AI_DRAWER_BREAKPOINT : true
-  );
+  const [sidebarOpen, setSidebarOpen] = useState(() => {
+    const p = initialDeepLinkRef.current.panel;
+    const wantsExplicitLeftPanel =
+      p === 'explorer' ||
+      (p === 'git' && featureFlags.git) ||
+      (p === 'debug' && featureFlags.debug) ||
+      (p === 'env' && featureFlags.environment);
+    if (wantsExplicitLeftPanel) return true;
+    return typeof window !== 'undefined' ? window.innerWidth >= AI_DRAWER_BREAKPOINT : true;
+  });
   const [aiPanelOpen, setAiPanelOpen] = useState<boolean>(() =>
     Boolean(
       featureFlags.aiAssistant &&
-        (initialDeepLinkRef.current.panel === 'ai' ||
-          initialDeepLinkRef.current.ai === '1' ||
-          initialDeepLinkRef.current.ai === 'true')
+      (initialDeepLinkRef.current.panel === 'ai' ||
+        initialDeepLinkRef.current.ai === '1' ||
+        initialDeepLinkRef.current.ai === 'true')
     )
   );
   const [aiPanelMounted, setAiPanelMounted] = useState<boolean>(() =>
     Boolean(
       featureFlags.aiAssistant &&
-        (initialDeepLinkRef.current.panel === 'ai' ||
-          initialDeepLinkRef.current.ai === '1' ||
-          initialDeepLinkRef.current.ai === 'true')
+      (initialDeepLinkRef.current.panel === 'ai' ||
+        initialDeepLinkRef.current.ai === '1' ||
+        initialDeepLinkRef.current.ai === 'true')
     )
   );
   const [aiPanelWidth, setAiPanelWidth] = useState<number>(AI_PANEL_DEFAULT_WIDTH);
@@ -168,6 +179,24 @@ export function WorkspacePage() {
   const prevAiOpenRef = useRef(aiPanelOpen);
   const lastHandledDeepPanelRef = useRef<string | null>(initialDeepLinkRef.current.panel || null);
   const lastHandledDeepTabRef = useRef<string | null>(initialDeepLinkRef.current.tab || null);
+  const [voiceHighlighted, setVoiceHighlighted] = useState<boolean>(() =>
+    Boolean(
+      featureFlags.voice &&
+        (initialDeepLinkRef.current.panel === 'voice' ||
+          initialDeepLinkRef.current.voice === '1' ||
+          initialDeepLinkRef.current.voice === 'true')
+    )
+  );
+  const [voiceFocusTrigger, setVoiceFocusTrigger] = useState<number>(() =>
+    Boolean(
+      featureFlags.voice &&
+        (initialDeepLinkRef.current.panel === 'voice' ||
+          initialDeepLinkRef.current.voice === '1' ||
+          initialDeepLinkRef.current.voice === 'true')
+    )
+      ? 1
+      : 0
+  );
   const openAiFocusTargetRef = useRef<'drawer' | 'shortcut' | null>(
     aiPanelOpen ? 'drawer' : null
   );
@@ -208,9 +237,9 @@ export function WorkspacePage() {
   const maxAiPanelWidth = isCompactViewport
     ? AI_PANEL_MAX_WIDTH
     : Math.max(
-        AI_PANEL_MIN_WIDTH,
-        Math.min(AI_PANEL_MAX_WIDTH, viewportWidth - leftChromeWidth - MIN_EDITOR_WIDTH)
-      );
+      AI_PANEL_MIN_WIDTH,
+      Math.min(AI_PANEL_MAX_WIDTH, viewportWidth - leftChromeWidth - MIN_EDITOR_WIDTH)
+    );
   const effectiveAiWidth = Math.min(
     Math.max(aiPanelWidth, AI_PANEL_MIN_WIDTH),
     maxAiPanelWidth
@@ -551,13 +580,17 @@ export function WorkspacePage() {
       setActiveFileId((prev) => (prev === deepFile ? prev : deepFile));
     }
     const deepAiFlag = searchParams.get('ai');
+    const deepVoiceFlag = searchParams.get('voice');
     const deepPanel = searchParams.get('panel') || (location.hash ? location.hash.replace('#', '') : '');
-    const deepKey = `${deepPanel}|${deepAiFlag || ''}`;
+    const deepKey = `${deepPanel}|${deepAiFlag || ''}|${deepVoiceFlag || ''}`;
     if (deepKey !== lastHandledDeepPanelRef.current) {
       lastHandledDeepPanelRef.current = deepKey;
       const wantsAiPanel =
         (deepPanel === 'ai' || deepAiFlag === '1' || deepAiFlag === 'true') &&
         featureFlags.aiAssistant;
+      const wantsVoiceFocus =
+        (deepPanel === 'voice' || deepVoiceFlag === '1' || deepVoiceFlag === 'true') &&
+        featureFlags.voice;
       if (
         deepPanel === 'explorer' ||
         (deepPanel === 'git' && featureFlags.git) ||
@@ -572,6 +605,10 @@ export function WorkspacePage() {
       }
       if (wantsAiPanel) {
         openAiPanel(isCompactViewport ? 'drawer' : null);
+      }
+      if (wantsVoiceFocus) {
+        setVoiceHighlighted(true);
+        setVoiceFocusTrigger((n) => n + 1);
       }
     }
     const deepTab =
@@ -1280,18 +1317,18 @@ export function WorkspacePage() {
             action === 'debug-continue'
               ? 'continue'
               : action === 'debug-step-over'
-              ? 'next'
-              : action === 'debug-step-into'
-              ? 'stepIn'
-              : 'stepOut';
+                ? 'next'
+                : action === 'debug-step-into'
+                  ? 'stepIn'
+                  : 'stepOut';
           const label =
             action === 'debug-continue'
               ? 'Continue'
               : action === 'debug-step-over'
-              ? 'Step Over'
-              : action === 'debug-step-into'
-              ? 'Step Into'
-              : 'Step Out';
+                ? 'Step Over'
+                : action === 'debug-step-into'
+                  ? 'Step Into'
+                  : 'Step Out';
           debugSession.handleDapCommand(label, cmd);
           break;
         }
@@ -1377,7 +1414,7 @@ export function WorkspacePage() {
             );
           }
         })
-        .catch(() => {});
+        .catch(() => { });
     }
     return () => {
       cancelled = true;
@@ -1475,12 +1512,12 @@ export function WorkspacePage() {
   const runTooltip = !perms.canRunCode
     ? perms.denialReason('runCode') ?? 'Disabled for Viewer'
     : !activeEditorFile
-    ? 'Open a file to execute'
-    : activeLanguageMode === 'none'
-    ? 'CSS and plain text files cannot be executed directly'
-    : activeLanguageMode === 'preview'
-    ? 'HTML files render in live preview'
-    : 'Run active file (⌘↵ / Ctrl+Enter)';
+      ? 'Open a file to execute'
+      : activeLanguageMode === 'none'
+        ? 'CSS and plain text files cannot be executed directly'
+        : activeLanguageMode === 'preview'
+          ? 'HTML files render in live preview'
+          : 'Run active file (⌘↵ / Ctrl+Enter)';
 
   const runDisabled =
     !perms.canRunCode ||
@@ -1494,11 +1531,11 @@ export function WorkspacePage() {
     icon: typeof FolderTree;
     enabled: boolean;
   }> = [
-    { id: 'explorer', label: 'Explorer', icon: FolderTree, enabled: true },
-    { id: 'git', label: 'Source Control', icon: GitBranch, enabled: featureFlags.git },
-    { id: 'debug', label: 'Debug', icon: Bug, enabled: featureFlags.debug },
-    { id: 'env', label: 'Environment', icon: Container, enabled: featureFlags.environment },
-  ];
+      { id: 'explorer', label: 'Explorer', icon: FolderTree, enabled: true },
+      { id: 'git', label: 'Source Control', icon: GitBranch, enabled: featureFlags.git },
+      { id: 'debug', label: 'Debug', icon: Bug, enabled: featureFlags.debug },
+      { id: 'env', label: 'Environment', icon: Container, enabled: featureFlags.environment },
+    ];
 
   const paletteProjects: Project[] = [
     ...(dashboardQuery.data?.owned ?? []).map((p) => ({
@@ -1581,11 +1618,10 @@ export function WorkspacePage() {
             aria-expanded={sidebarOpen}
             aria-controls="workspace-left-panel"
             title="Toggle Side Panel (⌘B / Ctrl+B)"
-            className={`p-1.5 rounded-md border transition-mechanical cursor-pointer ${
-              sidebarOpen
-                ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
-                : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
-            }`}
+            className={`p-1.5 rounded-md border transition-mechanical cursor-pointer ${sidebarOpen
+              ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
+              : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+              }`}
           >
             {sidebarOpen ? (
               <PanelLeftClose className="w-3.5 h-3.5" strokeWidth={1.5} />
@@ -1640,9 +1676,8 @@ export function WorkspacePage() {
                   ? 'Click to rename project'
                   : perms.denialReason('renameProject')
               }
-              className={`group inline-flex items-center gap-1.5 text-[13px] font-semibold text-[var(--text-primary)] truncate max-w-[160px] ${
-                perms.canRenameProject ? 'hover:text-white cursor-pointer' : 'cursor-default'
-              }`}
+              className={`group inline-flex items-center gap-1.5 text-[13px] font-semibold text-[var(--text-primary)] truncate max-w-[160px] ${perms.canRenameProject ? 'hover:text-white cursor-pointer' : 'cursor-default'
+                }`}
             >
               <span className="truncate">{projectName}</span>
               {perms.canRenameProject && (
@@ -1702,10 +1737,10 @@ export function WorkspacePage() {
                 ? 'success'
                 : realtime.connectionState === 'reconnecting' ||
                   realtime.connectionState === 'connecting'
-                ? 'warning'
-                : realtime.connectionState === 'offline'
-                ? 'danger'
-                : 'neutral'
+                  ? 'warning'
+                  : realtime.connectionState === 'offline'
+                    ? 'danger'
+                    : 'neutral'
             }
           >
             {realtime.connectionState === 'connected' ? (
@@ -1738,6 +1773,9 @@ export function WorkspacePage() {
               projectId={projectId}
               socket={realtime.socketRef.current}
               socketConnected={realtime.connectionState === 'connected'}
+              highlighted={voiceHighlighted}
+              focusTrigger={voiceFocusTrigger}
+              onDismissHighlight={() => setVoiceHighlighted(false)}
             />
           )}
 
@@ -1765,11 +1803,10 @@ export function WorkspacePage() {
               aria-pressed={bottomPanelVisible}
               aria-expanded={bottomPanelVisible}
               aria-controls="workspace-bottom-panel"
-              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[12px] font-medium transition-mechanical cursor-pointer shrink-0 ${
-                bottomPanelVisible
-                  ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
-                  : 'bg-[var(--surface-base)] hover:bg-[var(--surface-hover)] border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-              }`}
+              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[12px] font-medium transition-mechanical cursor-pointer shrink-0 ${bottomPanelVisible
+                ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
+                : 'bg-[var(--surface-base)] hover:bg-[var(--surface-hover)] border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
             >
               {bottomPanelVisible ? (
                 <PanelBottomClose className="w-3.5 h-3.5" strokeWidth={1.5} />
@@ -1793,11 +1830,10 @@ export function WorkspacePage() {
                 aria-pressed={aiPanelOpen}
                 aria-expanded={aiPanelOpen}
                 aria-controls="workspace-ai-panel"
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[12px] font-medium transition-mechanical cursor-pointer shrink-0 ${
-                  aiPanelOpen
-                    ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
-                    : 'bg-[var(--surface-base)] hover:bg-[var(--surface-hover)] border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[12px] font-medium transition-mechanical cursor-pointer shrink-0 ${aiPanelOpen
+                  ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
+                  : 'bg-[var(--surface-base)] hover:bg-[var(--surface-hover)] border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
               >
                 <Sparkles className="w-3.5 h-3.5" strokeWidth={1.5} />
                 <span className="hidden sm:inline">AI</span>
@@ -1859,7 +1895,7 @@ export function WorkspacePage() {
             </button>
           )}
         </div>
-        </header>
+      </header>
 
       {/* Main IDE Body */}
       <div className="flex-1 min-h-0 flex overflow-hidden relative">
@@ -1867,345 +1903,344 @@ export function WorkspacePage() {
           inert={isCompactViewport && aiPanelOpen ? true : undefined}
           className="flex-1 min-w-0 min-h-0 flex overflow-hidden"
         >
-        {/* Activity Rail */}
-        <nav
-          aria-label="Workspace tools"
-          className="w-11 shrink-0 bg-[var(--surface-canvas)] border-r border-[var(--border-hairline)] py-2.5 flex flex-col items-center gap-1.5"
-        >
-          {railItems
-            .filter((item) => item.enabled)
-            .map((item) => {
-              const Icon = item.icon;
-              const isActive = sidebarOpen && activeSidePanel === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  aria-label={item.label}
-                  aria-pressed={isActive}
-                  aria-expanded={isActive}
-                  aria-controls="workspace-left-panel"
-                  title={item.label}
-                  onClick={() => toggleLeftTool(item.id)}
-                  className={`w-8 h-8 rounded-lg flex items-center justify-center transition-mechanical cursor-pointer ${
-                    isActive
+          {/* Activity Rail */}
+          <nav
+            aria-label="Workspace tools"
+            className="w-11 shrink-0 bg-[var(--surface-canvas)] border-r border-[var(--border-hairline)] py-2.5 flex flex-col items-center gap-1.5"
+          >
+            {railItems
+              .filter((item) => item.enabled)
+              .map((item) => {
+                const Icon = item.icon;
+                const isActive = sidebarOpen && activeSidePanel === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-label={item.label}
+                    aria-pressed={isActive}
+                    aria-expanded={isActive}
+                    aria-controls="workspace-left-panel"
+                    title={item.label}
+                    onClick={() => toggleLeftTool(item.id)}
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center transition-mechanical cursor-pointer ${isActive
                       ? 'bg-[var(--accent-soft)] text-[#c7d2fe] border border-[var(--accent-primary)]/40'
                       : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
-                  }`}
-                >
-                  <Icon className="w-4 h-4" strokeWidth={1.5} />
-                </button>
-              );
-            })}
-        </nav>
+                      }`}
+                  >
+                    <Icon className="w-4 h-4" strokeWidth={1.5} />
+                  </button>
+                );
+              })}
+          </nav>
 
-        {/* Compact Left Panel Backdrop */}
-        {isCompactViewport && sidebarOpen && (
-          <div
-            aria-hidden="true"
-            onClick={() => setSidebarOpen(false)}
-            className="absolute inset-0 left-11 z-30 bg-black/50"
-          />
-        )}
-
-        {/* Active Side Panel (keeps visited panels mounted to preserve debug/git/env/explorer state) */}
-        <div
-          id="workspace-left-panel"
-          role={isCompactViewport && sidebarOpen ? 'dialog' : undefined}
-          aria-modal={isCompactViewport && sidebarOpen ? true : undefined}
-          aria-label="Workspace tool panel"
-          aria-hidden={!sidebarOpen}
-          className={
-            !sidebarOpen
-              ? 'hidden'
-              : isCompactViewport
-              ? 'absolute inset-y-0 left-11 z-40 max-w-[calc(100vw-3rem)] bg-[var(--surface-base)] border-r border-[var(--border-glass-strong)] shadow-[var(--shadow-elevated)] flex overflow-hidden'
-              : 'shrink-0 flex overflow-hidden'
-          }
-        >
-          <div
-            className={activeSidePanel === 'explorer' ? 'flex min-h-0 overflow-hidden' : 'hidden'}
-            aria-hidden={activeSidePanel !== 'explorer'}
-          >
-            <FileExplorer
-            nodes={treeNodes}
-            languages={languages}
-            activeFileId={activeFileId}
-            canManageFiles={perms.canManageFiles}
-            isLoading={treeQuery.isLoading}
-            gitStatusMap={gitStatusQuery.data?.fileStatuses}
-            onSelectFile={openFile}
-            onCreateFolder={async (name, parentId) => {
-              try {
-                const res = await nodeMutations.createFolder.mutateAsync({ name, parentId });
-                realtime.markLocalTreeMutation('node:created', res.node.id);
-                pushToast(`Created folder "${name.trim()}"`, 'success');
-                return {};
-              } catch (err) {
-                return {
-                  error:
-                    err instanceof ApiClientError
-                      ? err.userMessage
-                      : 'Could not create folder.',
-                };
-              }
-            }}
-            onCreateFile={async (name, language, parentId) => {
-              try {
-                const res = await nodeMutations.createFile.mutateAsync({
-                  name,
-                  language,
-                  parentId,
-                });
-                realtime.markLocalTreeMutation('node:created', res.node.id);
-                openFile(res.node.id);
-                pushToast(`Created ${res.node.name}`, 'success');
-                return { createdId: res.node.id };
-              } catch (err) {
-                return {
-                  error:
-                    err instanceof ApiClientError ? err.userMessage : 'Could not create file.',
-                };
-              }
-            }}
-            onRenameNode={async (nodeId, nextName) => {
-              try {
-                await nodeMutations.renameNode.mutateAsync({ nodeId, name: nextName });
-                realtime.markLocalTreeMutation('node:renamed', nodeId);
-                pushToast(`Renamed to "${nextName.trim()}"`, 'success');
-                return {};
-              } catch (err) {
-                return {
-                  error:
-                    err instanceof ApiClientError ? err.userMessage : 'Could not rename item.',
-                };
-              }
-            }}
-            onMoveNode={async (nodeId, parentId) => {
-              try {
-                await nodeMutations.moveNode.mutateAsync({ nodeId, parentId });
-                realtime.markLocalTreeMutation('node:moved', nodeId);
-                pushToast('Moved item', 'success');
-                return {};
-              } catch (err) {
-                const msg =
-                  err instanceof ApiClientError ? err.userMessage : 'Could not move item.';
-                pushToast('Move failed', 'error', msg);
-                return { error: msg };
-              }
-            }}
-            onChangeFileLanguage={async (fileId, language) => {
-              try {
-                await nodeMutations.changeLanguage.mutateAsync({ fileId, language });
-                realtime.markLocalTreeMutation('file:language', fileId);
-                pushToast('Updated file language', 'success');
-                return {};
-              } catch (err) {
-                const msg =
-                  err instanceof ApiClientError
-                    ? err.userMessage
-                    : 'Could not change language.';
-                pushToast('Language update failed', 'error', msg);
-                return { error: msg };
-              }
-            }}
-            onDeleteNode={async (nodeId) => {
-              try {
-                const res = await nodeMutations.deleteNode.mutateAsync(nodeId);
-                realtime.markLocalTreeMutation('node:deleted', nodeId);
-                for (const deletedId of res.deletedIds) {
-                  closeTab(deletedId, { discard: true });
-                }
-                pushToast('Deleted item', 'info');
-              } catch (err) {
-                const msg =
-                  err instanceof ApiClientError ? err.userMessage : 'Could not delete item.';
-                pushToast('Delete failed', 'error', msg);
-              }
-            }}
-            externalCreateFileTrigger={createFileTrigger}
-            externalCreateFolderTrigger={createFolderTrigger}
-            onExplorerFocusChange={setExplorerFocused}
-            selectedNodeId={selectedNodeId}
-            onSelectNodeChange={setSelectedNodeId}
-            externalRenameTrigger={renameTrigger}
-            externalDeleteTrigger={deleteTrigger}
-          />
-          </div>
-
-          {featureFlags.git && mountedSidePanels.git && (
-            <aside
-              aria-label="Source Control panel"
-              aria-hidden={activeSidePanel !== 'git'}
-              className={
-                activeSidePanel === 'git'
-                  ? 'w-[272px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden'
-                  : 'hidden'
-              }
-            >
-              <GitPanel projectId={projectId} permissions={perms} />
-            </aside>
+          {/* Compact Left Panel Backdrop */}
+          {isCompactViewport && sidebarOpen && (
+            <div
+              aria-hidden="true"
+              onClick={() => setSidebarOpen(false)}
+              className="absolute inset-0 left-11 z-30 bg-black/50"
+            />
           )}
 
-          {featureFlags.debug && mountedSidePanels.debug && (
-            <aside
-              aria-label="Debugger panel"
-              aria-hidden={activeSidePanel !== 'debug'}
-              className={
-                activeSidePanel === 'debug'
-                  ? 'w-[272px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden'
-                  : 'hidden'
-              }
+          {/* Active Side Panel (keeps visited panels mounted to preserve debug/git/env/explorer state) */}
+          <div
+            id="workspace-left-panel"
+            role={isCompactViewport && sidebarOpen ? 'dialog' : undefined}
+            aria-modal={isCompactViewport && sidebarOpen ? true : undefined}
+            aria-label="Workspace tool panel"
+            aria-hidden={!sidebarOpen}
+            className={
+              !sidebarOpen
+                ? 'hidden'
+                : isCompactViewport
+                  ? 'absolute inset-y-0 left-11 z-40 max-w-[calc(100vw-3rem)] bg-[var(--surface-base)] border-r border-[var(--border-glass-strong)] shadow-[var(--shadow-elevated)] flex overflow-hidden'
+                  : 'shrink-0 flex overflow-hidden'
+            }
+          >
+            <div
+              className={activeSidePanel === 'explorer' ? 'flex min-h-0 overflow-hidden' : 'hidden'}
+              aria-hidden={activeSidePanel !== 'explorer'}
             >
-              <DebugPanel
-                projectId={projectId}
-                activeFile={
-                  activeEditorFile
-                    ? {
+              <FileExplorer
+                nodes={treeNodes}
+                languages={languages}
+                activeFileId={activeFileId}
+                canManageFiles={perms.canManageFiles}
+                isLoading={treeQuery.isLoading}
+                gitStatusMap={gitStatusQuery.data?.fileStatuses}
+                onSelectFile={openFile}
+                onCreateFolder={async (name, parentId) => {
+                  try {
+                    const res = await nodeMutations.createFolder.mutateAsync({ name, parentId });
+                    realtime.markLocalTreeMutation('node:created', res.node.id);
+                    pushToast(`Created folder "${name.trim()}"`, 'success');
+                    return {};
+                  } catch (err) {
+                    return {
+                      error:
+                        err instanceof ApiClientError
+                          ? err.userMessage
+                          : 'Could not create folder.',
+                    };
+                  }
+                }}
+                onCreateFile={async (name, language, parentId) => {
+                  try {
+                    const res = await nodeMutations.createFile.mutateAsync({
+                      name,
+                      language,
+                      parentId,
+                    });
+                    realtime.markLocalTreeMutation('node:created', res.node.id);
+                    openFile(res.node.id);
+                    pushToast(`Created ${res.node.name}`, 'success');
+                    return { createdId: res.node.id };
+                  } catch (err) {
+                    return {
+                      error:
+                        err instanceof ApiClientError ? err.userMessage : 'Could not create file.',
+                    };
+                  }
+                }}
+                onRenameNode={async (nodeId, nextName) => {
+                  try {
+                    await nodeMutations.renameNode.mutateAsync({ nodeId, name: nextName });
+                    realtime.markLocalTreeMutation('node:renamed', nodeId);
+                    pushToast(`Renamed to "${nextName.trim()}"`, 'success');
+                    return {};
+                  } catch (err) {
+                    return {
+                      error:
+                        err instanceof ApiClientError ? err.userMessage : 'Could not rename item.',
+                    };
+                  }
+                }}
+                onMoveNode={async (nodeId, parentId) => {
+                  try {
+                    await nodeMutations.moveNode.mutateAsync({ nodeId, parentId });
+                    realtime.markLocalTreeMutation('node:moved', nodeId);
+                    pushToast('Moved item', 'success');
+                    return {};
+                  } catch (err) {
+                    const msg =
+                      err instanceof ApiClientError ? err.userMessage : 'Could not move item.';
+                    pushToast('Move failed', 'error', msg);
+                    return { error: msg };
+                  }
+                }}
+                onChangeFileLanguage={async (fileId, language) => {
+                  try {
+                    await nodeMutations.changeLanguage.mutateAsync({ fileId, language });
+                    realtime.markLocalTreeMutation('file:language', fileId);
+                    pushToast('Updated file language', 'success');
+                    return {};
+                  } catch (err) {
+                    const msg =
+                      err instanceof ApiClientError
+                        ? err.userMessage
+                        : 'Could not change language.';
+                    pushToast('Language update failed', 'error', msg);
+                    return { error: msg };
+                  }
+                }}
+                onDeleteNode={async (nodeId) => {
+                  try {
+                    const res = await nodeMutations.deleteNode.mutateAsync(nodeId);
+                    realtime.markLocalTreeMutation('node:deleted', nodeId);
+                    for (const deletedId of res.deletedIds) {
+                      closeTab(deletedId, { discard: true });
+                    }
+                    pushToast('Deleted item', 'info');
+                  } catch (err) {
+                    const msg =
+                      err instanceof ApiClientError ? err.userMessage : 'Could not delete item.';
+                    pushToast('Delete failed', 'error', msg);
+                  }
+                }}
+                externalCreateFileTrigger={createFileTrigger}
+                externalCreateFolderTrigger={createFolderTrigger}
+                onExplorerFocusChange={setExplorerFocused}
+                selectedNodeId={selectedNodeId}
+                onSelectNodeChange={setSelectedNodeId}
+                externalRenameTrigger={renameTrigger}
+                externalDeleteTrigger={deleteTrigger}
+              />
+            </div>
+
+            {featureFlags.git && mountedSidePanels.git && (
+              <aside
+                aria-label="Source Control panel"
+                aria-hidden={activeSidePanel !== 'git'}
+                className={
+                  activeSidePanel === 'git'
+                    ? 'w-[272px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden'
+                    : 'hidden'
+                }
+              >
+                <GitPanel projectId={projectId} permissions={perms} />
+              </aside>
+            )}
+
+            {featureFlags.debug && mountedSidePanels.debug && (
+              <aside
+                aria-label="Debugger panel"
+                aria-hidden={activeSidePanel !== 'debug'}
+                className={
+                  activeSidePanel === 'debug'
+                    ? 'w-[272px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden'
+                    : 'hidden'
+                }
+              >
+                <DebugPanel
+                  projectId={projectId}
+                  activeFile={
+                    activeEditorFile
+                      ? {
                         id: activeEditorFile.id,
                         name: activeEditorFile.name,
                         language: activeEditorFile.language,
                       }
-                    : null
+                      : null
+                  }
+                  breakpoints={breakpointsQuery.data?.breakpoints ?? []}
+                  onToggleBreakpoint={(line) => {
+                    if (activeFileId) void handleToggleBreakpoint(activeFileId, line);
+                  }}
+                  onUpdateBreakpoints={(next) => {
+                    if (activeFileId) return handleUpdateBreakpoints(activeFileId, next);
+                  }}
+                  permissions={perms}
+                  socket={realtime.socketRef.current}
+                  socketConnected={realtime.connectionState === 'connected'}
+                  connectionState={realtime.connectionState}
+                  debugSession={debugSession}
+                />
+              </aside>
+            )}
+
+            {featureFlags.environment && mountedSidePanels.env && (
+              <aside
+                aria-label="Environment panel"
+                aria-hidden={activeSidePanel !== 'env'}
+                className={
+                  activeSidePanel === 'env'
+                    ? 'w-[272px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden'
+                    : 'hidden'
                 }
-                breakpoints={breakpointsQuery.data?.breakpoints ?? []}
-                onToggleBreakpoint={(line) => {
-                  if (activeFileId) void handleToggleBreakpoint(activeFileId, line);
-                }}
-                onUpdateBreakpoints={(next) => {
-                  if (activeFileId) return handleUpdateBreakpoints(activeFileId, next);
-                }}
-                permissions={perms}
-                socket={realtime.socketRef.current}
-                socketConnected={realtime.connectionState === 'connected'}
-                connectionState={realtime.connectionState}
-                debugSession={debugSession}
-              />
-            </aside>
-          )}
+              >
+                <EnvironmentPanel projectId={projectId} nodes={treeNodes} permissions={perms} />
+              </aside>
+            )}
+          </div>
 
-          {featureFlags.environment && mountedSidePanels.env && (
-            <aside
-              aria-label="Environment panel"
-              aria-hidden={activeSidePanel !== 'env'}
-              className={
-                activeSidePanel === 'env'
-                  ? 'w-[272px] shrink-0 border-r border-[var(--border-hairline)] flex flex-col overflow-hidden'
-                  : 'hidden'
-              }
-            >
-              <EnvironmentPanel projectId={projectId} nodes={treeNodes} permissions={perms} />
-            </aside>
-          )}
-        </div>
-
-        {/* Editor + Bottom Execution & Xterm Panel */}
-        <div className="flex-1 min-w-0 min-h-0 flex flex-col">
-          <MonacoCodeEditor
-            projectId={projectId}
-            aiProjectEnabled={projectQuery.data?.settings?.aiEnabled ?? true}
-            suggestionDelayMs={
-              Number(
-                (user?.preferences as { suggestionDelayMs?: number } | undefined)?.suggestionDelayMs
-              ) || 400
-            }
-            openFiles={openEditorFiles}
-            activeFile={activeEditorFile}
-            languages={languages}
-            canEditCode={perms.canEditCode}
-            saveStates={saveStates}
-            onSelectTab={setActiveFileId}
-            onCloseTab={closeTab}
-            onChangeContent={handleContentEdit}
-            onSaveFile={async (fileId) => {
-              await saveFileNow(fileId);
-            }}
-            onModelAttached={handleModelAttached}
-            onSelectionChange={setEditorSelection}
-            onRegisterEditorActions={(acts) => {
-              editorActionsRef.current = acts;
-            }}
-            previewAssetFiles={previewAssetFiles}
-            onGutterMouseDown={(fileId, line) => void handleToggleBreakpoint(fileId, line)}
-            breakpoints={activeBreakpointLines}
-            activeDebugLine={
-              debugSession.session?.fileId === activeFileId
-                ? (debugSession.displayedLine ?? debugSession.session?.currentLine ?? null)
-                : null
-            }
-            yjsManagedFileIds={yjsManagedFileIds}
-            inlineSuggestionsEnabled={inlineSuggestionsEnabled}
-            onChangeLanguage={(fileId, language) => {
-              void nodeMutations.changeLanguage
-                .mutateAsync({ fileId, language })
-                .then(() => pushToast('Updated file language', 'success'))
-                .catch((err) => {
-                  const msg =
-                    err instanceof ApiClientError
-                      ? err.userMessage
-                      : 'Could not update language.';
-                  pushToast('Language update failed', 'error', msg);
-                });
-            }}
-          />
-
-          <div className={bottomPanelVisible ? 'contents' : 'hidden'} aria-hidden={!bottomPanelVisible}>
-            <ExecutionPanel
-              id="workspace-bottom-panel"
+          {/* Editor + Bottom Execution & Xterm Panel */}
+          <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+            <MonacoCodeEditor
               projectId={projectId}
-              nodes={treeNodes}
-              activeFile={
-                activeEditorFile
-                  ? {
+              aiProjectEnabled={projectQuery.data?.settings?.aiEnabled ?? true}
+              suggestionDelayMs={
+                Number(
+                  (user?.preferences as { suggestionDelayMs?: number } | undefined)?.suggestionDelayMs
+                ) || 400
+              }
+              openFiles={openEditorFiles}
+              activeFile={activeEditorFile}
+              languages={languages}
+              canEditCode={perms.canEditCode}
+              saveStates={saveStates}
+              onSelectTab={setActiveFileId}
+              onCloseTab={closeTab}
+              onChangeContent={handleContentEdit}
+              onSaveFile={async (fileId) => {
+                await saveFileNow(fileId);
+              }}
+              onModelAttached={handleModelAttached}
+              onSelectionChange={setEditorSelection}
+              onRegisterEditorActions={(acts) => {
+                editorActionsRef.current = acts;
+              }}
+              previewAssetFiles={previewAssetFiles}
+              onGutterMouseDown={(fileId, line) => void handleToggleBreakpoint(fileId, line)}
+              breakpoints={activeBreakpointLines}
+              activeDebugLine={
+                debugSession.session?.fileId === activeFileId
+                  ? (debugSession.displayedLine ?? debugSession.session?.currentLine ?? null)
+                  : null
+              }
+              yjsManagedFileIds={yjsManagedFileIds}
+              inlineSuggestionsEnabled={inlineSuggestionsEnabled}
+              onChangeLanguage={(fileId, language) => {
+                void nodeMutations.changeLanguage
+                  .mutateAsync({ fileId, language })
+                  .then(() => pushToast('Updated file language', 'success'))
+                  .catch((err) => {
+                    const msg =
+                      err instanceof ApiClientError
+                        ? err.userMessage
+                        : 'Could not update language.';
+                    pushToast('Language update failed', 'error', msg);
+                  });
+              }}
+            />
+
+            <div className={bottomPanelVisible ? 'contents' : 'hidden'} aria-hidden={!bottomPanelVisible}>
+              <ExecutionPanel
+                id="workspace-bottom-panel"
+                projectId={projectId}
+                nodes={treeNodes}
+                activeFile={
+                  activeEditorFile
+                    ? {
                       id: activeEditorFile.id,
                       name: activeEditorFile.name,
                       language: activeEditorFile.language,
                     }
-                  : null
-              }
-              permissions={perms}
-              activeTab={bottomTab}
-              onTabChange={(nextTab) => {
-                setBottomTab(nextTab);
-                setBottomPanelVisible(true);
-              }}
-              collapsed={!bottomPanelVisible}
-              onCollapsedChange={(nextCollapsed) => setBottomPanelVisible(!nextCollapsed)}
-              latestExecution={latestExecution}
-              latestFallback={latestFallback}
-              remoteRunner={remoteRunner}
-              isRunning={runFileMutation.isPending}
-              stdin={stdin}
-              onStdinChange={setStdin}
-              onOpenFile={openFile}
-              showDebugConsole={featureFlags.debug}
-              debugActive={Boolean(
-                debugSession.session &&
+                    : null
+                }
+                permissions={perms}
+                activeTab={bottomTab}
+                onTabChange={(nextTab) => {
+                  setBottomTab(nextTab);
+                  setBottomPanelVisible(true);
+                }}
+                collapsed={!bottomPanelVisible}
+                onCollapsedChange={(nextCollapsed) => setBottomPanelVisible(!nextCollapsed)}
+                latestExecution={latestExecution}
+                latestFallback={latestFallback}
+                remoteRunner={remoteRunner}
+                isRunning={runFileMutation.isPending}
+                stdin={stdin}
+                onStdinChange={setStdin}
+                onOpenFile={openFile}
+                showDebugConsole={featureFlags.debug}
+                debugActive={Boolean(
+                  debugSession.session &&
                   debugSession.consolePhase !== 'ended' &&
                   debugSession.consolePhase !== 'no-session'
-              )}
-              debugConsoleSlot={
-                <DebugConsolePanel
-                  debugSession={debugSession}
-                  permissions={perms}
-                  activeFileName={activeEditorFile?.name ?? null}
-                  onOpenDebugPanel={() => openLeftPanel('debug')}
-                  featureEnabled={featureFlags.debug}
-                />
-              }
-              terminalSlot={
-                <XtermTerminalPanel
-                  projectId={projectId}
-                  projectName={projectName}
-                  permissions={perms}
-                  socket={realtime.socketRef.current}
-                  socketConnected={realtime.connectionState === 'connected'}
-                  isVisible={bottomPanelVisible && bottomTab === 'terminal'}
-                />
-              }
-            />
+                )}
+                debugConsoleSlot={
+                  <DebugConsolePanel
+                    debugSession={debugSession}
+                    permissions={perms}
+                    activeFileName={activeEditorFile?.name ?? null}
+                    onOpenDebugPanel={() => openLeftPanel('debug')}
+                    featureEnabled={featureFlags.debug}
+                  />
+                }
+                terminalSlot={
+                  <XtermTerminalPanel
+                    projectId={projectId}
+                    projectName={projectName}
+                    permissions={perms}
+                    socket={realtime.socketRef.current}
+                    socketConnected={realtime.connectionState === 'connected'}
+                    isVisible={bottomPanelVisible && bottomTab === 'terminal'}
+                  />
+                }
+              />
+            </div>
           </div>
-        </div>
         </div>
 
         {/* Compact AI Drawer Backdrop */}
@@ -2233,15 +2268,15 @@ export function WorkspacePage() {
               !aiPanelOpen
                 ? undefined
                 : isCompactViewport
-                ? { width: 'min(380px, calc(100vw - 24px))' }
-                : { width: `${effectiveAiWidth}px` }
+                  ? { width: 'min(380px, calc(100vw - 24px))' }
+                  : { width: `${effectiveAiWidth}px` }
             }
             className={
               !aiPanelOpen
                 ? 'hidden'
                 : isCompactViewport
-                ? 'fixed inset-y-0 right-0 z-50 max-w-full bg-[var(--surface-base)] border-l border-[var(--border-glass-strong)] shadow-[var(--shadow-elevated)] flex flex-row overflow-hidden'
-                : 'shrink-0 border-l border-[var(--border-hairline)] bg-[var(--surface-base)] flex flex-row relative overflow-hidden'
+                  ? 'fixed inset-y-0 right-0 z-50 max-w-full bg-[var(--surface-base)] border-l border-[var(--border-glass-strong)] shadow-[var(--shadow-elevated)] flex flex-row overflow-hidden'
+                  : 'shrink-0 border-l border-[var(--border-hairline)] bg-[var(--surface-base)] flex flex-row relative overflow-hidden'
             }
           >
             {!isCompactViewport && (
@@ -2268,11 +2303,11 @@ export function WorkspacePage() {
                 activeFile={
                   activeEditorFile
                     ? {
-                        id: activeEditorFile.id,
-                        name: activeEditorFile.name,
-                        language: activeEditorFile.language,
-                        content: activeEditorFile.content,
-                      }
+                      id: activeEditorFile.id,
+                      name: activeEditorFile.name,
+                      language: activeEditorFile.language,
+                      content: activeEditorFile.content,
+                    }
                     : null
                 }
                 activeSelection={editorSelection}

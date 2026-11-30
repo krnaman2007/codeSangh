@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes, ReactNode } from 'react';
+import type { ButtonHTMLAttributes, ReactNode, Ref } from 'react';
 
 export type GlassButtonVariant = 'primary' | 'glass' | 'ghost' | 'danger';
 export type GlassButtonSize = 'sm' | 'md' | 'lg';
@@ -8,6 +8,7 @@ export interface GlassButtonProps extends ButtonHTMLAttributes<HTMLButtonElement
   variant?: GlassButtonVariant;
   size?: GlassButtonSize;
   loading?: boolean;
+  ref?: Ref<HTMLButtonElement>;
 }
 
 const VARIANT_CLASSES: Record<GlassButtonVariant, string> = {
@@ -35,10 +36,12 @@ export function GlassButton({
   disabled,
   type = 'button',
   className = '',
+  ref,
   ...rest
 }: GlassButtonProps) {
   return (
     <button
+      ref={ref}
       type={type}
       disabled={disabled || loading}
       aria-busy={loading || undefined}
