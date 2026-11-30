@@ -268,15 +268,6 @@ export class YjsWorkspaceManager {
     );
   }
 
-  broadcastLocalAwareness(fileId: string): void {
-    const entry = this.entries.get(fileId);
-    if (!entry?.awareness.getLocalState()) return;
-    this.callbacks.get(fileId)?.onAwarenessChange?.(
-      fileId,
-      encodeAwarenessUpdate(entry.awareness, [entry.doc.clientID])
-    );
-  }
-
   attachMonaco(
     fileId: string,
     editor: monaco.editor.IStandaloneCodeEditor,
@@ -292,14 +283,6 @@ export class YjsWorkspaceManager {
 
     let cancelled = false;
     let activeBinding: MonacoBinding | null = null;
-    const cursorStyles = document.createElement('style');
-    cursorStyles.dataset.devsyncCursors = fileId;
-    document.head.appendChild(cursorStyles);
-    const refreshCursorStyles = () => {
-      cursorStyles.textContent = renderRemoteCursorStyles(entry.awareness, entry.doc.clientID);
-    };
-    entry.awareness.on('change', refreshCursorStyles);
-    refreshCursorStyles();
     const cursorStyles = document.createElement('style');
     cursorStyles.dataset.devsyncCursors = fileId;
     document.head.appendChild(cursorStyles);
@@ -327,21 +310,10 @@ export class YjsWorkspaceManager {
         });
       }
       this.broadcastLocalAwareness(fileId);
-      const position = editor.getPosition();
-      if (position) {
-        const offset = model.getOffsetAt(position);
-        entry.awareness.setLocalStateField('selection', {
-          anchor: Y.createRelativePositionFromTypeIndex(entry.yText, offset),
-          head: Y.createRelativePositionFromTypeIndex(entry.yText, offset),
-        });
-      }
-      this.broadcastLocalAwareness(fileId);
     });
 
     return () => {
       cancelled = true;
-      entry.awareness.off('change', refreshCursorStyles);
-      cursorStyles.remove();
       entry.awareness.off('change', refreshCursorStyles);
       cursorStyles.remove();
       if (entry.awareness) {
