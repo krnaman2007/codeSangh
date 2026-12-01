@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -65,6 +65,7 @@ export function DebugPanel({
   const [editingBpLine, setEditingBpLine] = useState<number | null>(null);
   const [bpConditionDraft, setBpConditionDraft] = useState('');
   const [bpLogDraft, setBpLogDraft] = useState('');
+  const consoleBoxRef = useRef<HTMLDivElement | null>(null);
 
   const {
     session,
@@ -93,6 +94,12 @@ export function DebugPanel({
     evaluateExpression,
     clearConsole,
   } = dbg;
+
+  useEffect(() => {
+    if (consoleBoxRef.current) {
+      consoleBoxRef.current.scrollTop = consoleBoxRef.current.scrollHeight;
+    }
+  }, [consoleEntries.length]);
 
   const onSubmitWatch = () => {
     const expr = newWatch.trim();
@@ -134,108 +141,54 @@ export function DebugPanel({
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--surface-base)]">
       {/* Debug Header & Toolbar */}
-      <div className="px-3 py-2 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
-          <Bug className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
-          <span className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
-            Collaborative Debug
-          </span>
-          {session ? (
-            <StatusChip tone={displayedStatus === 'paused' ? 'warning' : 'success'}>
-              {displayedStatus === 'paused' && displayedLine
-                ? `Paused · Line ${displayedLine}`
-                : displayedStatus || 'Active'}
-            </StatusChip>
-          ) : (
-            <StatusChip tone="neutral">Idle</StatusChip>
-          )}
-        </div>
+      <div className="border-b border-[var(--border-hairline)] shrink-0">
+        <div className="px-3 py-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <Bug className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
+            <span className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
+              Collaborative Debug
+            </span>
+            {session ? (
+              <StatusChip tone={displayedStatus === 'paused' ? 'warning' : 'success'}>
+                {displayedStatus === 'paused' && displayedLine
+                  ? `Paused · Line ${displayedLine}`
+                  : displayedStatus || 'Active'}
+              </StatusChip>
+            ) : (
+              <StatusChip tone="neutral">Idle</StatusChip>
+            )}
+          </div>
 
-        <div className="flex items-center gap-1 shrink-0">
-          {session && needsJoin && (
-            <GlassButton
-              size="sm"
-              variant="glass"
-              onClick={() => joinDebugSession(session.id)}
-            >
-              <span>{permissions.canDebug ? 'Join' : 'Watch'}</span>
-            </GlassButton>
-          )}
-
-          {!permissions.canDebug ? (
-            <StatusChip tone="warning">
-              <Eye className="w-3 h-3" />
-              <span>Observing</span>
-            </StatusChip>
-          ) : !session ? (
-            <Tooltip label={activeFile ? 'Start Debug Session' : 'Open a debuggable file'}>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {session && needsJoin && (
               <GlassButton
                 size="sm"
-                variant="primary"
-                disabled={!activeFile}
-                loading={startPending}
-                onClick={() => void handleStart()}
+                variant="glass"
+                onClick={() => joinDebugSession(session.id)}
               >
-                <Play className="w-3 h-3" />
-                <span>Start</span>
+                <span>{permissions.canDebug ? 'Join' : 'Watch'}</span>
               </GlassButton>
-            </Tooltip>
-          ) : (
-            <>
-              <button
-                type="button"
-                title="Continue (F5)"
-                aria-label="Continue"
-                onClick={() => handleDapCommand('Continue', 'continue')}
-                className="p-1 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                title="Pause"
-                aria-label="Pause"
-                onClick={() => handleDapCommand('Pause', 'pause')}
-                className="p-1 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-              >
-                <Pause className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                title="Step Over (F10)"
-                aria-label="Step Over"
-                onClick={() => handleDapCommand('Step Over', 'next')}
-                className="p-1 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-              >
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                title="Step Into (F11)"
-                aria-label="Step Into"
-                onClick={() => handleDapCommand('Step Into', 'stepIn')}
-                className="p-1 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-              >
-                <ArrowDownToLine className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                title="Step Out (Shift+F11)"
-                aria-label="Step Out"
-                onClick={() => handleDapCommand('Step Out', 'stepOut')}
-                className="p-1 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-              >
-                <ArrowUpFromLine className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                title="Restart Session"
-                aria-label="Restart"
-                onClick={() => handleDapCommand('Restart', 'restart')}
-                className="p-1 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
+            )}
+
+            {!permissions.canDebug ? (
+              <StatusChip tone="warning">
+                <Eye className="w-3 h-3" />
+                <span>Observing</span>
+              </StatusChip>
+            ) : !session ? (
+              <Tooltip label={activeFile ? 'Start Debug Session' : 'Open a debuggable file'}>
+                <GlassButton
+                  size="sm"
+                  variant="primary"
+                  disabled={!activeFile}
+                  loading={startPending}
+                  onClick={() => void handleStart()}
+                >
+                  <Play className="w-3 h-3" />
+                  <span>Start</span>
+                </GlassButton>
+              </Tooltip>
+            ) : (
               <GlassButton
                 size="sm"
                 variant="danger"
@@ -245,9 +198,68 @@ export function DebugPanel({
                 <Square className="w-3 h-3" />
                 <span>Stop</span>
               </GlassButton>
-            </>
-          )}
+            )}
+          </div>
         </div>
+
+        {session && permissions.canDebug && (
+          <div className="px-3 py-1.5 border-t border-[var(--border-hairline)] flex items-center gap-1 flex-wrap bg-[var(--surface-canvas)]/40">
+            <button
+              type="button"
+              title="Continue (F5)"
+              aria-label="Continue"
+              onClick={() => handleDapCommand('Continue', 'continue')}
+              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              title="Pause"
+              aria-label="Pause"
+              onClick={() => handleDapCommand('Pause', 'pause')}
+              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+            >
+              <Pause className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              title="Step Over (F10)"
+              aria-label="Step Over"
+              onClick={() => handleDapCommand('Step Over', 'next')}
+              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+            >
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              title="Step Into (F11)"
+              aria-label="Step Into"
+              onClick={() => handleDapCommand('Step Into', 'stepIn')}
+              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+            >
+              <ArrowDownToLine className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              title="Step Out (Shift+F11)"
+              aria-label="Step Out"
+              onClick={() => handleDapCommand('Step Out', 'stepOut')}
+              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+            >
+              <ArrowUpFromLine className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              title="Restart Session"
+              aria-label="Restart"
+              onClick={() => handleDapCommand('Restart', 'restart')}
+              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 space-y-4 text-[12px]">
@@ -329,7 +341,11 @@ export function DebugPanel({
             </div>
           ) : (
             <p className="text-[var(--text-muted)]">
-              {session ? 'Waiting for paused stack frame variables.' : 'No active session variables.'}
+              {session
+                ? displayedStatus === 'paused'
+                  ? 'No local variables defined in this frame yet.'
+                  : 'Waiting for paused stack frame variables.'
+                : 'No active session variables.'}
             </p>
           )}
         </section>
@@ -551,7 +567,10 @@ export function DebugPanel({
               </button>
             )}
           </div>
-          <div className="rounded-lg bg-[#050507] border border-[var(--border-hairline)] p-2.5 font-mono text-[11px] text-[var(--text-secondary)] space-y-1 max-h-32 overflow-y-auto">
+          <div
+            ref={consoleBoxRef}
+            className="rounded-lg bg-[#050507] border border-[var(--border-hairline)] p-2.5 font-mono text-[11px] text-[var(--text-secondary)] space-y-1 max-h-36 overflow-y-auto"
+          >
             {consoleEntries.length === 0 ? (
               <p className="text-[var(--text-muted)]">Console cleared.</p>
             ) : (

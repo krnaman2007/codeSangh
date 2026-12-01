@@ -29,7 +29,13 @@ const env = {
   JUDGE0_API_HOST: process.env.JUDGE0_API_HOST || '',
 
   // Mastermind M3 Environments & Containers (Blueprint Section 4.1 & Page 8)
-  DOCKER_SOCKET: process.env.DOCKER_SOCKET || '//./pipe/docker_engine',
+  DOCKER_SOCKET:
+    process.env.DOCKER_SOCKET &&
+    (process.platform === 'win32' || !/^(\/\/|\\)\.\/pipe\//i.test(process.env.DOCKER_SOCKET))
+      ? process.env.DOCKER_SOCKET
+      : process.platform === 'win32'
+        ? '//./pipe/docker_engine'
+        : '',
   WORKSPACE_DIR: process.env.WORKSPACE_DIR || 'storage/workspaces',
   ENV_CONTAINER_CPUS: parseInt(process.env.ENV_CONTAINER_CPUS, 10) || 1,
   ENV_CONTAINER_MEMORY_MB: parseInt(process.env.ENV_CONTAINER_MEMORY_MB, 10) || 512,

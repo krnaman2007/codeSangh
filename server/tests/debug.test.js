@@ -8,6 +8,7 @@ import {
   replaceBreakpointsSchema,
 } from '../src/validators/debug.schema.js';
 import { getLanguageByKey, LANGUAGES } from '../src/constants/languages.js';
+import { resolveDockerConfig } from '../src/config/docker.js';
 import { normalizeBreakpoints, initializeDebugSession } from '../src/services/debug.service.js';
 
 test('Collaborative Debugging Module (Endpoints 33-35 - Mastermind M1)', async (t) => {
@@ -172,5 +173,34 @@ test('Collaborative Debugging Module (Endpoints 33-35 - Mastermind M1)', async (
       },
     });
     assert.equal(invalidLimit.success, false);
+  });
+
+  await t.test('Docker Socket Resolution: ignores Windows pipe on macOS/Linux and detects Docker Desktop socket', () => {
+    const macDesktopCfg = resolveDockerConfig({
+      platform: 'darwin',
+      dockerHost: '',
+      dockerSocket: '//./pipe/docker_engine',
+      homeDir: '/Users/dev',
+      existsSync: (p) => p === '/Users/dev/.docker/run/docker.sock',
+    });
+    assert.deepEqual(macDesktopCfg, { socketPath: '/Users/dev/.docker/run/docker.sock' });
+
+    const linuxDefaultCfg = resolveDockerConfig({
+      platform: 'linux',
+      dockerHost: '',
+      dockerSocket: '//./pipe/docker_engine',
+      homeDir: '/home/dev',
+      existsSync: (p) => p === '/var/run/docker.sock',
+    });
+    assert.deepEqual(linuxDefaultCfg, { socketPath: '/var/run/docker.sock' });
+
+    const windowsCfg = resolveDockerConfig({
+      platform: 'win32',
+      dockerHost: '',
+      dockerSocket: '//./pipe/docker_engine',
+      homeDir: 'C:\\Users\\dev',
+      existsSync: () => false,
+    });
+    assert.deepEqual(windowsCfg, { socketPath: '//./pipe/docker_engine' });
   });
 });

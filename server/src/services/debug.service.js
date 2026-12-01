@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import prisma from '../db/prisma.js';
 import { docker, isDockerRunning } from '../config/docker.js';
 import { RUNTIMES } from '../constants/runtimes.js';
@@ -247,6 +247,7 @@ export function getDapAdapterPlan({ language, relPath, args = [], stopOnEntry = 
           cwd: '/workspace',
           justMyCode: true,
           stopOnEntry: Boolean(stopOnEntry),
+          redirectOutput: true,
           args: argsList,
           console: 'internalConsole',
         },
@@ -298,6 +299,77 @@ function getDefaultDebugImage(language) {
   const rt = lang?.envRuntime ? RUNTIMES[lang.envRuntime] : null;
   if (!rt) return 'node:20-bookworm-slim';
   return rt.image(rt.defaultVersion);
+}
+
+function createSingleDockerfileTar(content) {
+  const contentBuf = Buffer.from(content, 'utf8');
+  const header = Buffer.alloc(512);
+  header.write('Dockerfile', 0, 100, 'utf8');
+  header.write('0000644\0', 100, 8, 'utf8');
+  header.write('0000000\0', 108, 8, 'utf8');
+  header.write('0000000\0', 116, 8, 'utf8');
+  header.write(contentBuf.length.toString(8).padStart(11, '0') + ' ', 124, 12, 'utf8');
+  header.write(Math.floor(Date.now() / 1000).toString(8).padStart(11, '0') + ' ', 136, 12, 'utf8');
+  header.fill(32, 148, 156);
+  header.write('0', 156, 1, 'utf8');
+  header.write('ustar\0', 257, 6, 'utf8');
+  header.write('00', 263, 2, 'utf8');
+  let checksum = 0;
+  for (let i = 0; i < 512; i++) checksum += header[i];
+  header.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'utf8');
+  const paddingLen = (512 - (contentBuf.length % 512)) % 512;
+  return Buffer.concat([header, contentBuf, Buffer.alloc(paddingLen), Buffer.alloc(1024)]);
+}
+
+const DEFAULT_DAP_DOCKERFILES = {
+  python: {
+    tag: 'devsync-dap-python:3.12',
+    dockerfile: [
+      'FROM python:3.12-slim',
+      'RUN useradd -m -u 1000 dev && pip install --no-cache-dir debugpy',
+      'WORKDIR /workspace',
+      'USER dev',
+    ].join('\n'),
+  },
+  cpp: {
+    tag: 'devsync-dap-cpp:13',
+    dockerfile: [
+      'FROM gcc:13',
+      'RUN useradd -m -u 1000 dev && apt-get update && apt-get install -y --no-install-recommends gdb && rm -rf /var/lib/apt/lists/*',
+      'WORKDIR /workspace',
+      'USER dev',
+    ].join('\n'),
+  },
+};
+
+async function ensureDefaultDebugImageReady(language, fallbackImage) {
+  const spec = DEFAULT_DAP_DOCKERFILES[language];
+  if (
+    !spec ||
+    activeDeps.ensureIsolatedProjectContainer !== defaultDeps.ensureIsolatedProjectContainer ||
+    typeof activeDeps.docker?.getImage !== 'function' ||
+    typeof activeDeps.docker?.buildImage !== 'function'
+  ) {
+    return fallbackImage;
+  }
+
+  try {
+    await activeDeps.docker.getImage(spec.tag).inspect();
+    return spec.tag;
+  } catch {
+    const tarBuf = createSingleDockerfileTar(spec.dockerfile);
+    const buildStream = await activeDeps.docker.buildImage(Readable.from(tarBuf), {
+      t: spec.tag,
+    });
+    if (activeDeps.docker.modem?.followProgress) {
+      await new Promise((resolve, reject) => {
+        activeDeps.docker.modem.followProgress(buildStream, (err, res) =>
+          err ? reject(err) : resolve(res)
+        );
+      });
+    }
+    return spec.tag;
+  }
 }
 
 function emitToDebugRoom(io, sessionId, projectId, event, payload) {
@@ -442,7 +514,21 @@ async function refreshStoppedInspection(runtime, threadId = 1) {
         }).catch(() => null);
         const items = (varsRes?.body?.variables || []).slice(0, 200);
         for (const v of items) {
-          variables[v.name] = truncateString(v.value ?? '');
+          const rawVal = String(v.value ?? '');
+          const isSyntheticBucket =
+            !rawVal &&
+            (v.name === 'special variables' ||
+              v.name === 'function variables' ||
+              v.name === 'class variables');
+          if (isSyntheticBucket) continue;
+          const displayVal = rawVal
+            ? rawVal
+            : v.variablesReference > 0
+              ? v.type
+                ? `<${v.type}>`
+                : '(object)'
+              : '';
+          variables[v.name] = truncateString(displayVal);
         }
       }
     }
@@ -492,7 +578,16 @@ function handleInboundDapMessage(runtime, msg) {
   if (msg.type !== 'event') return;
 
   const { event, body } = msg;
+  if (event === 'initialized') {
+    runtime.initialized = true;
+    runtime.resolveInitialized?.();
+    return;
+  }
+
   if (event === 'output') {
+    if (String(body?.category || '').toLowerCase() === 'telemetry') {
+      return;
+    }
     const text = String(body?.output || '');
     runtime.state.outputTail = appendCappedOutput(runtime.state.outputTail, text);
     emitToDebugRoom(null, runtime.sessionId, runtime.projectId, 'debug:event', {
@@ -532,7 +627,16 @@ function handleInboundDapMessage(runtime, msg) {
 
   if (event === 'continued') {
     runtime.state.status = 'running';
-    updateDebugSessionState(runtime.sessionId, runtime.projectId, { status: 'running' }).catch(() => {});
+    runtime.state.currentLine = null;
+    runtime.state.callStack = [];
+    runtime.state.scopes = [];
+    runtime.state.variables = {};
+    updateDebugSessionState(runtime.sessionId, runtime.projectId, {
+      status: 'running',
+      currentLine: null,
+      callStack: [],
+      variables: {},
+    }).catch(() => {});
     emitToDebugRoom(null, runtime.sessionId, runtime.projectId, 'debug:event', {
       sessionId: runtime.sessionId,
       event: 'continued',
@@ -613,11 +717,23 @@ async function spawnAdapterStream(runtime) {
 
   stream.on('end', () => {
     if (!runtime.ended && !runtime.restarting) {
-      void stopDapSession(runtime.sessionId, runtime.projectId, {
-        reason: 'exited',
-        exitCode: 0,
-        failed: false,
-      });
+      void (async () => {
+        let exitCode = 0;
+        if (typeof exec.inspect === 'function') {
+          try {
+            const inspectInfo = await exec.inspect();
+            exitCode = inspectInfo?.ExitCode ?? 0;
+          } catch {
+            exitCode = 0;
+          }
+        }
+        const failed = !runtime.configured && exitCode !== 0;
+        await stopDapSession(runtime.sessionId, runtime.projectId, {
+          reason: failed ? 'adapter_failed' : 'exited',
+          exitCode,
+          failed,
+        });
+      })();
     }
   });
 }
@@ -718,7 +834,7 @@ export async function startDapSession({
   const imageTag =
     projectEnv?.configured && projectEnv.status === 'ready' && projectEnv.imageTag
       ? projectEnv.imageTag
-      : getDefaultDebugImage(file.language);
+      : await ensureDefaultDebugImageReady(file.language, getDefaultDebugImage(file.language));
   const envVars = projectEnv?.configured ? projectEnv.envVars || {} : {};
   const envList = Object.entries(envVars).map(([k, v]) => `${k}=${String(v)}`);
 
@@ -756,6 +872,9 @@ export async function startDapSession({
     commandQueue: Promise.resolve(),
     configured: false,
     configuringPromise: null,
+    initialized: false,
+    resolveInitialized: null,
+    initializedPromise: null,
     ended: false,
     restarting: false,
     participantCount: 0,
@@ -779,6 +898,9 @@ export async function startDapSession({
     maxTimer: null,
     idleTimer: null,
   };
+  runtime.initializedPromise = new Promise((resolve) => {
+    runtime.resolveInitialized = resolve;
+  });
 
   dapRuntimes.set(dbSession.id, runtime);
   projectToSession.set(projectId, dbSession.id);
@@ -849,7 +971,8 @@ async function applyAllProjectBreakpointsToDap(runtime) {
 }
 
 /**
- * Runs DAP initialize -> setBreakpoints -> configurationDone -> launch on first join.
+ * Runs DAP initialize -> launch -> initialized -> setBreakpoints -> configurationDone on first join.
+ * Matches DAP specification used by debugpy/js-debug/gdb while remaining compatible with direct-response adapters.
  */
 export async function ensureDapConfigured(sessionId) {
   const runtime = dapRuntimes.get(sessionId);
@@ -867,9 +990,19 @@ export async function ensureDapConfigured(sessionId) {
         supportsVariableType: true,
       });
 
+      const launchPromise = sendDapRawRequest(runtime, 'launch', runtime.plan.launchArgs);
+      await Promise.race([
+        runtime.initialized ? Promise.resolve() : runtime.initializedPromise,
+        launchPromise,
+      ]);
+
       await applyAllProjectBreakpointsToDap(runtime);
       await sendDapRawRequest(runtime, 'configurationDone', {}).catch(() => {});
-      await sendDapRawRequest(runtime, 'launch', runtime.plan.launchArgs);
+
+      const launchResp = await launchPromise;
+      if (launchResp?.success === false) {
+        throw new ApiError(502, 'EXECUTION_FAILED', launchResp.message || 'DAP launch failed');
+      }
 
       runtime.configured = true;
       if (runtime.state.status === 'starting') {

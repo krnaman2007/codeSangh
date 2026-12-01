@@ -122,6 +122,29 @@ export async function syncProjectWorkspace(projectId, overrideFileRelPath, overr
   return workspaceDir;
 }
 
+async function ensureImageAvailable(dockerClient, imageTag) {
+  if (
+    !imageTag ||
+    typeof dockerClient?.getImage !== 'function' ||
+    typeof dockerClient?.pull !== 'function'
+  ) {
+    return;
+  }
+  try {
+    await dockerClient.getImage(imageTag).inspect();
+    return;
+  } catch {
+    const pullStream = await dockerClient.pull(imageTag);
+    if (dockerClient.modem?.followProgress) {
+      await new Promise((resolve, reject) => {
+        dockerClient.modem.followProgress(pullStream, (err, res) =>
+          err ? reject(err) : resolve(res)
+        );
+      });
+    }
+  }
+}
+
 export async function ensureIsolatedProjectContainer(projectId, projectEnv, workspaceDir) {
   touchProjectContainerActivity(projectId);
   const containerName = `devsync-${projectId}`;
@@ -129,18 +152,29 @@ export async function ensureIsolatedProjectContainer(projectId, projectEnv, work
   try {
     container = activeDeps.docker.getContainer(containerName);
     const info = await container.inspect();
+    const boundWorkspace = info.Mounts?.find?.((m) => m.Destination === '/workspace')?.Source;
+    const mountMismatch = Boolean(boundWorkspace && boundWorkspace !== workspaceDir);
+    if (
+      mountMismatch ||
+      (info.Config?.Image && projectEnv?.imageTag && info.Config.Image !== projectEnv.imageTag)
+    ) {
+      await container.stop().catch(() => {});
+      await container.remove({ force: true }).catch(() => {});
+      throw new Error('IMAGE_MISMATCH');
+    }
     if (!info.State?.Running) {
       await container.start();
     }
     return container;
   } catch {
+    await ensureImageAvailable(activeDeps.docker, projectEnv.imageTag);
     container = await activeDeps.docker.createContainer({
       name: containerName,
       Image: projectEnv.imageTag,
       Cmd: ['sleep', 'infinity'],
       WorkingDir: '/workspace',
       Tty: false,
-      User: 'dev',
+      User: projectEnv.containerUser || 'dev',
       HostConfig: {
         NetworkMode: 'none',
         ReadonlyRootfs: true,

@@ -397,6 +397,10 @@ export function useDebugSession({
         );
       } else if (payload.event === 'continued') {
         setLiveStatus('running');
+        setLiveLine(null);
+        setLiveStack([]);
+        setLiveScopes([]);
+        setLiveVariables({});
         const actor = payload.by ? ` by ${payload.by}` : '';
         appendEntry('event', `[Running] Continued${actor}`);
       } else if (payload.event === 'output') {
@@ -435,6 +439,10 @@ export function useDebugSession({
       setIsJoining(false);
       setJoinedSessionId(null);
       setLiveStatus('ended');
+      setLiveLine(null);
+      setLiveStack([]);
+      setLiveScopes([]);
+      setLiveVariables({});
       setLastEndedSummary({
         reason: payload?.reason,
         exitCode: payload?.exitCode,

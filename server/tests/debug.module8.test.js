@@ -168,6 +168,7 @@ test('Module 8: Collaborative Container DAP Debugger (JS/Py/Java/C++, 409 Active
         case 'variables':
           sendResp({
             variables: [
+              { name: 'special variables', value: '', variablesReference: 202 },
               { name: 'counter', value: String(counterVal), type: 'number' },
               { name: 'huge', value: 'X'.repeat(3000), type: 'string' },
             ],
@@ -391,6 +392,7 @@ test('Module 8: Collaborative Container DAP Debugger (JS/Py/Java/C++, 409 Active
     assert.equal(firstStop.body.line, 3);
     assert.equal(firstStop.body.variables.counter, '1');
     assert.ok(firstStop.body.variables.huge.includes('[truncated]'));
+    assert.equal(firstStop.body.variables['special variables'], undefined);
 
     // Assert only enabled breakpoint (line 3) was sent to DAP setBreakpoints
     const setBpCmd = [...dapReceivedCommands].reverse().find((c) => c.command === 'setBreakpoints' && c.arguments.breakpoints.length > 0);
@@ -515,6 +517,122 @@ test('Module 8: Collaborative Container DAP Debugger (JS/Py/Java/C++, 409 Active
     assert.match(recoveredEnv.buildLog, /Server restarted/);
 
     await stopProjectDebugRuntimes(projectId);
+    await fs.promises.rm(path.join(SERVER_ROOT, 'storage/workspaces', projectId), {
+      recursive: true,
+      force: true,
+    });
+  });
+
+  await t.test('4. debugpy-style DAP ordering: initialize -> launch -> initialized event -> setBreakpoints -> configurationDone -> launch response', async () => {
+    let launchReq = null;
+    let serverSpawned = false;
+    let sawTelemetryInOutput = false;
+    const order = [];
+
+    setDebugDependencies({
+      isDockerRunning: async () => true,
+      getProjectEnvironment: async () => ({ configured: false }),
+      syncProjectWorkspace: async (pid) => path.join(SERVER_ROOT, 'storage/workspaces', pid),
+      ensureIsolatedProjectContainer: async () => ({
+        exec: async () => {
+          const stream = new Duplex({
+            write(chunk, _enc, cb) {
+              strictParser.push(chunk);
+              cb();
+            },
+            read() {},
+          });
+          const strictParser = new DapMessageParser((msg) => {
+            order.push(msg.command);
+            const sendResp = (seq, cmd, body = {}, success = true, message = undefined) => {
+              stream.push(
+                encodeDapMessage({
+                  seq: Math.floor(Math.random() * 100000),
+                  type: 'response',
+                  request_seq: seq,
+                  command: cmd,
+                  success,
+                  ...(message ? { message } : {}),
+                  body,
+                })
+              );
+            };
+            const sendEvent = (event, body = {}) => {
+              stream.push(
+                encodeDapMessage({
+                  seq: Math.floor(Math.random() * 100000),
+                  type: 'event',
+                  event,
+                  body,
+                })
+              );
+            };
+
+            if (msg.command === 'initialize') {
+              sendEvent('output', { category: 'telemetry', output: 'ptvsddebugpy' });
+              sendResp(msg.seq, 'initialize', { supportsConfigurationDoneRequest: true });
+            } else if (msg.command === 'launch') {
+              // Strictly mimics debugpy: launch spawns server -> emits 'initialized' -> waits for configurationDone before responding!
+              launchReq = msg.seq;
+              serverSpawned = true;
+              setImmediate(() => sendEvent('initialized'));
+            } else if (msg.command === 'setBreakpoints') {
+              if (!serverSpawned) {
+                sendResp(msg.seq, 'setBreakpoints', {}, false, 'Server is not available in Session[1]');
+                return;
+              }
+              sendResp(msg.seq, 'setBreakpoints', { breakpoints: [] });
+            } else if (msg.command === 'configurationDone') {
+              sendResp(msg.seq, 'configurationDone');
+              if (launchReq !== null) {
+                sendResp(launchReq, 'launch');
+              }
+              setImmediate(() => sendEvent('stopped', { reason: 'entry', threadId: 1 }));
+            } else if (msg.command === 'stackTrace') {
+              sendResp(msg.seq, 'stackTrace', {
+                stackFrames: [{ id: 1, name: '<module>', source: { name: 'app.py', path: '/workspace/app.py' }, line: 1, column: 1 }],
+              });
+            } else if (msg.command === 'scopes') {
+              sendResp(msg.seq, 'scopes', { scopes: [] });
+            } else {
+              sendResp(msg.seq, msg.command);
+            }
+          });
+          return { start: async () => stream, inspect: async () => ({ ExitCode: 0 }) };
+        },
+      }),
+    });
+
+    const startRes = await request(app)
+      .post(`/api/v1/projects/${projectId}/files/${pyFile.id}/debug`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({})
+      .expect(201);
+    const pySessId = startRes.body.data.session.id;
+
+    const owner = connectClient(ownerToken);
+    await onceEvent(owner, 'connect');
+    await emitWithAck(owner, 'project:join', { projectId });
+    owner.on('debug:event', (ev) => {
+      if (ev.event === 'output' && String(ev.body?.output || '').includes('ptvsddebugpy')) {
+        sawTelemetryInOutput = true;
+      }
+    });
+
+    const stoppedP = onceEvent(owner, 'debug:event', (e) => e.event === 'stopped');
+    const joinAck = await emitWithAck(owner, 'debug:join', { sessionId: pySessId });
+    assert.equal(joinAck.ok, true);
+    const stopEv = await stoppedP;
+    assert.equal(stopEv.body.line, 1);
+    assert.equal(sawTelemetryInOutput, false);
+    assert.deepEqual([...new Set(order)].slice(0, 4), ['initialize', 'launch', 'setBreakpoints', 'configurationDone']);
+
+    await request(app)
+      .delete(`/api/v1/projects/${projectId}/debug/sessions/${pySessId}`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .expect(204);
+
+    owner.disconnect();
     await fs.promises.rm(path.join(SERVER_ROOT, 'storage/workspaces', projectId), {
       recursive: true,
       force: true,
