@@ -104,7 +104,7 @@ export function Dialog({
         }
         pressedOutsideRef.current = false;
       }}
-      className={`w-full ${maxWidthClass} rounded-xl glass-surface-elevated p-0 text-[var(--text-primary)] bg-transparent`}
+      className={`w-[calc(100vw-2rem)] sm:w-full ${maxWidthClass} rounded-xl glass-surface-elevated p-0 text-[var(--text-primary)] bg-transparent`}
     >
       <div className="p-6">
         {!hideHeader && (

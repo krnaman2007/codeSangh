@@ -96,6 +96,27 @@
   * {
     border-color: var(--border-hairline);
   }
+
+  /* Native <dialog> top-layer & scroll-containment defaults inside base layer so Tailwind max-w-* utilities win */
+  dialog:modal {
+    overscroll-behavior: contain;
+    margin: auto;
+    max-height: calc(100dvh - 2rem);
+    max-width: calc(100vw - 2rem);
+  }
+
+  dialog::backdrop {
+    background: rgba(3, 3, 6, 0.72);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    dialog::backdrop {
+      -webkit-backdrop-filter: blur(4px);
+      backdrop-filter: blur(4px);
+    }
+  }
 }
 
 html,
@@ -167,27 +188,6 @@ html:has(.marketing-scroll) {
     background-color: var(--surface-glass-subtle);
     -webkit-backdrop-filter: blur(var(--blur-sm));
     backdrop-filter: blur(var(--blur-sm));
-  }
-}
-
-/* Native <dialog> top-layer & scroll-containment defaults */
-dialog:modal {
-  overscroll-behavior: contain;
-  margin: auto;
-  max-height: calc(100dvh - 2rem);
-  max-width: calc(100vw - 2rem);
-}
-
-dialog::backdrop {
-  background: rgba(3, 3, 6, 0.72);
-  overflow: hidden;
-  overscroll-behavior: contain;
-}
-
-@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  dialog::backdrop {
-    -webkit-backdrop-filter: blur(4px);
-    backdrop-filter: blur(4px);
   }
 }
 
