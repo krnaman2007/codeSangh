@@ -52,4 +52,34 @@ const env = {
   GEMINI_COMPLETION_MODEL: process.env.GEMINI_COMPLETION_MODEL || 'gemini-3.5-flash-lite',
 };
 
+const DEV_FALLBACK_ORIGINS = [
+  'http://localhost:3000',
+  'http://localhost:5173',
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:5173',
+];
+
+/**
+ * Returns the normalized allowlist of CORS origins from CLIENT_ORIGIN (comma-separated)
+ * plus local dev origins when NODE_ENV !== 'production'.
+ */
+export function getAllowedOrigins() {
+  const configured = String(process.env.CLIENT_ORIGIN || env.CLIENT_ORIGIN || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  const list = [...configured];
+  if ((process.env.NODE_ENV || env.NODE_ENV) !== 'production') {
+    list.push(...DEV_FALLBACK_ORIGINS);
+  }
+  return new Set(list);
+}
+
+export function isOriginAllowed(origin) {
+  if (!origin) return true;
+  const normalized = String(origin).trim().replace(/\/+$/, '');
+  return getAllowedOrigins().has(normalized);
+}
+
 export default env;

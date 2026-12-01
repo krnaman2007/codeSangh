@@ -5,6 +5,7 @@ import git from 'isomorphic-git';
 import http from 'isomorphic-git/http/node';
 import env from '../config/env.js';
 import ApiError from '../utils/ApiError.js';
+import { isSafeGitUrl } from '../validators/git.schema.js';
 import { LIMITS } from '../constants/limits.js';
 import { getLanguageByExt } from '../constants/languages.js';
 import {
@@ -51,6 +52,13 @@ function validateSafeGitRemoteUrl(url) {
       400,
       'VALIDATION_ERROR',
       'Remote URL must not embed plaintext credentials (provide token separately)'
+    );
+  }
+  if (!isSafeGitUrl(url)) {
+    throw new ApiError(
+      400,
+      'VALIDATION_ERROR',
+      'Valid HTTPS Git remote URL without embedded credentials is required'
     );
   }
 }

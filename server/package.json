@@ -10,7 +10,9 @@
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
     "db:import-legacy": "node src/db/importLegacyStorage.js",
-    "test": "node --test tests/*.test.js"
+    "test": "node --test tests/*.test.js",
+    "test:unit": "node --test tests/auth.test.js tests/users.test.js tests/projects.test.js tests/nodes.test.js tests/collaborators.test.js tests/languages.test.js tests/executions.test.js tests/environments.test.js tests/debug.test.js tests/git.test.js tests/voice.test.js tests/ai.test.js tests/sockets.test.js",
+    "test:modules": "node --test tests/*.module*.test.js"
   },
   "keywords": [],
   "author": "",
