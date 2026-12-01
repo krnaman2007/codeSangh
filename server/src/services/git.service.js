@@ -343,7 +343,7 @@ export async function cloneGitRepository({
       ref: branch,
       singleBranch: true,
       depth: 10,
-      onAuth: () => (token ? { username: token } : undefined),
+      onAuth: () => (token ? { username: username || 'x-access-token', password: token } : undefined),
     });
 
     await activeGitRepo.upsertRepo({
@@ -1171,7 +1171,7 @@ export async function pullGitRepository({ projectId, branch, user }) {
           name: user?.name || 'DevSync Developer',
           email: user?.email || 'dev@devsync.io',
         },
-        onAuth: () => (token ? { username: token } : undefined),
+        onAuth: () => (token ? { username: credential?.username || 'x-access-token', password: token } : undefined),
       });
       const nextHead = await git.resolveRef({ fs, dir, ref: 'HEAD' }).catch(() => null);
 
@@ -1240,7 +1240,7 @@ export async function pushGitRepository({ projectId, branch }) {
         dir,
         remote: 'origin',
         ref: currentBranch,
-        onAuth: () => (token ? { username: token } : undefined),
+        onAuth: () => (token ? { username: credential?.username || 'x-access-token', password: token } : undefined),
       });
 
       return {
