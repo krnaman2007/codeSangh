@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Server as SocketIOServer } from 'socket.io';
-import env from '../config/env.js';
+import env, { isOriginAllowed } from '../config/env.js';
 import { verifyAccessToken } from '../services/token.service.js';
 import { getRole } from '../repositories/project.repo.js';
 import { findUserById } from '../repositories/user.repo.js';
@@ -92,7 +92,12 @@ function broadcastAwarenessRemoval(io, socket, fileId) {
 export function initSocketServer(httpServer) {
   const io = new SocketIOServer(httpServer, {
     cors: {
-      origin: env.CLIENT_ORIGIN,
+      origin: (origin, callback) => {
+        if (isOriginAllowed(origin)) {
+          return callback(null, true);
+        }
+        return callback(null, false);
+      },
       credentials: true,
     },
     maxHttpBufferSize: 2 * 1024 * 1024,

@@ -1,11 +1,35 @@
 import { z } from 'zod';
 
 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const gitUrlRegex = /^(https?:\/\/|git@).+/i;
 const embeddedCredsRegex = /^https?:\/\/[^/@]+@/i;
 
-function isSafeGitUrl(url) {
-  return gitUrlRegex.test(url) && !embeddedCredsRegex.test(url);
+/**
+ * Enforces Blueprint Section 13.1: HTTPS-only Git remote URLs with no embedded credentials.
+ * Localhost loopback HTTP remotes are permitted solely when NODE_ENV === 'test' for local mock servers.
+ */
+export function isSafeGitUrl(url) {
+  if (typeof url !== 'string' || !url.trim() || embeddedCredsRegex.test(url)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.username || parsed.password) {
+      return false;
+    }
+    if (parsed.protocol === 'https:') {
+      return Boolean(parsed.hostname);
+    }
+    if (
+      process.env.NODE_ENV === 'test' &&
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export const gitRepoParamSchema = z.object({
@@ -41,7 +65,7 @@ export const setRemoteSchema = z.object({
       .string()
       .trim()
       .refine(isSafeGitUrl, {
-        message: 'Valid Git remote URL (HTTPS or SSH) without embedded credentials is required',
+        message: 'Valid HTTPS Git remote URL without embedded credentials is required',
       }),
     token: z.string().trim().min(1, 'Token cannot be empty').nullable().optional(),
     removeToken: z.boolean().optional().default(false),
@@ -58,7 +82,7 @@ export const cloneGitSchema = z.object({
       .string()
       .trim()
       .refine(isSafeGitUrl, {
-        message: 'Valid Git remote URL (HTTPS or SSH) without embedded credentials is required',
+        message: 'Valid HTTPS Git remote URL without embedded credentials is required',
       }),
     token: z.string().trim().min(1, 'Token cannot be empty').nullable().optional(),
     branch: z.string().trim().min(1).max(50).optional().default('main'),

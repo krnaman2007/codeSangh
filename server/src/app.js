@@ -3,7 +3,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import morgan from 'morgan';
-import env from './config/env.js';
+import env, { isOriginAllowed } from './config/env.js';
 import apiRoutes from './routes/index.js';
 import errorHandler from './middleware/errorHandler.js';
 import requestIdMiddleware from './middleware/requestId.js';
@@ -17,22 +17,14 @@ app.use(requestIdMiddleware);
 // Security HTTP headers
 app.use(helmet());
 
-// CORS configuration (Blueprint: CLIENT_ORIGIN, credentials: true)
-const allowedOrigins = new Set([
-  env.CLIENT_ORIGIN,
-  'http://localhost:3000',
-  'http://localhost:5173',
-  'http://127.0.0.1:3000',
-  'http://127.0.0.1:5173',
-].filter(Boolean));
-
+// Strict CORS configuration (Blueprint Section 13.2: CLIENT_ORIGIN only, credentials: true)
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (!origin || allowedOrigins.has(origin)) {
+      if (isOriginAllowed(origin)) {
         return callback(null, true);
       }
-      return callback(null, true);
+      return callback(null, false);
     },
     credentials: true,
     exposedHeaders: ['X-Request-Id'],

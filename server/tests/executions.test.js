@@ -130,6 +130,10 @@ test('Executions Module Validation & Business Rules (Endpoints 29-32)', async (t
   await t.test('No Host Execution: all runnable languages explicitly return 503 JUDGE0_UNAVAILABLE when Judge0 is unconfigured', async () => {
     const prevUrl = process.env.JUDGE0_API_URL;
     const prevKey = process.env.JUDGE0_API_KEY;
+    const prevOnlineUrl = process.env.ONLINECOMPILER_API_URL;
+    const prevOnlineKey = process.env.ONLINECOMPILER_API_KEY;
+    delete process.env.ONLINECOMPILER_API_URL;
+    delete process.env.ONLINECOMPILER_API_KEY;
     process.env.JUDGE0_API_URL = 'https://judge0-ce.p.rapidapi.com';
     process.env.JUDGE0_API_KEY = '';
 
@@ -155,6 +159,10 @@ test('Executions Module Validation & Business Rules (Endpoints 29-32)', async (t
       else process.env.JUDGE0_API_URL = prevUrl;
       if (prevKey === undefined) delete process.env.JUDGE0_API_KEY;
       else process.env.JUDGE0_API_KEY = prevKey;
+      if (prevOnlineUrl === undefined) delete process.env.ONLINECOMPILER_API_URL;
+      else process.env.ONLINECOMPILER_API_URL = prevOnlineUrl;
+      if (prevOnlineKey === undefined) delete process.env.ONLINECOMPILER_API_KEY;
+      else process.env.ONLINECOMPILER_API_KEY = prevOnlineKey;
     }
   });
 });
