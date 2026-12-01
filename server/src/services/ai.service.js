@@ -193,7 +193,7 @@ export async function streamAiChat({ projectId, user, body, req = null, res }) {
   res.flushHeaders?.();
 
   const assistantMessageId = crypto.randomUUID();
-  const modelName = process.env.GEMINI_MODEL || env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const modelName = process.env.GEMINI_MODEL || env.GEMINI_MODEL || 'gemini-3.6-flash';
   const timeoutMs = parseInt(process.env.AI_CHAT_TIMEOUT_MS, 10) || 30_000;
 
   await activeRepo.appendMessages({
@@ -425,7 +425,7 @@ export async function getAiCompletion({ projectId, fileId, language, prefix = ''
     );
   }
 
-  const model = process.env.GEMINI_COMPLETION_MODEL || env.GEMINI_COMPLETION_MODEL || 'gemini-2.5-flash-lite';
+  const model = process.env.GEMINI_COMPLETION_MODEL || env.GEMINI_COMPLETION_MODEL || 'gemini-3.5-flash-lite';
   const completeTimeoutMs = parseInt(process.env.AI_COMPLETE_TIMEOUT_MS, 10) || 10_000;
   const prompt =
     `Language: ${language}\n` +
