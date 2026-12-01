@@ -43,6 +43,20 @@ export default defineConfig(({mode}) => {
     });
   };
 
+  const proxyConfig = {
+    '/api': {
+      target: proxyTarget,
+      changeOrigin: true,
+      configure: configureProxy,
+    },
+    '/socket.io': {
+      target: proxyTarget,
+      changeOrigin: true,
+      ws: true,
+      configure: configureProxy,
+    },
+  };
+
   return {
     plugins: [
       react(),
@@ -75,22 +89,15 @@ export default defineConfig(({mode}) => {
       },
     },
     server: {
+      allowedHosts: true,
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       hmr: process.env.DISABLE_HMR !== 'true',
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
-      proxy: {
-        '/api': {
-          target: proxyTarget,
-          changeOrigin: true,
-          configure: configureProxy,
-        },
-        '/socket.io': {
-          target: proxyTarget,
-          changeOrigin: true,
-          ws: true,
-          configure: configureProxy,
-        },
-      },
+      proxy: proxyConfig,
+    },
+    preview: {
+      allowedHosts: true,
+      proxy: proxyConfig,
     },
   };
 });

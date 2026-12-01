@@ -53,16 +53,30 @@ export function getRefreshTokenExpiresAt() {
   return expiresAt;
 }
 
+function getRefreshCookieOptions() {
+  const isProd = (process.env.NODE_ENV || env.NODE_ENV) === 'production';
+  const configuredSameSite = (process.env.COOKIE_SAME_SITE || '').trim().toLowerCase();
+  const sameSite =
+    configuredSameSite === 'none' || configuredSameSite === 'strict' || configuredSameSite === 'lax'
+      ? configuredSameSite
+      : isProd
+        ? 'none'
+        : 'lax';
+  return {
+    httpOnly: true,
+    secure: isProd || sameSite === 'none',
+    sameSite,
+    path: '/api/v1/auth',
+  };
+}
+
 /**
  * Sets httpOnly refresh token cookie on path /api/v1/auth
  */
 export function setRefreshTokenCookie(res, rawToken) {
   const maxAgeMs = env.REFRESH_TOKEN_DAYS * 24 * 60 * 60 * 1000;
   res.cookie('refreshToken', rawToken, {
-    httpOnly: true,
-    secure: env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    path: '/api/v1/auth',
+    ...getRefreshCookieOptions(),
     maxAge: maxAgeMs,
   });
 }
@@ -71,10 +85,5 @@ export function setRefreshTokenCookie(res, rawToken) {
  * Clears httpOnly refresh token cookie
  */
 export function clearRefreshTokenCookie(res) {
-  res.clearCookie('refreshToken', {
-    httpOnly: true,
-    secure: env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    path: '/api/v1/auth',
-  });
+  res.clearCookie('refreshToken', getRefreshCookieOptions());
 }

@@ -49,6 +49,9 @@ const env = {
   STUN_URLS: process.env.STUN_URLS || 'stun:stun.l.google.com:19302',
   TURN_URL: process.env.TURN_URL || '',
   TURN_SECRET: process.env.TURN_SECRET || '',
+  TURN_USERNAME: process.env.TURN_USERNAME || '',
+  TURN_CREDENTIAL: process.env.TURN_CREDENTIAL || '',
+  TURN_API_URL: process.env.TURN_API_URL || '',
   TURN_CREDENTIAL_TTL_SEC: parseInt(process.env.TURN_CREDENTIAL_TTL_SEC, 10) || 3600,
   VOICE_MAX_PARTICIPANTS: parseInt(process.env.VOICE_MAX_PARTICIPANTS, 10) || 8,
 

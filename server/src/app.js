@@ -11,6 +11,9 @@ import { redactUrl } from './utils/logger.js';
 
 const app = express();
 
+// Trust reverse-proxy headers (X-Forwarded-For / X-Forwarded-Proto) on cloud deployments
+app.set('trust proxy', 1);
+
 // Attach request correlation ID early for tracing and redacted logs
 app.use(requestIdMiddleware);
 

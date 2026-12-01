@@ -13,6 +13,18 @@ export const voiceRooms = new Map();
 
 const PLACEHOLDER_TURN_HOST_RE = /(?:^|[:/@.])(?:turn\.)?example\.(?:com|org|net)(?:[:/?]|$)/i;
 const PLACEHOLDER_SECRET_RE = /^(?:devsync-coturn-super-secret-key-change-me|change-me|<.*>)$/i;
+const managedTurnCache = {
+  url: '',
+  expiresAt: 0,
+  iceServers: null,
+};
+
+function getStunUrls() {
+  return (process.env.STUN_URLS || env.STUN_URLS || 'stun:stun.l.google.com:19302')
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean);
+}
 
 function parseTurnUrls(rawTurn) {
   return String(rawTurn || '')
@@ -37,33 +49,32 @@ function expandTurnTransportUrls(baseUrls) {
 
 /**
  * Generates STUN/TURN ICE server configuration with coturn REST credentials
+ * or static TURN credentials.
  * (Endpoint #61 - Mastermind M4)
  * Blueprint Section 7.11 & Page 34
  */
 export function getIceServersConfig({ userId }) {
   const ttl = parseInt(process.env.TURN_CREDENTIAL_TTL_SEC, 10) || env.TURN_CREDENTIAL_TTL_SEC || 3600;
   const expiryUnix = Math.floor(Date.now() / 1000) + ttl;
-  const username = `${expiryUnix}:${userId}`;
+  const staticUsername = (process.env.TURN_USERNAME ?? env.TURN_USERNAME ?? '').trim();
+  const staticCredential = (process.env.TURN_CREDENTIAL ?? env.TURN_CREDENTIAL ?? '').trim();
+  const usingStaticCreds = Boolean(staticUsername && staticCredential);
+  const username = usingStaticCreds ? staticUsername : `${expiryUnix}:${userId}`;
   const turnSecret = (process.env.TURN_SECRET ?? env.TURN_SECRET ?? '').trim();
 
-  // Format STUN urls
-  const stunUrls = (process.env.STUN_URLS || env.STUN_URLS || 'stun:stun.l.google.com:19302')
-    .split(',')
-    .map((u) => u.trim())
-    .filter(Boolean);
+  const stunUrls = getStunUrls();
 
-  // Only include TURN when a real non-placeholder TURN_URL and TURN_SECRET are configured
+  // Include TURN when a real non-placeholder TURN_URL + (coturn TURN_SECRET or static TURN_USERNAME/TURN_CREDENTIAL) are configured
   const rawTurn = process.env.TURN_URL !== undefined ? process.env.TURN_URL : env.TURN_URL;
   const validTurnBases = parseTurnUrls(rawTurn);
   const hasUsableSecret = Boolean(turnSecret && !PLACEHOLDER_SECRET_RE.test(turnSecret));
-  const turnConfigured = validTurnBases.length > 0 && hasUsableSecret;
+  const turnConfigured = validTurnBases.length > 0 && (usingStaticCreds || hasUsableSecret);
 
   const iceServers = [{ urls: stunUrls }];
   if (turnConfigured) {
-    const credential = crypto
-      .createHmac('sha1', turnSecret)
-      .update(username)
-      .digest('base64');
+    const credential = usingStaticCreds
+      ? staticCredential
+      : crypto.createHmac('sha1', turnSecret).update(username).digest('base64');
     iceServers.push({
       urls: expandTurnTransportUrls(validTurnBases),
       username,
@@ -80,8 +91,67 @@ export function getIceServersConfig({ userId }) {
     natTraversalMode: turnConfigured ? 'stun+turn' : 'stun-only',
     warning: turnConfigured
       ? null
-      : 'STUN-only mode: no TURN relay server is configured. Cross-network calls behind strict NAT/firewalls require TURN_URL and TURN_SECRET.',
+      : 'STUN-only mode: no TURN relay server is configured. Cross-network calls behind strict NAT/firewalls require TURN_URL and TURN_SECRET (or TURN_API_URL).',
   };
+}
+
+/**
+ * Async ICE server resolver supporting managed TURN REST APIs (e.g. Metered TURN_API_URL)
+ * in addition to coturn HMAC-SHA1 and static TURN credentials.
+ */
+export async function resolveIceServersConfig({ userId }) {
+  const turnApiUrl = (process.env.TURN_API_URL ?? env.TURN_API_URL ?? '').trim();
+  if (turnApiUrl) {
+    const now = Date.now();
+    if (
+      managedTurnCache.iceServers &&
+      managedTurnCache.url === turnApiUrl &&
+      now < managedTurnCache.expiresAt
+    ) {
+      return {
+        iceServers: managedTurnCache.iceServers,
+        ttl: 300,
+        maxParticipants:
+          parseInt(process.env.VOICE_MAX_PARTICIPANTS, 10) || env.VOICE_MAX_PARTICIPANTS || 8,
+        turnConfigured: true,
+        relayAvailable: true,
+        natTraversalMode: 'stun+turn',
+        warning: null,
+      };
+    }
+
+    try {
+      const res = await fetch(turnApiUrl, { signal: AbortSignal.timeout(4000) });
+      if (res.ok) {
+        const fetched = await res.json();
+        const servers = Array.isArray(fetched)
+          ? fetched
+          : Array.isArray(fetched?.iceServers)
+            ? fetched.iceServers
+            : null;
+        if (servers && servers.length > 0) {
+          const iceServers = [{ urls: getStunUrls() }, ...servers];
+          managedTurnCache.url = turnApiUrl;
+          managedTurnCache.iceServers = iceServers;
+          managedTurnCache.expiresAt = now + 5 * 60 * 1000;
+          return {
+            iceServers,
+            ttl: 300,
+            maxParticipants:
+              parseInt(process.env.VOICE_MAX_PARTICIPANTS, 10) || env.VOICE_MAX_PARTICIPANTS || 8,
+            turnConfigured: true,
+            relayAvailable: true,
+            natTraversalMode: 'stun+turn',
+            warning: null,
+          };
+        }
+      }
+    } catch {
+      // Fall back to configured coturn/static/STUN settings
+    }
+  }
+
+  return getIceServersConfig({ userId });
 }
 
 /**

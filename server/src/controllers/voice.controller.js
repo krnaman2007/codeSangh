@@ -3,7 +3,7 @@
 // Blueprint Section 7.11 & Page 34
 
 import {
-  getIceServersConfig,
+  resolveIceServersConfig,
   getVoiceSession,
 } from '../services/voice.service.js';
 import { sendSuccess } from '../utils/respond.js';
@@ -15,7 +15,7 @@ import asyncHandler from '../utils/asyncHandler.js';
  * Access: Viewer+ (Blueprint Section 7.11 & Page 34)
  */
 export const getIceServers = asyncHandler(async (req, res) => {
-  const data = getIceServersConfig({ userId: req.user.id });
+  const data = await resolveIceServersConfig({ userId: req.user.id });
   return sendSuccess(res, data, 200);
 });
 
