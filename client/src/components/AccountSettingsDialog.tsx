@@ -214,7 +214,7 @@ export function AccountSettingsDialog({
       onClose={onClose}
       title="Account Settings"
       description="Manage your profile identity, inline AI suggestion preferences, and account password."
-      maxWidthClass="max-w-[520px]"
+      maxWidthClass="max-w-[460px]"
     >
       <div className="space-y-4">
         <div

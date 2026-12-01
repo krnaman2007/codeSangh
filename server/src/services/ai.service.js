@@ -43,6 +43,76 @@ export function setAiClientFactory(factory) {
   activeClientFactory = factory || ((apiKey) => new GoogleGenAI({ apiKey }));
 }
 
+const DEFAULT_CHAT_MODEL = 'gemini-3.5-flash-lite';
+const DEFAULT_COMPLETION_MODEL = 'gemini-3.5-flash-lite';
+const CHAT_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.5-flash', 'gemini-3.8-flash'];
+const COMPLETION_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+
+function buildModelCandidates(primaryModel, fallbacks) {
+  const seen = new Set();
+  const list = [];
+  for (const model of [primaryModel, ...fallbacks]) {
+    const trimmed = typeof model === 'string' ? model.trim() : '';
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      list.push(trimmed);
+    }
+  }
+  return list;
+}
+
+function formatGeminiErrorMessage(err, fallbackText) {
+  const raw = err?.message || fallbackText;
+  if (!raw || typeof raw !== 'string') return fallbackText;
+  // Unwrap JSON error payloads returned by @google/genai when possible
+  try {
+    const parsed = JSON.parse(raw);
+    const inner = parsed?.error?.message || parsed?.message;
+    if (typeof inner === 'string') {
+      try {
+        const nested = JSON.parse(inner);
+        return nested?.error?.message || inner;
+      } catch {
+        return inner;
+      }
+    }
+  } catch {
+    const msgMatch = raw.match(/"message"\s*:\s*"([^"]+)"/);
+    if (msgMatch?.[1]) {
+      return msgMatch[1];
+    }
+  }
+  return raw;
+}
+
+function raceWithAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason || new Error('Aborted'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason || new Error('Aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve(promise).then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+function isNonRetryableAuthError(err) {
+  const status = err?.status || err?.statusCode;
+  if (status === 401 || status === 403) return true;
+  const msg = String(err?.message || '').toLowerCase();
+  return msg.includes('api key') || msg.includes('permission_denied') || msg.includes('unauthenticated');
+}
+
 function truncateUtf8(str, maxBytes) {
   if (!str) return '';
   const buf = Buffer.from(str, 'utf8');
@@ -193,8 +263,11 @@ export async function streamAiChat({ projectId, user, body, req = null, res }) {
   res.flushHeaders?.();
 
   const assistantMessageId = crypto.randomUUID();
-  const modelName = process.env.GEMINI_MODEL || env.GEMINI_MODEL || 'gemini-3.6-flash';
+  const primaryModel = process.env.GEMINI_MODEL || env.GEMINI_MODEL || DEFAULT_CHAT_MODEL;
+  const candidateModels = buildModelCandidates(primaryModel, CHAT_FALLBACK_MODELS);
+  let activeModelName = candidateModels[0] || DEFAULT_CHAT_MODEL;
   const timeoutMs = parseInt(process.env.AI_CHAT_TIMEOUT_MS, 10) || 30_000;
+  const startedAt = Date.now();
 
   await activeRepo.appendMessages({
     conversationId: conversation.id,
@@ -212,7 +285,7 @@ export async function streamAiChat({ projectId, user, body, req = null, res }) {
       conversationId: conversation.id,
       messageId: assistantMessageId,
       provider: 'gemini',
-      model: modelName,
+      model: activeModelName,
     })}\n\n`
   );
 
@@ -252,7 +325,7 @@ export async function streamAiChat({ projectId, user, body, req = null, res }) {
             id: assistantMessageId,
             role: 'assistant',
             content: assistantContent,
-            model: modelName,
+            model: activeModelName,
             inputTokens: finalIn,
             outputTokens: finalOut,
             ...(incomplete ? { context: { incomplete: true, reason: reason || 'interrupted' } } : {}),
@@ -265,31 +338,115 @@ export async function streamAiChat({ projectId, user, body, req = null, res }) {
 
   try {
     const ai = activeClientFactory(apiKey);
-    const responseStream = await ai.models.generateContentStream({
-      model: modelName,
-      contents: fullPrompt,
-      config: {
-        systemInstruction,
-        maxOutputTokens: 2000,
-        temperature: 0.2,
-        abortSignal: abortController.signal,
-      },
-    });
+    let lastAttemptError = null;
+    let streamCompleted = false;
 
-    for await (const chunk of responseStream) {
-      if (clientClosed || timedOut || abortController.signal.aborted) break;
-      if (chunk?.usageMetadata) {
-        if (typeof chunk.usageMetadata.promptTokenCount === 'number') {
-          inputTokens = chunk.usageMetadata.promptTokenCount;
-        }
-        if (typeof chunk.usageMetadata.candidatesTokenCount === 'number') {
-          outputTokens = chunk.usageMetadata.candidatesTokenCount;
-        }
+    for (let idx = 0; idx < candidateModels.length; idx++) {
+      const candidate = candidateModels[idx];
+      const hasMoreCandidates = idx < candidateModels.length - 1;
+      const elapsedMs = Date.now() - startedAt;
+      const remainingMs = timeoutMs - elapsedMs;
+      if (clientClosed || timedOut || remainingMs <= 0) {
+        if (!clientClosed) timedOut = true;
+        break;
       }
-      const deltaText = chunk?.text || '';
-      if (deltaText && !res.writableEnded) {
-        assistantContent += deltaText;
-        res.write(`event: delta\ndata: ${JSON.stringify({ text: deltaText })}\n\n`);
+
+      activeModelName = candidate;
+      const attemptController = new AbortController();
+      const onParentAbort = () => attemptController.abort(abortController.signal.reason);
+      abortController.signal.addEventListener('abort', onParentAbort, { once: true });
+
+      let attemptTimedOut = false;
+      const firstChunkBudgetMs = hasMoreCandidates ? Math.min(remainingMs, 8000) : remainingMs;
+      let firstChunkTimer = setTimeout(() => {
+        attemptTimedOut = true;
+        attemptController.abort(new Error(`Model ${candidate} stalled waiting for first response`));
+      }, firstChunkBudgetMs);
+
+      const clearFirstChunkTimer = () => {
+        if (firstChunkTimer) {
+          clearTimeout(firstChunkTimer);
+          firstChunkTimer = null;
+        }
+      };
+
+      try {
+        const responseStream = await raceWithAbort(
+          ai.models.generateContentStream({
+            model: candidate,
+            contents: fullPrompt,
+            config: {
+              systemInstruction,
+              maxOutputTokens: 2000,
+              temperature: 0.2,
+              abortSignal: attemptController.signal,
+            },
+          }),
+          attemptController.signal
+        );
+
+        let switchedMetaSent = idx === 0;
+        const iterator = responseStream[Symbol.asyncIterator]();
+
+        while (true) {
+          const nextStep = await raceWithAbort(iterator.next(), attemptController.signal);
+
+          clearFirstChunkTimer();
+          if (nextStep.done) break;
+          if (clientClosed || timedOut || abortController.signal.aborted) break;
+
+          const chunk = nextStep.value;
+          if (!switchedMetaSent && !res.writableEnded) {
+            switchedMetaSent = true;
+            res.write(
+              `event: meta\ndata: ${JSON.stringify({
+                conversationId: conversation.id,
+                messageId: assistantMessageId,
+                provider: 'gemini',
+                model: activeModelName,
+              })}\n\n`
+            );
+          }
+
+          if (chunk?.usageMetadata) {
+            if (typeof chunk.usageMetadata.promptTokenCount === 'number') {
+              inputTokens = chunk.usageMetadata.promptTokenCount;
+            }
+            if (typeof chunk.usageMetadata.candidatesTokenCount === 'number') {
+              outputTokens = chunk.usageMetadata.candidatesTokenCount;
+            }
+          }
+          const deltaText = chunk?.text || '';
+          if (deltaText && !res.writableEnded) {
+            assistantContent += deltaText;
+            res.write(`event: delta\ndata: ${JSON.stringify({ text: deltaText })}\n\n`);
+          }
+        }
+
+        if (clientClosed || timedOut || abortController.signal.aborted) {
+          break;
+        }
+
+        streamCompleted = true;
+        break;
+      } catch (attemptErr) {
+        clearFirstChunkTimer();
+        lastAttemptError = attemptErr;
+        if (
+          clientClosed ||
+          timedOut ||
+          assistantContent.length > 0 ||
+          isNonRetryableAuthError(attemptErr) ||
+          (!hasMoreCandidates && attemptTimedOut)
+        ) {
+          throw attemptErr;
+        }
+        if (!hasMoreCandidates) {
+          throw attemptErr;
+        }
+      } finally {
+        clearFirstChunkTimer();
+        abortController.signal.removeEventListener('abort', onParentAbort);
       }
     }
 
@@ -303,13 +460,21 @@ export async function streamAiChat({ projectId, user, body, req = null, res }) {
       return;
     }
 
+    if (!streamCompleted && lastAttemptError) {
+      throw lastAttemptError;
+    }
+
+    if (!assistantContent) {
+      throw new ApiError(503, 'AI_UNAVAILABLE', 'AI provider returned an empty response.');
+    }
+
     const usage = await persistAssistantMessage(false);
     if (!res.writableEnded) {
       res.write(
         `event: done\ndata: ${JSON.stringify({
           messageId: assistantMessageId,
           provider: 'gemini',
-          model: modelName,
+          model: activeModelName,
           usage,
         })}\n\n`
       );
@@ -326,7 +491,7 @@ export async function streamAiChat({ projectId, user, body, req = null, res }) {
     if (!res.writableEnded) {
       const messageText = timedOut
         ? `AI provider timed out after ${timeoutMs}ms`
-        : err?.message || 'Error generating AI completion';
+        : formatGeminiErrorMessage(err, 'Error generating AI completion');
       res.write(
         `event: error\ndata: ${JSON.stringify({
           code: 'AI_UNAVAILABLE',
@@ -425,40 +590,68 @@ export async function getAiCompletion({ projectId, fileId, language, prefix = ''
     );
   }
 
-  const model = process.env.GEMINI_COMPLETION_MODEL || env.GEMINI_COMPLETION_MODEL || 'gemini-3.5-flash-lite';
+  const primaryModel = process.env.GEMINI_COMPLETION_MODEL || env.GEMINI_COMPLETION_MODEL || DEFAULT_COMPLETION_MODEL;
+  const candidateModels = buildModelCandidates(primaryModel, COMPLETION_FALLBACK_MODELS);
+  let activeModel = candidateModels[0] || DEFAULT_COMPLETION_MODEL;
   const completeTimeoutMs = parseInt(process.env.AI_COMPLETE_TIMEOUT_MS, 10) || 10_000;
+  const startedAt = Date.now();
   const prompt =
     `Language: ${language}\n` +
     `Code before cursor:\n${prefix}\n` +
     `Code after cursor:\n${suffix}\n` +
     `Continue the code immediately after the cursor. Do not include markdown code blocks, do not repeat the prefix or suffix, and output only the direct code continuation:`;
 
-  const abortCtrl = new AbortController();
-  const timer = setTimeout(() => abortCtrl.abort(), completeTimeoutMs);
   try {
     const ai = activeClientFactory(apiKey);
-    const response = await Promise.race([
-      ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'You are an inline code completion engine for Monaco Editor. ' +
-            'Your task is to provide the next tokens/lines of code directly at the cursor position. ' +
-            'Never output explanations, chat text, or markdown code fences (```). Output raw code only.',
-          maxOutputTokens: 128,
-          temperature: 0,
-          abortSignal: abortCtrl.signal,
-        },
-      }),
-      new Promise((_, reject) => {
-        abortCtrl.signal.addEventListener(
-          'abort',
-          () => reject(new Error(`Gemini completion timed out after ${completeTimeoutMs}ms`)),
-          { once: true }
-        );
-      }),
-    ]);
+    let response = null;
+    let lastError = null;
+
+    for (let idx = 0; idx < candidateModels.length; idx++) {
+      const candidate = candidateModels[idx];
+      const remainingMs = completeTimeoutMs - (Date.now() - startedAt);
+      if (remainingMs <= 0) break;
+
+      activeModel = candidate;
+      const attemptTimeoutMs = idx < candidateModels.length - 1 ? Math.min(remainingMs, 5000) : remainingMs;
+      const abortCtrl = new AbortController();
+      const timer = setTimeout(() => abortCtrl.abort(), attemptTimeoutMs);
+      try {
+        response = await Promise.race([
+          ai.models.generateContent({
+            model: candidate,
+            contents: prompt,
+            config: {
+              systemInstruction:
+                'You are an inline code completion engine for Monaco Editor. ' +
+                'Your task is to provide the next tokens/lines of code directly at the cursor position. ' +
+                'Never output explanations, chat text, or markdown code fences (```). Output raw code only.',
+              maxOutputTokens: 128,
+              temperature: 0,
+              abortSignal: abortCtrl.signal,
+            },
+          }),
+          new Promise((_, reject) => {
+            abortCtrl.signal.addEventListener(
+              'abort',
+              () => reject(new Error(`Gemini completion timed out after ${attemptTimeoutMs}ms`)),
+              { once: true }
+            );
+          }),
+        ]);
+        break;
+      } catch (err) {
+        lastError = err;
+        if (isNonRetryableAuthError(err) || idx === candidateModels.length - 1) {
+          throw err;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (!response && lastError) {
+      throw lastError;
+    }
 
     let text = response?.text || '';
     text = text.replace(/^```[a-zA-Z]*\n?/, '').replace(/\n?```$/, '');
@@ -487,14 +680,12 @@ export async function getAiCompletion({ projectId, fileId, language, prefix = ''
     };
 
     completionCache.set(cacheKey, suggestion);
-    return { suggestion, provider: 'gemini', model };
+    return { suggestion, provider: 'gemini', model: activeModel };
   } catch (err) {
     throw new ApiError(
       503,
       'AI_UNAVAILABLE',
-      `Gemini API error during completion: ${err.message}`
+      `Gemini API error during completion: ${formatGeminiErrorMessage(err, err.message)}`
     );
-  } finally {
-    clearTimeout(timer);
   }
 }

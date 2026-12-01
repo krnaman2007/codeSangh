@@ -23,6 +23,7 @@ import {
   getAiCompletion,
   completionCache,
   setAiRepository,
+  setAiClientFactory,
 } from '../src/services/ai.service.js';
 import {
   getProjectSettings,
@@ -532,5 +533,56 @@ test('AI Coding Assistant Module (Endpoint #63 - Mastermind M5)', async (t) => {
     assert.equal(canChangeSettings('owner'), true);
     assert.equal(canChangeSettings('editor'), false);
     assert.equal(canChangeSettings('viewer'), false);
+  });
+
+  await t.test('streamAiChat falls back to healthy Gemini model if primary model fails before streaming', async () => {
+    const origKey = env.GEMINI_API_KEY;
+    const origModel = process.env.GEMINI_MODEL;
+    env.GEMINI_API_KEY = 'test-fallback-key';
+    process.env.GEMINI_MODEL = 'gemini-3.6-flash';
+
+    const attemptedModels = [];
+    const writtenEvents = [];
+    setAiClientFactory(() => ({
+      models: {
+        generateContentStream: async ({ model }) => {
+          attemptedModels.push(model);
+          if (model === 'gemini-3.6-flash') {
+            throw new Error('{"error":{"code":503,"message":"Model experiencing high demand"}}');
+          }
+          async function* gen() {
+            yield { text: 'Fallback worked!', usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 4 } };
+          }
+          return gen();
+        },
+      },
+    }));
+
+    try {
+      await streamAiChat({
+        projectId: testProjectId,
+        user: { id: testUserId, name: 'Om' },
+        body: { message: 'Explain this', mode: 'ask' },
+        res: {
+          writableEnded: false,
+          setHeader: () => {},
+          flushHeaders: () => {},
+          write: (chunk) => writtenEvents.push(chunk),
+          end: () => {},
+        },
+      });
+
+      assert.deepEqual(attemptedModels, ['gemini-3.6-flash', 'gemini-3.5-flash-lite']);
+      const fullSse = writtenEvents.join('');
+      assert.ok(fullSse.includes('Fallback worked!'));
+      assert.ok(fullSse.includes('"model":"gemini-3.5-flash-lite"'));
+      assert.ok(fullSse.includes('event: done'));
+    } finally {
+      setAiClientFactory(null);
+      mockAiConvsStore.clear();
+      env.GEMINI_API_KEY = origKey;
+      if (origModel === undefined) delete process.env.GEMINI_MODEL;
+      else process.env.GEMINI_MODEL = origModel;
+    }
   });
 });

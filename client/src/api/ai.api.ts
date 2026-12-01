@@ -141,6 +141,7 @@ export const aiApi = {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let terminalEventSeen = false;
 
     const processEventBlock = (block: string) => {
       const lines = block.split(/\r?\n/);
@@ -167,8 +168,10 @@ export const aiApi = {
       } else if (eventType === 'delta' && typeof parsed?.text === 'string') {
         callbacks.onDelta?.(parsed.text);
       } else if (eventType === 'done') {
+        terminalEventSeen = true;
         callbacks.onDone?.(parsed);
       } else if (eventType === 'error') {
+        terminalEventSeen = true;
         callbacks.onError?.({
           code: parsed?.code || 'AI_UNAVAILABLE',
           message: parsed?.message || 'AI generation failed.',
@@ -192,6 +195,13 @@ export const aiApi = {
       }
       if (buffer.trim()) {
         processEventBlock(buffer);
+      }
+      if (!terminalEventSeen && !callbacks.signal?.aborted) {
+        callbacks.onError?.({
+          code: 'AI_UNAVAILABLE',
+          message: 'Response stream ended unexpectedly. Please try again.',
+          partialSaved: false,
+        });
       }
     } finally {
       reader.releaseLock();

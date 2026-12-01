@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type Ref } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type Ref } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -111,7 +111,7 @@ export function AiAssistantPanel({
   const [includeErrorContext, setIncludeErrorContext] = useState(true);
   const [streaming, setStreaming] = useState(false);
   const [streamError, setStreamError] = useState<{ code: string; message: string } | null>(null);
-  const [providerModel, setProviderModel] = useState('gemini-2.5-flash');
+  const [providerModel, setProviderModel] = useState('gemini-3.5-flash-lite');
   const [togglingProjectAi, setTogglingProjectAi] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pendingApplyCode, setPendingApplyCode] = useState<string | null>(null);
@@ -124,6 +124,7 @@ export function AiAssistantPanel({
   const [messages, setMessages] = useState<AiMessage[]>([]);
 
   const abortRef = useRef<AbortController | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const lastSubmittedRef = useRef<{
     text: string;
     mode: AiChatMode;
@@ -148,6 +149,13 @@ export function AiAssistantPanel({
       abortRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages, streaming, streamError]);
 
   const handleToggleSuggestions = async () => {
     const next = !inlineSuggestionsEnabled;
@@ -225,28 +233,63 @@ export function AiAssistantPanel({
     }
   };
 
+  const buildCurrentContext = (): AiChatContext => {
+    const matchingSelection =
+      includeSelectionContext &&
+      activeSelection &&
+      activeFile &&
+      activeSelection.fileId === activeFile.id
+        ? {
+            startLine: activeSelection.startLine,
+            endLine: activeSelection.endLine,
+          }
+        : undefined;
+
+    return {
+      fileId: includeFileContext && activeFile ? activeFile.id : undefined,
+      selection: matchingSelection,
+      includeLastError: Boolean(
+        includeErrorContext && (latestExecution?.stderr || latestExecution?.compileOutput)
+      ),
+    };
+  };
+
   const runChatRequest = async (
     trimmed: string,
     requestMode: AiChatMode,
-    requestContext: AiChatContext
+    requestContext: AiChatContext,
+    options?: { replaceFailedTurn?: boolean }
   ) => {
     if (!trimmed || streaming || !aiEnabled) return;
     lastSubmittedRef.current = { text: trimmed, mode: requestMode, context: requestContext };
 
-    const userMsg: AiMessage = {
-      id: `u-${Date.now()}`,
-      role: 'user',
-      content: trimmed,
-    };
     const assistantId = `a-${Date.now() + 1}`;
-    setMessages((prev) => [...prev, userMsg, { id: assistantId, role: 'assistant', content: '' }]);
-    setPrompt('');
+    if (options?.replaceFailedTurn) {
+      setMessages((prev) => {
+        const cleaned = prev.filter((m, idx) => {
+          const isLastEmptyFailure =
+            idx === prev.length - 1 && m.role === 'assistant' && !m.content && m.incomplete;
+          return !isLastEmptyFailure;
+        });
+        return [...cleaned, { id: assistantId, role: 'assistant', content: '' }];
+      });
+    } else {
+      const userMsg: AiMessage = {
+        id: `u-${Date.now()}`,
+        role: 'user',
+        content: trimmed,
+      };
+      setMessages((prev) => [...prev, userMsg, { id: assistantId, role: 'assistant', content: '' }]);
+      setPrompt('');
+    }
+
     setStreaming(true);
     setStreamError(null);
 
     const controller = new AbortController();
     abortRef.current = controller;
 
+    let streamFailed = false;
     try {
       await aiApi.streamChat(
         projectId,
@@ -277,26 +320,31 @@ export function AiAssistantPanel({
             if (done.model) {
               setProviderModel(done.model);
             }
-            if (done.usage) {
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantId
-                    ? {
-                        ...m,
-                        model: done.model ?? providerModel,
-                        inputTokens: done.usage?.inputTokens,
-                        outputTokens: done.usage?.outputTokens,
-                      }
-                    : m
-                )
-              );
-            }
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantId
+                  ? {
+                      ...m,
+                      model: done.model ?? providerModel,
+                      ...(done.usage
+                        ? {
+                            inputTokens: done.usage.inputTokens,
+                            outputTokens: done.usage.outputTokens,
+                          }
+                        : {}),
+                    }
+                  : m
+              )
+            );
             void qc.invalidateQueries({ queryKey: queryKeys.aiConversations(projectId) });
           },
           onError: (err) => {
+            streamFailed = true;
             setStreamError({ code: err.code, message: err.message });
             setMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, incomplete: true } : m))
+              prev
+                .map((m) => (m.id === assistantId ? { ...m, incomplete: true } : m))
+                .filter((m) => !(m.id === assistantId && !m.content))
             );
             void qc.invalidateQueries({ queryKey: queryKeys.aiConversations(projectId) });
           },
@@ -305,10 +353,12 @@ export function AiAssistantPanel({
     } catch (err) {
       if (err instanceof ApiClientError && err.code === 'REQUEST_ABORTED') {
         setMessages((prev) =>
-          prev.map((m) => (m.id === assistantId ? { ...m, incomplete: true } : m))
+          prev
+            .map((m) => (m.id === assistantId ? { ...m, incomplete: true } : m))
+            .filter((m) => !(m.id === assistantId && !m.content))
         );
         void qc.invalidateQueries({ queryKey: queryKeys.aiConversations(projectId) });
-      } else {
+      } else if (!streamFailed) {
         const apiErr = err instanceof ApiClientError ? err : null;
         const code = apiErr?.code || 'AI_UNAVAILABLE';
         const message = apiErr?.userMessage || 'AI service unavailable.';
@@ -325,35 +375,35 @@ export function AiAssistantPanel({
     e.preventDefault();
     const trimmed = prompt.trim();
     if (!trimmed || streaming || !aiEnabled) return;
-
-    const matchingSelection =
-      includeSelectionContext &&
-      activeSelection &&
-      activeFile &&
-      activeSelection.fileId === activeFile.id
-        ? {
-            startLine: activeSelection.startLine,
-            endLine: activeSelection.endLine,
-          }
-        : undefined;
-
-    await runChatRequest(trimmed, mode, {
-      fileId: includeFileContext && activeFile ? activeFile.id : undefined,
-      selection: matchingSelection,
-      includeLastError: Boolean(
-        includeErrorContext && (latestExecution?.stderr || latestExecution?.compileOutput)
-      ),
-    });
+    await runChatRequest(trimmed, mode, buildCurrentContext());
   };
+
+  const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      e.currentTarget.form?.requestSubmit();
+    }
+  };
+
+  const hasSelectionChip = Boolean(
+    activeSelection && activeFile && activeSelection.fileId === activeFile.id
+  );
+  const hasErrorChip = Boolean(latestExecution?.stderr || latestExecution?.compileOutput);
+  const showContextStrip = Boolean(activeFile || hasSelectionChip || hasErrorChip);
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[var(--surface-base)]">
-      <div className="px-3 py-2 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <Sparkles className="w-3.5 h-3.5 text-[var(--accent-primary)] shrink-0" />
-          <span className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
-            AI Assistant
+      {/* Header */}
+      <div className="px-3 py-2 border-b border-[var(--border-hairline)] bg-[#08080c] flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="w-6 h-6 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-primary)]/35 flex items-center justify-center shrink-0">
+            <Sparkles className="w-3.5 h-3.5 text-[#a5b4fc]" />
           </span>
+          <div className="min-w-0">
+            <span className="block text-[12px] font-semibold text-[var(--text-primary)] truncate leading-tight">
+              AI Assistant
+            </span>
+          </div>
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
@@ -362,10 +412,10 @@ export function AiAssistantPanel({
             onClick={() => setShowHistory((p) => !p)}
             aria-label="Conversation history"
             title="Conversation history"
-            className={`p-1 rounded border cursor-pointer transition-mechanical ${
+            className={`p-1.5 rounded-md border cursor-pointer transition-mechanical ${
               showHistory
                 ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
-                : 'border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                : 'border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
             }`}
           >
             <History className="w-3.5 h-3.5" />
@@ -381,7 +431,7 @@ export function AiAssistantPanel({
             }}
             aria-label="New conversation"
             title="New conversation"
-            className="p-1 rounded border border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition-mechanical"
+            className="p-1.5 rounded-md border border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer transition-mechanical"
           >
             <Plus className="w-3.5 h-3.5" />
           </button>
@@ -392,10 +442,11 @@ export function AiAssistantPanel({
             aria-checked={inlineSuggestionsEnabled && aiEnabled}
             disabled={!aiEnabled}
             onClick={() => void handleToggleSuggestions()}
-            className={`px-2 py-0.5 rounded-full border text-[10px] font-mono cursor-pointer transition-mechanical disabled:opacity-50 ${
+            title="Toggle inline ghost code suggestions"
+            className={`px-2 py-1 rounded-md border text-[10px] font-mono cursor-pointer transition-mechanical disabled:opacity-50 ${
               inlineSuggestionsEnabled && aiEnabled
                 ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
-                : 'bg-white/[0.04] border-[var(--border-hairline)] text-[var(--text-muted)]'
+                : 'bg-white/[0.03] border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
             }`}
           >
             Ghost: {inlineSuggestionsEnabled && aiEnabled ? 'On' : 'Off'}
@@ -408,7 +459,7 @@ export function AiAssistantPanel({
               onClick={onClose}
               aria-label="Close AI Assistant"
               title="Close AI Assistant"
-              className="p-1 rounded border border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer transition-mechanical"
+              className="p-1.5 rounded-md border border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer transition-mechanical"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -416,97 +467,102 @@ export function AiAssistantPanel({
         </div>
       </div>
 
-      {/* Mode Selector + Owner Project AI Switch */}
-      <div className="px-3 py-1.5 border-b border-[var(--border-hairline)] bg-[#08080C] flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-1">
-          {CHAT_MODES.map((m) => (
+      {/* Mode Selector + Context Pills */}
+      <div className="px-3 py-2 border-b border-[var(--border-hairline)] bg-[#07070b] space-y-2 shrink-0">
+        <div className="flex items-center justify-between gap-2">
+          <div
+            role="group"
+            aria-label="AI interaction mode"
+            className="grid grid-cols-4 gap-1 p-0.5 rounded-lg bg-[#040407] border border-[var(--border-hairline)] flex-1 min-w-0"
+          >
+            {CHAT_MODES.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setMode(m.id)}
+                className={`px-1.5 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-mechanical text-center ${
+                  mode === m.id
+                    ? 'bg-[var(--accent-soft)] text-[#e0e7ff] border border-[var(--accent-primary)]/40 shadow-sm'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] border border-transparent'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          {permissions.canEditEnvironment && (
             <button
-              key={m.id}
               type="button"
-              onClick={() => setMode(m.id)}
-              className={`px-2 py-0.5 rounded text-[10px] font-mono cursor-pointer transition-mechanical ${
-                mode === m.id
-                  ? 'bg-[var(--accent-soft)] text-[#c7d2fe] border border-[var(--accent-primary)]/40'
-                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              disabled={togglingProjectAi}
+              onClick={() => void handleToggleProjectAi()}
+              className={`px-2 py-1 rounded-md border text-[10px] font-mono shrink-0 cursor-pointer transition-mechanical ${
+                aiEnabled
+                  ? 'border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                  : 'bg-[var(--state-warning-bg)] border-[var(--state-warning-border)] text-[#fde047]'
               }`}
+              title="Owner toggle: enable or disable AI for the entire project"
             >
-              {m.label}
+              {aiEnabled ? 'Disable AI' : 'Enable AI'}
             </button>
-          ))}
+          )}
         </div>
 
-        {permissions.canEditEnvironment && (
-          <button
-            type="button"
-            disabled={togglingProjectAi}
-            onClick={() => void handleToggleProjectAi()}
-            className="text-[10px] font-mono text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-            title="Owner toggle: enable or disable AI for the entire project"
-          >
-            {aiEnabled ? 'Disable AI' : 'Enable AI'}
-          </button>
+        {showContextStrip && (
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            {activeFile && (
+              <button
+                type="button"
+                aria-pressed={includeFileContext}
+                onClick={() => setIncludeFileContext((p) => !p)}
+                className={`px-2 py-0.5 rounded-full border font-mono text-[10px] cursor-pointer transition-mechanical ${
+                  includeFileContext
+                    ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
+                    : 'border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                @{activeFile.name}
+              </button>
+            )}
+            {hasSelectionChip && activeSelection && (
+              <button
+                type="button"
+                aria-pressed={includeSelectionContext}
+                onClick={() => setIncludeSelectionContext((p) => !p)}
+                className={`px-2 py-0.5 rounded-full border font-mono text-[10px] cursor-pointer transition-mechanical ${
+                  includeSelectionContext
+                    ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
+                    : 'border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                @L{activeSelection.startLine}-{activeSelection.endLine}
+              </button>
+            )}
+            {hasErrorChip && (
+              <button
+                type="button"
+                aria-pressed={includeErrorContext}
+                onClick={() => setIncludeErrorContext((p) => !p)}
+                className={`px-2 py-0.5 rounded-full border font-mono text-[10px] cursor-pointer transition-mechanical ${
+                  includeErrorContext
+                    ? 'bg-[var(--state-danger-bg)] border-[var(--state-danger-border)] text-[#fca5a5]'
+                    : 'border-[var(--border-hairline)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                @latest-error
+              </button>
+            )}
+          </div>
         )}
-      </div>
-
-      {/* Context Chips */}
-      <div className="px-3 py-2 border-b border-[var(--border-hairline)] bg-[#08080C] flex flex-wrap items-center gap-1.5 text-[11px] shrink-0">
-        {activeFile && (
-          <button
-            type="button"
-            aria-pressed={includeFileContext}
-            onClick={() => setIncludeFileContext((p) => !p)}
-            className={`px-2 py-0.5 rounded-full border font-mono cursor-pointer ${
-              includeFileContext
-                ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
-                : 'border-[var(--border-hairline)] text-[var(--text-muted)]'
-            }`}
-          >
-            @{activeFile.name}
-          </button>
-        )}
-        {activeSelection && activeFile && activeSelection.fileId === activeFile.id && (
-          <button
-            type="button"
-            aria-pressed={includeSelectionContext}
-            onClick={() => setIncludeSelectionContext((p) => !p)}
-            className={`px-2 py-0.5 rounded-full border font-mono cursor-pointer ${
-              includeSelectionContext
-                ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/40 text-[#c7d2fe]'
-                : 'border-[var(--border-hairline)] text-[var(--text-muted)]'
-            }`}
-          >
-            @L{activeSelection.startLine}-{activeSelection.endLine}
-          </button>
-        )}
-        {(latestExecution?.stderr || latestExecution?.compileOutput) && (
-          <button
-            type="button"
-            aria-pressed={includeErrorContext}
-            onClick={() => setIncludeErrorContext((p) => !p)}
-            className={`px-2 py-0.5 rounded-full border font-mono cursor-pointer ${
-              includeErrorContext
-                ? 'bg-[var(--state-danger-bg)] border-[var(--state-danger-border)] text-[#fca5a5]'
-                : 'border-[var(--border-hairline)] text-[var(--text-muted)]'
-            }`}
-          >
-            @latest-error
-          </button>
-        )}
-      </div>
-
-      {/* Provider Disclosure Bar */}
-      <div className="px-3 py-1 border-b border-[var(--border-hairline)] bg-[#060609] flex items-center justify-between gap-2 text-[10px] font-mono text-[var(--text-muted)] shrink-0">
-        <span className="truncate">Provider: Google Gemini · {providerModel}</span>
-        <span>Private history</span>
       </div>
 
       {/* Project AI Disabled Banner */}
       {!aiEnabled && (
-        <div className="m-3 rounded-lg bg-[var(--state-warning-bg)] border border-[var(--state-warning-border)] p-3 text-[11px] text-[#fde047] flex items-start gap-2">
+        <div className="m-3 rounded-xl bg-[var(--state-warning-bg)] border border-[var(--state-warning-border)] p-3 text-[11px] text-[#fde047] flex items-start gap-2.5 shrink-0">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
           <div>
             <p className="font-semibold">AI is turned off for this project</p>
-            <p className="mt-0.5 text-[var(--text-secondary)]">
+            <p className="mt-0.5 text-[var(--text-secondary)] leading-relaxed">
               The project owner disabled the AI assistant and inline code suggestions.
             </p>
           </div>
@@ -515,8 +571,8 @@ export function AiAssistantPanel({
 
       {/* Conversation History Drawer */}
       {showHistory && (
-        <div className="border-b border-[var(--border-hairline)] bg-[#07070B] max-h-48 overflow-y-auto p-2 space-y-1 shrink-0">
-          <p className="px-1.5 text-[10px] font-mono uppercase text-[var(--text-muted)]">
+        <div className="border-b border-[var(--border-hairline)] bg-[#06060a] max-h-48 overflow-y-auto p-2.5 space-y-1 shrink-0">
+          <p className="px-1.5 text-[10px] font-mono uppercase tracking-wider text-[var(--text-muted)]">
             Saved Conversations
           </p>
           {(conversationsQuery.data?.items ?? []).length === 0 ? (
@@ -527,7 +583,7 @@ export function AiAssistantPanel({
             (conversationsQuery.data?.items ?? []).map((conv) => (
               <div
                 key={conv.id}
-                className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded text-[11px] ${
+                className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-md text-[11px] ${
                   conv.id === conversationId
                     ? 'bg-[var(--accent-soft)] text-[#c7d2fe]'
                     : 'hover:bg-[var(--surface-hover)] text-[var(--text-secondary)]'
@@ -554,32 +610,68 @@ export function AiAssistantPanel({
         </div>
       )}
 
-      {/* Conversation */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-3 text-[12px]">
+      {/* Conversation Messages */}
+      <div
+        ref={scrollContainerRef}
+        className="flex-1 overflow-y-auto px-3 py-3 space-y-3 text-[12px]"
+      >
         {messages.length === 0 && aiEnabled && (
-          <div className="rounded-lg p-3 bg-[#08080C] border border-[var(--border-hairline)] text-[var(--text-secondary)]">
-            Ask a question about your active file, switch modes (`Explain`, `Fix`, `Generate`), or
-            include the latest run error. Code is sent to the server Gemini provider only when you
-            ask.
+          <div className="rounded-xl p-4 bg-gradient-to-b from-[#0d0d16] to-[#08080c] border border-white/[0.08] space-y-3">
+            <div className="flex items-start gap-2.5">
+              <span className="w-7 h-7 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-primary)]/35 flex items-center justify-center shrink-0 mt-0.5">
+                <Sparkles className="w-4 h-4 text-[#a5b4fc]" />
+              </span>
+              <div className="min-w-0">
+                <p className="text-[12px] font-semibold text-[var(--text-primary)]">
+                  DevSync AI Ready
+                </p>
+                <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                  {activeFile
+                    ? `Ask about ${activeFile.name}, explain logic, fix errors, or generate code snippets.`
+                    : 'Ask coding questions, switch modes above, or attach your latest execution error.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                activeFile ? `What does ${activeFile.name} do?` : 'Help me structure this file',
+                'Find bugs or edge cases',
+                'Improve readability & error handling',
+              ].map((suggestionText) => (
+                <button
+                  key={suggestionText}
+                  type="button"
+                  onClick={() => {
+                    void runChatRequest(suggestionText, mode, buildCurrentContext());
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-white/[0.03] hover:bg-[var(--accent-soft)] border border-[var(--border-hairline)] hover:border-[var(--accent-primary)]/40 text-[11px] text-[var(--text-secondary)] hover:text-[#e0e7ff] text-left cursor-pointer transition-mechanical"
+                >
+                  {suggestionText}
+                </button>
+              ))}
+            </div>
           </div>
         )}
 
         {messages.map((msg) => {
-          const codeInfo =
-            msg.role === 'assistant' ? extractFirstCodeBlockInfo(msg.content) : null;
+          const isUser = msg.role === 'user';
+          const isWaitingPlaceholder = !isUser && !msg.content && streaming;
+          const codeInfo = !isUser ? extractFirstCodeBlockInfo(msg.content) : null;
           const codeBlock = codeInfo?.code ?? null;
+
           return (
             <div
               key={msg.id}
-              className={`rounded-lg p-3 ${
-                msg.role === 'user'
-                  ? 'bg-[var(--accent-soft)] border border-[var(--accent-primary)]/30 ml-4'
-                  : 'bg-[#08080C] border border-[var(--border-hairline)]'
+              className={`rounded-2xl px-3.5 py-2.5 ${
+                isUser
+                  ? 'ml-6 rounded-br-sm bg-[var(--accent-primary)]/16 border border-[var(--accent-primary)]/30'
+                  : 'rounded-bl-sm bg-[#0b0b12] border border-white/[0.08]'
               }`}
             >
-              <div className="flex items-center justify-between mb-1 gap-2">
-                <StatusChip tone={msg.role === 'user' ? 'accent' : 'neutral'}>
-                  {msg.role === 'user' ? 'You' : 'DevSync AI'}
+              <div className="flex items-center justify-between mb-1.5 gap-2">
+                <StatusChip tone={isUser ? 'accent' : 'neutral'}>
+                  {isUser ? 'You' : 'DevSync AI'}
                 </StatusChip>
                 <div className="flex items-center gap-1.5 text-[10px] font-mono text-[var(--text-muted)]">
                   {typeof msg.inputTokens === 'number' && typeof msg.outputTokens === 'number' && (
@@ -592,12 +684,28 @@ export function AiAssistantPanel({
                   )}
                 </div>
               </div>
-              <div
-                className="prose prose-invert max-w-none text-[12px] leading-relaxed text-[var(--text-primary)] [&_pre]:mt-2 [&_pre]:p-2.5 [&_pre]:rounded [&_pre]:bg-[var(--surface-base)] [&_pre]:border [&_pre]:border-[var(--border-hairline)] [&_pre]:overflow-x-auto [&_code]:font-mono [&_code]:text-[11px]"
-                dangerouslySetInnerHTML={{
-                  __html: renderSanitizedAiMarkdown(msg.content || '…'),
-                }}
-              />
+
+              {isWaitingPlaceholder ? (
+                <div
+                  aria-live="polite"
+                  className="flex items-center gap-2 py-1 text-[11px] text-[var(--text-secondary)]"
+                >
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-primary)] animate-pulse" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-primary)]/70 animate-pulse" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-primary)]/40 animate-pulse" />
+                  </span>
+                  <span>Thinking…</span>
+                </div>
+              ) : (
+                <div
+                  className="prose prose-invert max-w-none text-[12px] leading-relaxed text-[var(--text-primary)] [&_p]:my-1.5 [&_ul]:my-1.5 [&_ol]:my-1.5 [&_pre]:mt-2 [&_pre]:mb-1 [&_pre]:p-2.5 [&_pre]:rounded-lg [&_pre]:bg-[#050508] [&_pre]:border [&_pre]:border-white/[0.08] [&_pre]:overflow-x-auto [&_code]:font-mono [&_code]:text-[11px] [&_code]:text-[#c7d2fe]"
+                  dangerouslySetInnerHTML={{
+                    __html: renderSanitizedAiMarkdown(msg.content || 'No response received.'),
+                  }}
+                />
+              )}
+
               {codeBlock && !streaming && (
                 <div className="mt-2.5 pt-2 border-t border-[var(--border-hairline)] flex flex-wrap items-center gap-1.5">
                   <GlassButton
@@ -698,11 +806,11 @@ export function AiAssistantPanel({
         {streamError && (
           <div
             role="alert"
-            className="rounded-lg bg-[var(--state-danger-bg)] border border-[var(--state-danger-border)] p-3 text-[11px] text-[#fca5a5] space-y-2"
+            className="rounded-xl bg-[var(--state-danger-bg)] border border-[var(--state-danger-border)] p-3 text-[11px] text-[#fca5a5] space-y-2"
           >
             <div>
               <p className="font-semibold font-mono">{streamError.code}</p>
-              <p className="mt-0.5 text-[var(--text-primary)]">{streamError.message}</p>
+              <p className="mt-0.5 text-[var(--text-primary)] leading-relaxed">{streamError.message}</p>
             </div>
             {lastSubmittedRef.current && aiEnabled && (
               <GlassButton
@@ -711,7 +819,9 @@ export function AiAssistantPanel({
                 onClick={() => {
                   const last = lastSubmittedRef.current;
                   if (last) {
-                    void runChatRequest(last.text, last.mode, last.context);
+                    void runChatRequest(last.text, last.mode, last.context, {
+                      replaceFailedTurn: true,
+                    });
                   }
                 }}
               >
@@ -723,40 +833,58 @@ export function AiAssistantPanel({
         )}
       </div>
 
-      {/* Prompt Input */}
+      {/* Composer + Provider Footer */}
       <form
         onSubmit={handleSubmit}
-        className="p-2.5 border-t border-[var(--border-hairline)] bg-[#08080C] flex items-center gap-2 shrink-0"
+        className="p-2.5 border-t border-[var(--border-hairline)] bg-[#08080c] space-y-1.5 shrink-0"
       >
-        <input
-          type="text"
-          value={prompt}
-          disabled={!aiEnabled}
-          onChange={(e) => setPrompt(e.target.value)}
-          placeholder={aiEnabled ? `Ask (${mode}) about code or errors…` : 'AI disabled'}
-          aria-label="Ask AI coding assistant"
-          className="flex-1 rounded-md bg-[var(--surface-base)] border border-[var(--border-hairline)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:border-[var(--accent-primary)] disabled:opacity-50"
-        />
-        {streaming ? (
-          <GlassButton
-            type="button"
-            size="sm"
-            variant="danger"
-            aria-label="Stop AI response"
-            onClick={() => abortRef.current?.abort()}
-          >
-            <Square className="w-3.5 h-3.5" />
-          </GlassButton>
-        ) : (
-          <GlassButton
-            type="submit"
-            size="sm"
-            variant="primary"
-            disabled={!aiEnabled || !prompt.trim()}
-          >
-            <Send className="w-3.5 h-3.5" />
-          </GlassButton>
-        )}
+        <div className="rounded-xl bg-[#050508] border border-white/[0.1] focus-within:border-[var(--accent-primary)]/70 transition-mechanical p-2 flex items-end gap-2">
+          <textarea
+            rows={2}
+            value={prompt}
+            disabled={!aiEnabled}
+            onChange={(e) => setPrompt(e.target.value)}
+            onKeyDown={handleComposerKeyDown}
+            placeholder={
+              aiEnabled
+                ? `Ask AI (${mode}) about ${activeFile ? activeFile.name : 'your code'}…`
+                : 'AI disabled for this project'
+            }
+            aria-label="Ask AI coding assistant"
+            className="flex-1 resize-none bg-transparent text-[12px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none disabled:opacity-50"
+          />
+          {streaming ? (
+            <GlassButton
+              type="button"
+              size="sm"
+              variant="danger"
+              aria-label="Stop AI response"
+              onClick={() => abortRef.current?.abort()}
+              className="shrink-0"
+            >
+              <Square className="w-3.5 h-3.5" />
+            </GlassButton>
+          ) : (
+            <GlassButton
+              type="submit"
+              size="sm"
+              variant="primary"
+              aria-label="Send message"
+              disabled={!aiEnabled || !prompt.trim()}
+              className="shrink-0"
+            >
+              <Send className="w-3.5 h-3.5" />
+            </GlassButton>
+          )}
+        </div>
+
+        <div
+          title={`Provider: Google Gemini · ${providerModel}`}
+          className="px-0.5 flex items-center justify-between gap-2 text-[10px] font-mono text-[var(--text-muted)]"
+        >
+          <span className="truncate">Provider: Google Gemini · {providerModel}</span>
+          <span className="shrink-0">Private history</span>
+        </div>
       </form>
 
       {/* Apply Diff Confirmation Dialog with real Monaco Diff */}
