@@ -296,6 +296,7 @@ describe('Auth & Health System Tests', () => {
       const { isOriginAllowed } = await import('../src/config/env.js');
 
       assert.strictEqual(isOriginAllowed('http://localhost:3000'), true);
+      assert.strictEqual(isOriginAllowed('http://192.168.1.25:3000'), true);
       assert.strictEqual(isOriginAllowed('https://evil.example.com'), false);
 
       const allowedRes = await request(app)
