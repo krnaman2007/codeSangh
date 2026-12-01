@@ -82,10 +82,19 @@ export function getAllowedOrigins() {
   return new Set(list);
 }
 
+const DEV_LAN_ORIGIN_RE =
+  /^https?:\/\/(?:localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|[a-z0-9-]+\.local)(?::(3000|5173|4173))?$/i;
+
 export function isOriginAllowed(origin) {
   if (!origin) return true;
   const normalized = String(origin).trim().replace(/\/+$/, '');
-  return getAllowedOrigins().has(normalized);
+  if (getAllowedOrigins().has(normalized)) {
+    return true;
+  }
+  if ((process.env.NODE_ENV || env.NODE_ENV) !== 'production' && DEV_LAN_ORIGIN_RE.test(normalized)) {
+    return true;
+  }
+  return false;
 }
 
 export default env;

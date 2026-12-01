@@ -19,3 +19,6 @@ Thumbs.db
 dist/
 build/
 coverage/
+
+# Runtime server storage (project workspaces, git repos, env logs, AI cache)
+server/storage/
