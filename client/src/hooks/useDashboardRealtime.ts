@@ -30,18 +30,30 @@ export function useDashboardRealtime(enabled = true) {
     if (typeof window === 'undefined' || !window.navigator?.onLine) return;
 
     let authRetries = 0;
+    let hasConnectedOnce = false;
     const socket = createWorkspaceSocket();
 
-    socket.on('connect_error', async (err) => {
-      if (isSocketAuthError(err) && authRetries < 2) {
-        authRetries += 1;
-        const refreshed = await refreshSocketAuth(socket);
-        if (refreshed) {
-          socket.connect();
-          return;
-        }
+    socket.on('connect', () => {
+      authRetries = 0;
+      if (hasConnectedOnce) {
+        void qc.invalidateQueries({ queryKey: ['projects'] });
       }
-      socket.disconnect();
+      hasConnectedOnce = true;
+    });
+
+    socket.on('connect_error', async (err) => {
+      if (isSocketAuthError(err)) {
+        if (authRetries < 2) {
+          authRetries += 1;
+          const refreshed = await refreshSocketAuth(socket);
+          if (refreshed) {
+            socket.connect();
+            return;
+          }
+        }
+        socket.disconnect();
+      }
+      // For transient network / Wi-Fi / hotspot interruptions, let Socket.IO keep retrying
     });
 
     socket.on(SOCKET_EVENTS.ACCESS_CHANGED, (payload: AccessChangedPayload) => {

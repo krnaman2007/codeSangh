@@ -48,10 +48,11 @@ export function createWorkspaceSocket(): Socket {
     withCredentials: true,
     autoConnect: false,
     reconnection: true,
-    reconnectionAttempts: 5,
-    reconnectionDelay: 1200,
-    reconnectionDelayMax: 8000,
-    timeout: 6000,
+    reconnectionAttempts: Infinity,
+    reconnectionDelay: 1000,
+    reconnectionDelayMax: 10000,
+    randomizationFactor: 0.5,
+    timeout: 10000,
     transports: ['polling', 'websocket'],
     auth: (cb) => {
       cb({ token: getAccessToken() });
