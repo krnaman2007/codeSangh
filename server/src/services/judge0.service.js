@@ -6,19 +6,19 @@ const MAX_OUTPUT_BYTES = 100 * 1024; // 100 KB per stream (Blueprint Section 5.6
 
 function getJudge0Settings() {
   const rawApiUrl =
-    process.env.ONLINECOMPILER_API_URL ||
-    process.env.JUDGE0_API_URL ||
-    env.ONLINECOMPILER_API_URL ||
-    env.JUDGE0_API_URL ||
-    'https://api.onlinecompiler.io/api/judge0';
-  const apiUrl = rawApiUrl.trim().replace(/\/+$/, '');
+    process.env.ONLINECOMPILER_API_URL !== undefined
+      ? process.env.ONLINECOMPILER_API_URL
+      : process.env.JUDGE0_API_URL !== undefined
+        ? process.env.JUDGE0_API_URL
+        : env.ONLINECOMPILER_API_URL || env.JUDGE0_API_URL || 'https://api.onlinecompiler.io/api/judge0';
+  const apiUrl = String(rawApiUrl).trim().replace(/\/+$/, '');
 
   const rawApiKey =
-    process.env.ONLINECOMPILER_API_KEY ||
-    process.env.JUDGE0_API_KEY ||
-    env.ONLINECOMPILER_API_KEY ||
-    env.JUDGE0_API_KEY ||
-    '';
+    process.env.ONLINECOMPILER_API_KEY !== undefined
+      ? process.env.ONLINECOMPILER_API_KEY
+      : process.env.JUDGE0_API_KEY !== undefined
+        ? process.env.JUDGE0_API_KEY
+        : env.ONLINECOMPILER_API_KEY || env.JUDGE0_API_KEY || '';
   const apiKey = String(rawApiKey).trim();
 
   const apiHost = (process.env.JUDGE0_API_HOST !== undefined ? process.env.JUDGE0_API_HOST : env.JUDGE0_API_HOST || '').trim();
@@ -29,13 +29,16 @@ function getJudge0Settings() {
   const pollTimeoutMs =
     parseInt(process.env.ONLINECOMPILER_POLL_TIMEOUT_MS || process.env.JUDGE0_POLL_TIMEOUT_MS, 10) || 15_000;
 
-  const isRapidApi = apiUrl.toLowerCase().includes('rapidapi');
+  const lowerUrl = apiUrl.toLowerCase();
+  const isRapidApi = lowerUrl.includes('rapidapi');
+  const isOnlineCompiler = lowerUrl.includes('onlinecompiler.io');
 
   return {
     apiUrl,
     apiKey,
     apiHost,
     isRapidApi,
+    isOnlineCompiler,
     requestTimeoutMs,
     pollIntervalMs,
     pollTimeoutMs,
@@ -46,9 +49,9 @@ function getJudge0Settings() {
  * Returns true when code execution credentials/endpoint are configured cleanly.
  */
 export function isJudge0Configured() {
-  const { apiUrl, apiKey, isRapidApi } = getJudge0Settings();
+  const { apiUrl, apiKey, isRapidApi, isOnlineCompiler } = getJudge0Settings();
   if (!apiUrl) return false;
-  if (isRapidApi && !apiKey) return false;
+  if ((isRapidApi || isOnlineCompiler) && !apiKey) return false;
   return true;
 }
 

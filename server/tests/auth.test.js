@@ -288,4 +288,26 @@ describe('Auth & Health System Tests', () => {
       assert.deepStrictEqual(response.body, { ok: true, query: { search: 'hello' } });
     });
   });
+
+  describe('Strict CORS Policy (Blueprint 13.2)', () => {
+    it('should allow configured CLIENT_ORIGIN and omit ACAO header for untrusted origins', async () => {
+      const request = (await import('supertest')).default;
+      const { default: app } = await import('../src/app.js');
+      const { isOriginAllowed } = await import('../src/config/env.js');
+
+      assert.strictEqual(isOriginAllowed('http://localhost:3000'), true);
+      assert.strictEqual(isOriginAllowed('https://evil.example.com'), false);
+
+      const allowedRes = await request(app)
+        .get('/api/v1/health')
+        .set('Origin', 'http://localhost:3000');
+      assert.strictEqual(allowedRes.status, 200);
+      assert.strictEqual(allowedRes.headers['access-control-allow-origin'], 'http://localhost:3000');
+
+      const blockedRes = await request(app)
+        .get('/api/v1/health')
+        .set('Origin', 'https://evil.example.com');
+      assert.strictEqual(blockedRes.headers['access-control-allow-origin'], undefined);
+    });
+  });
 });

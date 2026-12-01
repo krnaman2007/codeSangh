@@ -150,6 +150,29 @@ test('Git Version Control Module (Endpoints 38-42 - Mastermind M2)', async (t) =
       },
     });
     assert.equal(invalidUrl.success, false);
+
+    // Non-HTTPS remotes & embedded credentials must be rejected (Blueprint 13.1)
+    assert.equal(
+      setRemoteSchema.safeParse({
+        params: { projectId: validProjectId },
+        body: { url: 'http://github.com/developer/devsync-repo.git' },
+      }).success,
+      false
+    );
+    assert.equal(
+      setRemoteSchema.safeParse({
+        params: { projectId: validProjectId },
+        body: { url: 'git@github.com:developer/devsync-repo.git' },
+      }).success,
+      false
+    );
+    assert.equal(
+      setRemoteSchema.safeParse({
+        params: { projectId: validProjectId },
+        body: { url: 'https://user:pass@github.com/developer/devsync-repo.git' },
+      }).success,
+      false
+    );
   });
 
   await t.test('Endpoint #41: cloneGitSchema (Owner)', async () => {
