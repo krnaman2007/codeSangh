@@ -346,3 +346,229 @@ test('MonacoCodeEditor mounts reliably after initial null activeFile and display
   assert.ok(screen.getByText('Aarav'));
   assert.ok(screen.getByText('Maya'));
 });
+
+test('Rapid file switching drops stale file:join ack, reconnect restores awareness, and access revocation cleans up cursors', async (t) => {
+  const originalFetch = globalThis.fetch;
+  let delayedMainAck: ((res: any) => void) | null = null;
+  let failNextAwareness = false;
+
+  class RaceSocket extends FakeCollabSocket {
+    secondDoc: Y.Doc;
+    constructor() {
+      super('int main() {}\n');
+      this.secondDoc = new Y.Doc();
+      this.secondDoc.getText('monaco').insert(0, 'export const util = true;\n');
+    }
+    override emit(event: string, payload?: any, ack?: (res: any) => void) {
+      this.emitted.push({ event, payload });
+      if (event === 'project:join' && ack) {
+        queueMicrotask(() => {
+          ack({
+            ok: true,
+            role: 'owner',
+            participants: [
+              { userId: 'u1', name: 'Om Upadhyay', email: 'om@devsync.io', role: 'owner', activeFileId: payload?.activeFileId ?? null },
+              { userId: 'u2', name: 'Aarav Mehta', email: 'aarav@devsync.io', role: 'editor', activeFileId: 'f-main' },
+            ],
+          });
+        });
+      } else if (event === 'file:join' && ack) {
+        const fid = payload?.fileId;
+        if (fid === 'f-main' && delayedMainAck === null && !failNextAwareness) {
+          // Hold the first f-main ack so user can switch rapidly to f-utils
+          delayedMainAck = () => {
+            this.trigger('yjs:sync', {
+              fileId: 'f-main',
+              update: Array.from(Y.encodeStateAsUpdate(this.serverDoc)),
+            });
+            ack({ ok: true, role: 'owner', stateVector: Array.from(Y.encodeStateVector(this.serverDoc)) });
+          };
+          return this;
+        }
+        const doc = fid === 'f-utils' ? this.secondDoc : this.serverDoc;
+        queueMicrotask(() => {
+          this.trigger('yjs:sync', {
+            fileId: fid,
+            update: Array.from(Y.encodeStateAsUpdate(doc)),
+          });
+          this.trigger('awareness:update', {
+            fileId: fid,
+            update: Array.from(
+              encodeAwarenessUpdate(this.remoteAwareness, [this.remoteAwareness.doc.clientID])
+            ),
+          });
+          ack({ ok: true, role: 'owner', stateVector: Array.from(Y.encodeStateVector(doc)) });
+        });
+      }
+      return this;
+    }
+  }
+
+  const raceSock = new RaceSocket();
+  setSocketFactoryForTests(() => raceSock as unknown as ReturnType<typeof import('../realtime/socketClient').createWorkspaceSocket>);
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith('/auth/refresh')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            accessToken: 'tok-race',
+            user: { id: 'u1', email: 'om@devsync.io', name: 'Om Upadhyay', preferences: { aiSuggestions: false } },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/languages')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            languages: [
+              { key: 'cpp', label: 'C++', ext: '.cpp', monaco: 'cpp', mode: 'run' },
+              { key: 'javascript', label: 'JavaScript', ext: '.js', monaco: 'javascript', mode: 'run' },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/projects/p1')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            project: { id: 'p1', name: 'Collab Race', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() },
+            owner: { id: 'u1', name: 'Om Upadhyay', email: 'om@devsync.io' },
+            myRole: 'owner',
+            settings: { aiEnabled: true },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/projects/p1/tree')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            nodes: [
+              { id: 'f-main', parentId: null, type: 'file', name: 'bfs.cpp', language: 'cpp' },
+              { id: 'f-utils', parentId: null, type: 'file', name: 'utils.js', language: 'javascript' },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/files/f-main')) {
+      return new Response(
+        JSON.stringify({ success: true, data: { file: { id: 'f-main', name: 'bfs.cpp', language: 'cpp', content: 'int main() {}\n' } } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/files/f-utils')) {
+      return new Response(
+        JSON.stringify({ success: true, data: { file: { id: 'f-utils', name: 'utils.js', language: 'javascript', content: 'export const util = true;\n' } } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/executions') || url.endsWith('/git') || url.endsWith('/git/status') || url.endsWith('/voice') || url.endsWith('/debug/sessions/active') || url.includes('/projects')) {
+      return new Response(
+        JSON.stringify({ success: true, data: { items: [], total: 0, initialized: false, fileStatuses: {}, active: false, participants: [], session: null, owned: [], shared: [] } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ success: false }), { status: 404 });
+  }) as typeof fetch;
+
+  t.after(() => {
+    setSocketFactoryForTests(null);
+    raceSock.remoteAwareness.destroy();
+    raceSock.remoteAwareness.doc.destroy();
+    raceSock.serverDoc.destroy();
+    raceSock.secondDoc.destroy();
+    cleanup();
+    for (const qc of activeClients) qc.clear();
+    activeClients.length = 0;
+    globalThis.fetch = originalFetch;
+  });
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  activeClients.push(qc);
+
+  render(
+    <QueryClientProvider client={qc}>
+      <AuthProvider>
+        <UiProvider>
+          <MemoryRouter initialEntries={['/project/p1?file=f-main']}>
+            <Routes>
+              <Route path="/project/:projectId" element={<WorkspacePage />} />
+            </Routes>
+          </MemoryRouter>
+        </UiProvider>
+      </AuthProvider>
+    </QueryClientProvider>
+  );
+
+  // Wait for f-main join attempt to start (ack is intentionally held)
+  await waitFor(() => {
+    assert.ok(raceSock.emitted.some((e) => e.event === 'file:join' && e.payload?.fileId === 'f-main'));
+  });
+  const finishStaleMainAck = delayedMainAck as ((res: any) => void) | null;
+  assert.ok(finishStaleMainAck);
+
+  // Rapidly click utils.js before f-main ack returns
+  const utilsItem = await screen.findByText('utils.js');
+  fireEvent.click(utilsItem);
+
+  await waitFor(() => {
+    assert.ok(raceSock.emitted.some((e) => e.event === 'file:join' && e.payload?.fileId === 'f-utils'));
+  });
+  await screen.findByRole('tab', { name: /utils\.js/i });
+
+  // Now resolve the stale f-main ack -> must NOT emit sync-step1 or awareness for f-main, and MUST defensively leave f-main
+  const beforeLen = raceSock.emitted.length;
+  finishStaleMainAck({ ok: true });
+  await new Promise((r) => setTimeout(r, 20));
+  const postLateAckEvents = raceSock.emitted.slice(beforeLen);
+  assert.equal(postLateAckEvents.some((e) => e.event === 'yjs:sync-step1' && e.payload?.fileId === 'f-main'), false);
+  assert.equal(postLateAckEvents.some((e) => e.event === 'awareness:update' && e.payload?.fileId === 'f-main'), false);
+  assert.equal(postLateAckEvents.some((e) => e.event === 'file:leave' && e.payload?.fileId === 'f-main'), true);
+
+  // Cursor style tag for active file (f-utils) includes remote collaborator's name & stable color
+  const cursorStyle = await waitFor(() => {
+    const el = document.head.querySelector('style[data-devsync-cursors="f-utils"]');
+    assert.ok(el && el.textContent?.includes('Aarav Mehta'));
+    return el;
+  });
+  assert.match(cursorStyle.textContent || '', /yRemoteSelectionHead-/);
+
+  // Simulate disconnect -> reconnect: reconnect rejoins project + active file f-utils, sends sync-step1 & restores awareness
+  failNextAwareness = true;
+  raceSock.connected = false;
+  raceSock.trigger('disconnect', 'transport close');
+  await waitFor(() => {
+    assert.ok(screen.getByText(/Reconnecting/i));
+  });
+
+  const beforeReconnectLen = raceSock.emitted.length;
+  raceSock.connected = true;
+  raceSock.trigger('connect');
+  await waitFor(() => {
+    const reconnectEvents = raceSock.emitted.slice(beforeReconnectLen);
+    assert.ok(reconnectEvents.some((e) => e.event === 'project:join'));
+    assert.ok(reconnectEvents.some((e) => e.event === 'file:join' && e.payload?.fileId === 'f-utils'));
+    assert.ok(reconnectEvents.some((e) => e.event === 'yjs:sync-step1' && e.payload?.fileId === 'f-utils'));
+    assert.ok(reconnectEvents.some((e) => e.event === 'awareness:update' && e.payload?.fileId === 'f-utils'));
+  });
+
+  // Simulate access revocation -> Yjs docs & cursor styles torn down cleanly
+  raceSock.trigger('access:changed', { projectId: 'p1', role: null });
+  await waitFor(() => {
+    assert.equal(document.head.querySelector('style[data-devsync-cursors="f-utils"]'), null);
+    assert.equal(raceSock.connected, false);
+  });
+});

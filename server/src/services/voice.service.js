@@ -11,6 +11,30 @@ import env from '../config/env.js';
  */
 export const voiceRooms = new Map();
 
+const PLACEHOLDER_TURN_HOST_RE = /(?:^|[:/@.])(?:turn\.)?example\.(?:com|org|net)(?:[:/?]|$)/i;
+const PLACEHOLDER_SECRET_RE = /^(?:devsync-coturn-super-secret-key-change-me|change-me|<.*>)$/i;
+
+function parseTurnUrls(rawTurn) {
+  return String(rawTurn || '')
+    .split(',')
+    .map((u) => u.trim())
+    .filter((u) => /^turns?:/i.test(u) && !PLACEHOLDER_TURN_HOST_RE.test(u));
+}
+
+function expandTurnTransportUrls(baseUrls) {
+  const expanded = [];
+  for (const base of baseUrls) {
+    if (/[?&]transport=/i.test(base)) {
+      expanded.push(base);
+    } else {
+      const sep = base.includes('?') ? '&' : '?';
+      expanded.push(`${base}${sep}transport=udp`);
+      expanded.push(`${base}${sep}transport=tcp`);
+    }
+  }
+  return expanded;
+}
+
 /**
  * Generates STUN/TURN ICE server configuration with coturn REST credentials
  * (Endpoint #61 - Mastermind M4)
@@ -20,13 +44,7 @@ export function getIceServersConfig({ userId }) {
   const ttl = parseInt(process.env.TURN_CREDENTIAL_TTL_SEC, 10) || env.TURN_CREDENTIAL_TTL_SEC || 3600;
   const expiryUnix = Math.floor(Date.now() / 1000) + ttl;
   const username = `${expiryUnix}:${userId}`;
-  const turnSecret = process.env.TURN_SECRET || env.TURN_SECRET;
-
-  // Generate HMAC-SHA1 credential according to coturn REST API scheme
-  const credential = crypto
-    .createHmac('sha1', turnSecret)
-    .update(username)
-    .digest('base64');
+  const turnSecret = (process.env.TURN_SECRET ?? env.TURN_SECRET ?? '').trim();
 
   // Format STUN urls
   const stunUrls = (process.env.STUN_URLS || env.STUN_URLS || 'stun:stun.l.google.com:19302')
@@ -34,28 +52,35 @@ export function getIceServersConfig({ userId }) {
     .map((u) => u.trim())
     .filter(Boolean);
 
-  // Format TURN urls with udp & tcp transports
-  const turnBase = process.env.TURN_URL || env.TURN_URL || 'turn:turn.example.com:3478';
-  const turnUrls = [
-    `${turnBase}${turnBase.includes('?') ? '&' : '?'}transport=udp`,
-    `${turnBase}${turnBase.includes('?') ? '&' : '?'}transport=tcp`,
-  ];
-  const turnConfigured = Boolean(
-    turnBase && !turnBase.includes('turn.example.com') && turnSecret
-  );
+  // Only include TURN when a real non-placeholder TURN_URL and TURN_SECRET are configured
+  const rawTurn = process.env.TURN_URL !== undefined ? process.env.TURN_URL : env.TURN_URL;
+  const validTurnBases = parseTurnUrls(rawTurn);
+  const hasUsableSecret = Boolean(turnSecret && !PLACEHOLDER_SECRET_RE.test(turnSecret));
+  const turnConfigured = validTurnBases.length > 0 && hasUsableSecret;
+
+  const iceServers = [{ urls: stunUrls }];
+  if (turnConfigured) {
+    const credential = crypto
+      .createHmac('sha1', turnSecret)
+      .update(username)
+      .digest('base64');
+    iceServers.push({
+      urls: expandTurnTransportUrls(validTurnBases),
+      username,
+      credential,
+    });
+  }
 
   return {
-    iceServers: [
-      { urls: stunUrls },
-      {
-        urls: turnUrls,
-        username,
-        credential,
-      },
-    ],
+    iceServers,
     ttl,
     maxParticipants: parseInt(process.env.VOICE_MAX_PARTICIPANTS, 10) || env.VOICE_MAX_PARTICIPANTS || 8,
     turnConfigured,
+    relayAvailable: turnConfigured,
+    natTraversalMode: turnConfigured ? 'stun+turn' : 'stun-only',
+    warning: turnConfigured
+      ? null
+      : 'STUN-only mode: no TURN relay server is configured. Cross-network calls behind strict NAT/firewalls require TURN_URL and TURN_SECRET.',
   };
 }
 

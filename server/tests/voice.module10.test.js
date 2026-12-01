@@ -126,12 +126,25 @@ test('Module 10: Scoped Voice Signaling, Offer/Answer/ICE, Mute/Speaking, Capaci
   const editorSock = await connectSocket(editor.accessToken, projectId);
   const outsiderSock = await connectSocket(outsider.accessToken, otherProjectId);
 
-  // 1. ICE config REST check
+  // 1. ICE config REST check (STUN-only vs configured TURN)
+  delete process.env.TURN_URL;
+  delete process.env.TURN_SECRET;
+  const stunOnlyRes = await request(httpServer)
+    .get(`/api/v1/projects/${projectId}/voice/ice-servers`)
+    .set('Authorization', `Bearer ${editor.accessToken}`);
+  assert.equal(stunOnlyRes.status, 200);
+  assert.equal(stunOnlyRes.body.data.turnConfigured, false);
+  assert.equal(stunOnlyRes.body.data.natTraversalMode, 'stun-only');
+  assert.equal(stunOnlyRes.body.data.iceServers.length, 1);
+
+  process.env.TURN_URL = 'turn:turn.devsync.test:3478';
+  process.env.TURN_SECRET = 'mod10-turn-secret-key';
   const iceRes = await request(httpServer)
     .get(`/api/v1/projects/${projectId}/voice/ice-servers`)
     .set('Authorization', `Bearer ${editor.accessToken}`);
   assert.equal(iceRes.status, 200);
   assert.equal(iceRes.body.data.maxParticipants, 8);
+  assert.equal(iceRes.body.data.turnConfigured, true);
   assert.equal(iceRes.body.data.iceServers.length, 2);
 
   // 2. Outsider cannot join target project voice

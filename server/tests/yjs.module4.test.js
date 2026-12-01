@@ -560,4 +560,104 @@ test('Module 4: Server-Owned Yjs Lifecycle, Offline Sync, Restart Recovery, Evic
     assert.equal(yjsManager.docs.has(tempFileId), false);
     owner.disconnect();
   });
+
+  await t.test('6. Awareness ownership prevents spoofing/hijacking, allows viewer cursor, and resolves rapid file:join/file:leave races', async () => {
+    const secondFileRes = await request(app)
+      .post(`/api/v1/projects/${projectId}/files`)
+      .set('Authorization', `Bearer ${ownerToken}`)
+      .send({ name: 'other.js', language: 'javascript', content: 'export const n = 1;' })
+      .expect(201);
+    const secondFileId = secondFileRes.body.data.node.id;
+
+    const owner = connectClient(ownerToken);
+    const editor = connectClient(editorToken);
+    const viewer = connectClient(viewerToken);
+    await Promise.all([
+      onceEvent(owner, 'connect'),
+      onceEvent(editor, 'connect'),
+      onceEvent(viewer, 'connect'),
+    ]);
+    await Promise.all([
+      emitWithAck(owner, 'project:join', { projectId }),
+      emitWithAck(editor, 'project:join', { projectId }),
+      emitWithAck(viewer, 'project:join', { projectId }),
+    ]);
+
+    await emitWithAck(owner, 'file:join', { projectId, fileId });
+    await emitWithAck(editor, 'file:join', { projectId, fileId });
+    await emitWithAck(viewer, 'file:join', { projectId, fileId });
+
+    // Owner establishes awareness ownership of ownerDoc.clientID
+    const ownerAw = makeAwareness(ownerDoc);
+    ownerAw.setLocalStateField('user', { id: ownerUser.id, name: ownerUser.name, color: '#818CF8' });
+    const ownerAwAck = await emitWithAck(owner, 'awareness:update', {
+      projectId,
+      fileId,
+      update: Array.from(encodeAwarenessUpdate(ownerAw, [ownerDoc.clientID])),
+    });
+    assert.equal(ownerAwAck.ok, true);
+
+    // Editor tries to hijack/overwrite Owner's clientID -> rejected with FORBIDDEN
+    const spoofHijackAck = await emitWithAck(editor, 'awareness:update', {
+      projectId,
+      fileId,
+      update: Array.from(encodeAwarenessUpdate(ownerAw, [ownerDoc.clientID])),
+    });
+    assert.equal(spoofHijackAck.ok, false);
+    assert.equal(spoofHijackAck.code, 'FORBIDDEN');
+
+    // Editor tries to impersonate Owner via its own clientID with Owner's user.id -> rejected with FORBIDDEN
+    const impDoc = makeYDoc();
+    const impAw = makeAwareness(impDoc);
+    impAw.setLocalStateField('user', { id: ownerUser.id, name: 'Spoofed Owner', color: '#818CF8' });
+    const spoofUserAck = await emitWithAck(editor, 'awareness:update', {
+      projectId,
+      fileId,
+      update: Array.from(encodeAwarenessUpdate(impAw, [impDoc.clientID])),
+    });
+    assert.equal(spoofUserAck.ok, false);
+    assert.equal(spoofUserAck.code, 'FORBIDDEN');
+
+    // Viewer CAN broadcast its own cursor awareness (while Yjs mutations remain blocked)
+    const vDoc = makeYDoc();
+    const vAw = makeAwareness(vDoc);
+    vAw.setLocalStateField('user', { id: viewerUser.id, name: 'Fake Alias', color: '#2DD4BF' });
+    const ownerGetsViewerAw = onceEvent(owner, 'awareness:update', (p) => p.fileId === fileId);
+    const viewerAwAck = await emitWithAck(viewer, 'awareness:update', {
+      projectId,
+      fileId,
+      update: Array.from(encodeAwarenessUpdate(vAw, [vDoc.clientID])),
+    });
+    assert.equal(viewerAwAck.ok, true);
+    const relayedViewerAw = await ownerGetsViewerAw;
+    const ownerCheckAw = makeAwareness(makeYDoc());
+    applyAwarenessUpdate(ownerCheckAw, new Uint8Array(relayedViewerAw.update), 'remote');
+    // Server canonicalizes awareness user.name to authenticated user's real name
+    assert.equal(ownerCheckAw.getStates().get(vDoc.clientID)?.user?.id, viewerUser.id);
+    assert.equal(ownerCheckAw.getStates().get(vDoc.clientID)?.user?.name, viewerUser.name);
+
+    // Rapid join(secondFileId) immediately followed by leave(secondFileId) & join(fileId) before await settles
+    const [raceJoinAck, raceLeaveAck, backToFirstAck] = await Promise.all([
+      emitWithAck(editor, 'file:join', { projectId, fileId: secondFileId }),
+      emitWithAck(editor, 'file:leave', { projectId, fileId: secondFileId }),
+      emitWithAck(editor, 'file:join', { projectId, fileId }),
+    ]);
+    assert.equal(raceJoinAck.ok, false);
+    assert.equal(raceJoinAck.code, 'JOIN_CANCELLED');
+    assert.equal(raceLeaveAck.ok, true);
+    assert.equal(backToFirstAck.ok, true);
+
+    // Sending awareness for secondFileId is rejected because editor is not in secondFileId
+    const staleAwAck = await emitWithAck(editor, 'awareness:update', {
+      projectId,
+      fileId: secondFileId,
+      update: Array.from(encodeAwarenessUpdate(impAw, [impDoc.clientID])),
+    });
+    assert.equal(staleAwAck.ok, false);
+    assert.equal(staleAwAck.code, 'FORBIDDEN');
+
+    owner.disconnect();
+    editor.disconnect();
+    viewer.disconnect();
+  });
 });

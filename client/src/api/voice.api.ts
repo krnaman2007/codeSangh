@@ -10,6 +10,10 @@ export interface IceServersResponse {
   iceServers: IceServerEntry[];
   ttl: number;
   maxParticipants: number;
+  turnConfigured?: boolean;
+  relayAvailable?: boolean;
+  natTraversalMode?: 'stun-only' | 'stun+turn';
+  warning?: string | null;
 }
 
 export interface ApiVoiceSessionResponse {

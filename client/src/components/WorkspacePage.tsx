@@ -872,22 +872,25 @@ export function WorkspacePage() {
 
   const activeFileSynced = Boolean(activeFileId && realtime.syncedFileIds.has(activeFileId));
   const onlineUserIds = onlineParticipants.map((participant) => participant.userId);
-  const fileUserIds = onlineParticipants
-    .filter((participant) => participant.activeFileId === activeFileId)
-    .map((participant) => participant.userId);
-  const collaboratorsInFile = onlineParticipants
-    .filter((participant) => participant.userId !== user?.id && participant.activeFileId === activeFileId)
-    .map((participant) => ({
-      userId: participant.userId,
-      name: participant.name,
-      color: getCollaboratorColor(participant.userId, fileUserIds),
-    }));
+  const fileUserIds = activeFileId
+    ? onlineParticipants
+        .filter((participant) => participant.activeFileId === activeFileId)
+        .map((participant) => participant.userId)
+    : [];
+  const collaboratorsInFile = activeFileId
+    ? onlineParticipants
+        .filter((participant) => participant.userId !== user?.id && participant.activeFileId === activeFileId)
+        .map((participant) => ({
+          userId: participant.userId,
+          name: participant.name,
+          color: getCollaboratorColor(participant.userId, fileUserIds),
+        }))
+    : [];
 
   const handleModelAttached = useCallback(
     ({ editor, model, fileId }: MonacoModelBindingContext) => {
       const hasDoc = Boolean(realtime.yjsManager.getDocIfLoaded(fileId));
-      const readyForLiveAttach =
-        activeFileSynced || (realtime.connectionState !== 'connected' && hasDoc);
+      const readyForLiveAttach = activeFileSynced || hasDoc;
       if (!readyForLiveAttach || !user) {
         return;
       }
@@ -919,7 +922,6 @@ export function WorkspacePage() {
     [
       activeFileSynced,
       projectId,
-      realtime.connectionState,
       realtime.yjsManager,
       realtime.recordOfflineEdit,
       realtime.socketRef,
@@ -2297,7 +2299,7 @@ export function WorkspacePage() {
                 : null
             }
             yjsManagedFileIds={yjsManagedFileIds}
-            liveConnected={realtime.connectionState === 'connected'}
+            liveConnected={realtime.connectionState === 'connected' && (!activeFileId || activeFileSynced)}
             collaboratorsInFile={collaboratorsInFile}
             lastRemoteEditor={realtime.lastRemoteEdit?.fileId === activeFileId ? realtime.lastRemoteEdit.userName : null}
             inlineSuggestionsEnabled={inlineSuggestionsEnabled}

@@ -1,5 +1,10 @@
 import * as Y from 'yjs';
-import { Awareness, encodeAwarenessUpdate, applyAwarenessUpdate } from 'y-protocols/awareness';
+import {
+  Awareness,
+  encodeAwarenessUpdate,
+  applyAwarenessUpdate,
+  removeAwarenessStates,
+} from 'y-protocols/awareness';
 import type { MonacoBinding } from 'y-monaco';
 import type * as monaco from 'monaco-editor';
 
@@ -26,30 +31,35 @@ type LocalUpdateCallback = (fileId: string, update: Uint8Array) => void;
 type AwarenessChangeCallback = (fileId: string, update: Uint8Array) => void;
 type ContentChangeListener = (fileId: string, content: string, origin: YjsChangeOrigin) => void;
 
+const CURSOR_COLORS = ['#818CF8', '#2DD4BF', '#FBBF24', '#F472B6', '#38BDF8', '#A3E635', '#FB923C', '#E879F9'];
+
 export function pickCollaboratorColor(userId: string): string {
-  const palette = ['#818CF8', '#2DD4BF', '#FBBF24', '#F472B6', '#38BDF8', '#C4B5FD'];
   let hash = 0;
   for (let i = 0; i < userId.length; i++) {
     hash = (hash * 31 + userId.charCodeAt(i)) | 0;
   }
-  return palette[Math.abs(hash) % palette.length];
+  return CURSOR_COLORS[Math.abs(hash) % CURSOR_COLORS.length];
 }
 
-const CURSOR_COLORS = ['#818CF8', '#2DD4BF', '#FBBF24', '#F472B6', '#38BDF8', '#A3E635', '#FB923C', '#E879F9'];
-
-export function getCollaboratorColor(userId: string, allUserIds: string[]): string {
-  const index = Array.from(new Set(allUserIds)).sort().indexOf(userId);
-  return CURSOR_COLORS[(index < 0 ? 0 : index) % CURSOR_COLORS.length];
+export function getCollaboratorColor(userId: string, _allUserIds?: string[]): string {
+  return pickCollaboratorColor(userId);
 }
 
 export function renderRemoteCursorStyles(awareness: Awareness, localClientId: number): string {
   const states = Array.from(awareness.getStates().entries());
-  const userIds = states.map(([, state]) => String(state.user?.id || '')).filter(Boolean);
+  const localUserId = awareness.getLocalState()?.user?.id
+    ? String(awareness.getLocalState()?.user?.id)
+    : null;
   return states
     .filter(([clientId, state]) => clientId !== localClientId && state.user?.id)
     .map(([clientId, state]) => {
-      const color = getCollaboratorColor(String(state.user.id), userIds);
-      const label = JSON.stringify(String(state.user.name || 'Collaborator').slice(0, 32))
+      const color = pickCollaboratorColor(String(state.user.id));
+      const baseName = String(state.user.name || 'Collaborator').slice(0, 32);
+      const displayName =
+        localUserId && String(state.user.id) === localUserId
+          ? `${baseName} (other tab)`
+          : baseName;
+      const label = JSON.stringify(displayName)
         .replace(/\u2028|\u2029/g, ' ');
       return `.yRemoteSelection-${clientId}{background-color:${color}40!important}` +
         `.yRemoteSelectionHead-${clientId}{border-left:3px solid ${color}!important;border-top:2px solid ${color}!important;border-bottom:2px solid ${color}!important}` +
@@ -268,6 +278,35 @@ export class YjsWorkspaceManager {
     );
   }
 
+  clearRemoteAwareness(fileId: string): void {
+    this.pendingRemoteAwareness.delete(fileId);
+    const entry = this.entries.get(fileId);
+    if (!entry) return;
+    const remoteClientIds = Array.from(entry.awareness.getStates().keys()).filter(
+      (cid) => cid !== entry.doc.clientID
+    );
+    if (remoteClientIds.length > 0) {
+      removeAwarenessStates(entry.awareness, remoteClientIds, 'remote');
+    }
+  }
+
+  clearAllRemoteAwareness(): void {
+    this.pendingRemoteAwareness.clear();
+    for (const fileId of this.entries.keys()) {
+      this.clearRemoteAwareness(fileId);
+    }
+  }
+
+  clearPendingForFile(fileId: string): void {
+    this.pendingRemoteUpdates.delete(fileId);
+    this.pendingRemoteAwareness.delete(fileId);
+  }
+
+  clearAllPending(): void {
+    this.pendingRemoteUpdates.clear();
+    this.pendingRemoteAwareness.clear();
+  }
+
   attachMonaco(
     fileId: string,
     editor: monaco.editor.IStandaloneCodeEditor,
@@ -283,6 +322,7 @@ export class YjsWorkspaceManager {
 
     let cancelled = false;
     let activeBinding: MonacoBinding | null = null;
+    const extraDisposables: monaco.IDisposable[] = [];
     const cursorStyles = document.createElement('style');
     cursorStyles.dataset.devsyncCursors = fileId;
     document.head.appendChild(cursorStyles);
@@ -294,20 +334,52 @@ export class YjsWorkspaceManager {
 
     void import('y-monaco').then(({ MonacoBinding: RuntimeMonacoBinding }) => {
       if (cancelled || this.entries.get(fileId) !== entry || model.isDisposed()) return;
-      activeBinding = new RuntimeMonacoBinding(
-        entry.yText,
-        model,
-        new Set([editor]),
-        entry.awareness
-      );
+      const mutableEditor = editor as unknown as {
+        onDidChangeCursorSelection?: typeof editor.onDidChangeCursorSelection;
+      };
+      const origOnSel = mutableEditor.onDidChangeCursorSelection?.bind(editor);
+      if (origOnSel) {
+        mutableEditor.onDidChangeCursorSelection = ((listener) => {
+          const d = origOnSel(listener);
+          extraDisposables.push(d);
+          return d;
+        }) as typeof editor.onDidChangeCursorSelection;
+      }
+      try {
+        activeBinding = new RuntimeMonacoBinding(
+          entry.yText,
+          model,
+          new Set([editor]),
+          entry.awareness
+        );
+      } finally {
+        if (origOnSel) {
+          mutableEditor.onDidChangeCursorSelection = origOnSel;
+        }
+      }
       entry.binding = activeBinding;
-      const position = editor.getPosition();
-      if (position) {
-        const offset = model.getOffsetAt(position);
+      const sel = editor.getSelection();
+      if (sel) {
+        let anchor = model.getOffsetAt(sel.getStartPosition?.() ?? { lineNumber: sel.startLineNumber, column: sel.startColumn });
+        let head = model.getOffsetAt(sel.getEndPosition?.() ?? { lineNumber: sel.endLineNumber, column: sel.endColumn });
+        if (typeof sel.getDirection === 'function' && sel.getDirection() === 1 /* RTL */) {
+          const tmp = anchor;
+          anchor = head;
+          head = tmp;
+        }
         entry.awareness.setLocalStateField('selection', {
-          anchor: Y.createRelativePositionFromTypeIndex(entry.yText, offset),
-          head: Y.createRelativePositionFromTypeIndex(entry.yText, offset),
+          anchor: Y.createRelativePositionFromTypeIndex(entry.yText, anchor),
+          head: Y.createRelativePositionFromTypeIndex(entry.yText, head),
         });
+      } else {
+        const position = editor.getPosition();
+        if (position) {
+          const offset = model.getOffsetAt(position);
+          entry.awareness.setLocalStateField('selection', {
+            anchor: Y.createRelativePositionFromTypeIndex(entry.yText, offset),
+            head: Y.createRelativePositionFromTypeIndex(entry.yText, offset),
+          });
+        }
       }
       refreshCursorStyles();
       (
@@ -318,6 +390,10 @@ export class YjsWorkspaceManager {
 
     return () => {
       cancelled = true;
+      for (const d of extraDisposables) {
+        d?.dispose();
+      }
+      extraDisposables.length = 0;
       entry.awareness.off('change', refreshCursorStyles);
       cursorStyles.remove();
       if (entry.awareness) {

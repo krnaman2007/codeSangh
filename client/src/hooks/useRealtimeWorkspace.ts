@@ -84,6 +84,7 @@ export function useRealtimeWorkspace({
   const dedupRef = useRef<MutationEventDeduplicator>(new MutationEventDeduplicator());
   const projectJoinedRef = useRef(false);
   const joinedFileOnSocketRef = useRef<string | null>(null);
+  const fileJoinAttemptSeqRef = useRef(0);
   const activeFileRef = useRef<string | null>(activeFileId);
   activeFileRef.current = activeFileId;
   const canEditRef = useRef<boolean>(canEditCode);
@@ -121,15 +122,37 @@ export function useRealtimeWorkspace({
 
   const joinFileOnSocket = useCallback(
     (socket: Socket, fid: string) => {
+      if (!socket.connected || !projectJoinedRef.current) return;
       if (joinedFileOnSocketRef.current === fid) return;
+      const attemptSeq = ++fileJoinAttemptSeqRef.current;
       joinedFileOnSocketRef.current = fid;
       socket.emit(SOCKET_EVENTS.FILE_JOIN, { projectId, fileId: fid }, (ack?: SocketAck) => {
+        const isStaleAttempt =
+          socket !== socketRef.current ||
+          !socket.connected ||
+          !projectJoinedRef.current ||
+          fileJoinAttemptSeqRef.current !== attemptSeq ||
+          activeFileRef.current !== fid;
+
+        if (isStaleAttempt) {
+          if (
+            ack?.ok &&
+            socket === socketRef.current &&
+            socket.connected &&
+            activeFileRef.current !== fid
+          ) {
+            socket.emit(SOCKET_EVENTS.FILE_LEAVE, { projectId, fileId: fid });
+          }
+          return;
+        }
+
         if (!ack?.ok) {
           if (joinedFileOnSocketRef.current === fid) {
             joinedFileOnSocketRef.current = null;
           }
           return;
         }
+
         const existingEntry = yjsManagerRef.current?.getDocIfLoaded(fid);
         if (existingEntry) {
           const sv = Y.encodeStateVector(existingEntry.doc);
@@ -141,6 +164,27 @@ export function useRealtimeWorkspace({
           yjsManagerRef.current?.broadcastLocalAwareness(fid);
         }
       });
+    },
+    [projectId]
+  );
+
+  const leaveFileOnSocket = useCallback(
+    (socket: Socket, fid: string) => {
+      fileJoinAttemptSeqRef.current += 1;
+      if (joinedFileOnSocketRef.current === fid) {
+        joinedFileOnSocketRef.current = null;
+      }
+      setSyncedFileIds((prev) => {
+        if (!prev.has(fid)) return prev;
+        const next = new Set(prev);
+        next.delete(fid);
+        return next;
+      });
+      yjsManagerRef.current?.clearRemoteAwareness(fid);
+      yjsManagerRef.current?.clearPendingForFile(fid);
+      if (socket.connected) {
+        socket.emit(SOCKET_EVENTS.FILE_LEAVE, { projectId, fileId: fid });
+      }
     },
     [projectId]
   );
@@ -159,9 +203,28 @@ export function useRealtimeWorkspace({
         socketRef.current.connect();
       }
     };
+    const handlePageHide = () => {
+      if (socket.connected) {
+        const currentFileId = joinedFileOnSocketRef.current || activeFileRef.current;
+        if (currentFileId) {
+          socket.emit(SOCKET_EVENTS.FILE_LEAVE, { projectId, fileId: currentFileId });
+        }
+        socket.emit(SOCKET_EVENTS.PROJECT_LEAVE, { projectId });
+        socket.disconnect();
+      }
+    };
+    const handlePageShow = (ev: PageTransitionEvent) => {
+      if (ev.persisted && !socket.connected && navigator.onLine !== false) {
+        setConnectionState('reconnecting');
+        socket.connect();
+      }
+    };
 
     window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
 
     const socket = createWorkspaceSocket();
     socketRef.current = socket;
@@ -170,6 +233,7 @@ export function useRealtimeWorkspace({
 
     socket.on('connect', () => {
       authRetries = 0;
+      fileJoinAttemptSeqRef.current += 1;
       projectJoinedRef.current = false;
       joinedFileOnSocketRef.current = null;
       setConnectionState('connected');
@@ -178,6 +242,7 @@ export function useRealtimeWorkspace({
         SOCKET_EVENTS.PROJECT_JOIN,
         { projectId },
         (ack?: SocketAck<{ participants?: PresenceParticipant[]; role?: Role }>) => {
+          if (socket !== socketRef.current || !socket.connected) return;
           if (!ack?.ok) {
             if (ack?.code === 'NOT_FOUND') {
               callbacksRef.current.onAccessRevoked?.();
@@ -197,9 +262,12 @@ export function useRealtimeWorkspace({
     });
 
     socket.on('disconnect', () => {
+      fileJoinAttemptSeqRef.current += 1;
       projectJoinedRef.current = false;
       joinedFileOnSocketRef.current = null;
       setSyncedFileIds(new Set());
+      yjsManagerRef.current?.clearAllRemoteAwareness();
+      yjsManagerRef.current?.clearAllPending();
       setConnectionState(navigator.onLine !== false ? 'reconnecting' : 'offline');
       setParticipants([]);
     });
@@ -238,6 +306,12 @@ export function useRealtimeWorkspace({
     socket.on(SOCKET_EVENTS.ACCESS_CHANGED, (payload: AccessChangedPayload) => {
       if (payload?.projectId !== projectId) return;
       if (payload.role === null) {
+        fileJoinAttemptSeqRef.current += 1;
+        projectJoinedRef.current = false;
+        joinedFileOnSocketRef.current = null;
+        setSyncedFileIds(new Set());
+        setParticipants([]);
+        yjsManagerRef.current?.destroyAll();
         callbacksRef.current.onAccessRevoked?.();
         socket.disconnect();
         return;
@@ -352,18 +426,27 @@ export function useRealtimeWorkspace({
     };
 
     socket.on(SOCKET_EVENTS.YJS_SYNC, (payload) => {
+      if (!payload?.fileId || payload.fileId !== activeFileRef.current) return;
       applyYjsBytes(payload, 'sync');
-      if (payload?.fileId) setSyncedFileIds((prev) => new Set(prev).add(payload.fileId));
+      setSyncedFileIds((prev) => new Set(prev).add(payload.fileId));
     });
-    socket.on(SOCKET_EVENTS.YJS_SYNC_STEP2, (payload) => applyYjsBytes(payload, 'remote'));
+    socket.on(SOCKET_EVENTS.YJS_SYNC_STEP2, (payload) => {
+      if (!payload?.fileId || payload.fileId !== activeFileRef.current) return;
+      applyYjsBytes(payload, 'remote');
+    });
     socket.on(SOCKET_EVENTS.YJS_UPDATE, (payload: {
       fileId: string;
       update: ArrayBuffer | number[];
       userId?: string;
       userName?: string;
     }) => {
+      if (!payload?.fileId) return;
+      const isCurrentOrLoaded =
+        payload.fileId === activeFileRef.current ||
+        Boolean(yjsManagerRef.current?.getDocIfLoaded(payload.fileId));
+      if (!isCurrentOrLoaded) return;
       applyYjsBytes(payload, 'remote');
-      if (payload?.userId && payload.userId !== user.id) {
+      if (payload?.userId && payload.userId !== user.id && payload.fileId === activeFileRef.current) {
         setLastRemoteEdit({
           fileId: payload.fileId,
           userId: payload.userId,
@@ -375,7 +458,9 @@ export function useRealtimeWorkspace({
     socket.on(
       SOCKET_EVENTS.YJS_SYNC_STEP1,
       (payload: { fileId: string; stateVector?: ArrayBuffer | number[] }) => {
-        if (!payload?.fileId || !canEditRef.current) return;
+        if (!payload?.fileId || payload.fileId !== activeFileRef.current || !canEditRef.current) {
+          return;
+        }
         const entry = yjsManagerRef.current?.getDocIfLoaded(payload.fileId);
         if (!entry) return;
         const sv = payload.stateVector
@@ -402,7 +487,7 @@ export function useRealtimeWorkspace({
     socket.on(
       SOCKET_EVENTS.AWARENESS_UPDATE,
       (payload: { fileId: string; update: ArrayBuffer | number[] }) => {
-        if (!payload?.fileId || !payload?.update) return;
+        if (!payload?.fileId || !payload?.update || payload.fileId !== activeFileRef.current) return;
         const bytes =
           payload.update instanceof ArrayBuffer
             ? new Uint8Array(payload.update)
@@ -412,7 +497,11 @@ export function useRealtimeWorkspace({
     );
 
     socket.on(SOCKET_EVENTS.FILE_AWARENESS_REQUEST, (payload: { fileId?: string }) => {
-      if (payload?.fileId && payload.fileId === activeFileRef.current) {
+      if (
+        payload?.fileId &&
+        payload.fileId === activeFileRef.current &&
+        joinedFileOnSocketRef.current === payload.fileId
+      ) {
         yjsManagerRef.current?.broadcastLocalAwareness(payload.fileId);
       }
     });
@@ -425,6 +514,10 @@ export function useRealtimeWorkspace({
     return () => {
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('online', handleOnline);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
+      fileJoinAttemptSeqRef.current += 1;
       projectJoinedRef.current = false;
       joinedFileOnSocketRef.current = null;
       if (socket.connected) {
@@ -453,20 +546,9 @@ export function useRealtimeWorkspace({
 
     joinFileOnSocket(socket, activeFileId);
     return () => {
-      if (joinedFileOnSocketRef.current === activeFileId) {
-        joinedFileOnSocketRef.current = null;
-      }
-      setSyncedFileIds((prev) => {
-        if (!prev.has(activeFileId)) return prev;
-        const next = new Set(prev);
-        next.delete(activeFileId);
-        return next;
-      });
-      if (socket.connected) {
-        socket.emit(SOCKET_EVENTS.FILE_LEAVE, { projectId, fileId: activeFileId });
-      }
+      leaveFileOnSocket(socket, activeFileId);
     };
-  }, [projectId, activeFileId, connectionState, joinFileOnSocket]);
+  }, [projectId, activeFileId, connectionState, joinFileOnSocket, leaveFileOnSocket]);
 
   const markLocalTreeMutation = useCallback((type: TreeSocketEvent['type'], nodeId: string) => {
     dedupRef.current.markLocal(`${type}:${nodeId}`);

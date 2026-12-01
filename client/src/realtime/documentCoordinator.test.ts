@@ -170,7 +170,22 @@ test('two editors converge while a viewer sees both named, distinct live cursors
   assert.match(css, /#818CF8/);
   assert.match(css, /#2DD4BF/);
 
+  // Another session of the same userId is clearly labeled as "(other tab)"
+  const viewerTab2 = new YjsWorkspaceManager();
+  const viewerTab2Updates: Uint8Array[] = [];
+  const viewerTab2Doc = viewerTab2.getOrCreateDoc(
+    'shared',
+    { id: 'user-c', name: 'Viewer' },
+    undefined,
+    (_fileId, update) => viewerTab2Updates.push(update)
+  );
+  viewerTab2.broadcastLocalAwareness('shared');
+  viewer.applyRemoteAwareness('shared', viewerTab2Updates.at(-1)!);
+  const sameUserCss = renderRemoteCursorStyles(viewerDoc.awareness, viewerDoc.doc.clientID);
+  assert.match(sameUserCss, /Viewer \(other tab\)/);
+
   a.destroyAll();
   b.destroyAll();
   viewer.destroyAll();
+  viewerTab2.destroyAll();
 });

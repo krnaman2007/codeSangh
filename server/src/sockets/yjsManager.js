@@ -44,6 +44,178 @@ export function createAwarenessRemovalUpdate(clientIds) {
   return encoding.toUint8Array(encoder);
 }
 
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
+const MAX_AWARENESS_ENTRIES = 32;
+const MAX_AWARENESS_STATE_BYTES = 16 * 1024;
+const MAX_CLIENTS_PER_SOCKET_PER_FILE = 8;
+
+export function validateAndSanitizeAwarenessUpdate(
+  updateBytes,
+  { fileId, socketId, user, ownersMap }
+) {
+  const bytes = updateBytes instanceof Uint8Array ? updateBytes : new Uint8Array(updateBytes);
+  let len = 0;
+  const entries = [];
+  try {
+    const decoder = decoding.createDecoder(bytes);
+    len = decoding.readVarUint(decoder);
+    if (!Number.isInteger(len) || len < 1 || len > MAX_AWARENESS_ENTRIES) {
+      return {
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        message: 'Awareness update must contain between 1 and 32 entries',
+      };
+    }
+    for (let i = 0; i < len; i++) {
+      const clientId = decoding.readVarUint(decoder);
+      const clock = decoding.readVarUint(decoder);
+      const stateStr = decoding.readVarString(decoder);
+      entries.push({ clientId, clock, stateStr });
+    }
+  } catch {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      message: 'Malformed awareness update payload',
+    };
+  }
+
+  let fileOwners = ownersMap?.get(fileId);
+  if (!fileOwners && ownersMap) {
+    fileOwners = new Map();
+    ownersMap.set(fileId, fileOwners);
+  }
+
+  let existingOwnedForSocket = 0;
+  if (fileOwners) {
+    for (const owner of fileOwners.values()) {
+      if (owner.socketId === socketId) existingOwnedForSocket += 1;
+    }
+  }
+  const newlyClaimedIds = new Set();
+  const encoder = encoding.createEncoder();
+  encoding.writeVarUint(encoder, entries.length);
+
+  const addedClientIds = [];
+  const removedClientIds = [];
+
+  for (const { clientId, clock, stateStr } of entries) {
+    if (Buffer.byteLength(stateStr, 'utf8') > MAX_AWARENESS_STATE_BYTES) {
+      return {
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        message: 'Awareness state payload exceeds size limit',
+      };
+    }
+
+    const existingOwner = fileOwners?.get(clientId);
+    if (existingOwner && existingOwner.socketId !== socketId) {
+      return {
+        ok: false,
+        code: 'FORBIDDEN',
+        message: 'Cannot claim or modify another collaborator cursor ID',
+      };
+    }
+
+    let parsedState = null;
+    try {
+      parsedState = JSON.parse(stateStr);
+    } catch {
+      return {
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        message: 'Awareness state must be valid JSON',
+      };
+    }
+
+    if (parsedState === null) {
+      encoding.writeVarUint(encoder, clientId);
+      encoding.writeVarUint(encoder, clock);
+      encoding.writeVarString(encoder, 'null');
+      removedClientIds.push(clientId);
+      continue;
+    }
+
+    if (typeof parsedState !== 'object' || Array.isArray(parsedState)) {
+      return {
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        message: 'Awareness state must be a JSON object or null',
+      };
+    }
+
+    if (parsedState.user !== undefined) {
+      if (
+        typeof parsedState.user !== 'object' ||
+        parsedState.user === null ||
+        Array.isArray(parsedState.user)
+      ) {
+        return {
+          ok: false,
+          code: 'VALIDATION_ERROR',
+          message: 'Awareness user metadata must be an object',
+        };
+      }
+      if (
+        parsedState.user.id !== undefined &&
+        String(parsedState.user.id) !== String(user.id)
+      ) {
+        return {
+          ok: false,
+          code: 'FORBIDDEN',
+          message: 'Cannot impersonate another user in awareness state',
+        };
+      }
+    }
+
+    if (!existingOwner && !newlyClaimedIds.has(clientId)) {
+      if (existingOwnedForSocket + newlyClaimedIds.size >= MAX_CLIENTS_PER_SOCKET_PER_FILE) {
+        return {
+          ok: false,
+          code: 'FORBIDDEN',
+          message: 'Too many awareness client IDs claimed on this socket',
+        };
+      }
+      newlyClaimedIds.add(clientId);
+    }
+
+    const safeColor =
+      typeof parsedState.user?.color === 'string' && HEX_COLOR_RE.test(parsedState.user.color)
+        ? parsedState.user.color
+        : user.avatarColor || '#818CF8';
+
+    const sanitizedState = {
+      ...parsedState,
+      user: {
+        id: user.id,
+        name: user.name,
+        color: safeColor,
+      },
+    };
+
+    encoding.writeVarUint(encoder, clientId);
+    encoding.writeVarUint(encoder, clock);
+    encoding.writeVarString(encoder, JSON.stringify(sanitizedState));
+    addedClientIds.push(clientId);
+  }
+
+  if (fileOwners) {
+    for (const cid of addedClientIds) {
+      fileOwners.set(cid, { socketId, userId: user.id });
+    }
+    for (const cid of removedClientIds) {
+      fileOwners.delete(cid);
+    }
+  }
+
+  return {
+    ok: true,
+    sanitizedUpdate: encoding.toUint8Array(encoder),
+    clientIds: addedClientIds,
+    removedClientIds,
+  };
+}
+
 class ServerYjsManager {
   constructor() {
     /**

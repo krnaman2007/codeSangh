@@ -34,8 +34,10 @@ ENV_CONTAINER_PIDS=256
 ENV_IDLE_MINUTES=10
 
 # WebRTC STUN / coturn REST API
+# Leave TURN_URL & TURN_SECRET unset ONLY if you accept STUN-only (local/open-NAT) operation.
+# Replace with your real coturn hostname/IP before production deployment (do not use turn.example.com).
 STUN_URLS=stun:stun.l.google.com:19302
-TURN_URL=turn:turn.example.com:3478
+TURN_URL=turn:turn.yourdomain.com:3478
 TURN_SECRET=<shared-coturn-static-auth-secret>
 TURN_CREDENTIAL_TTL_SEC=3600
 VOICE_MAX_PARTICIPANTS=8
@@ -76,20 +78,32 @@ curl -s http://127.0.0.1:5000/api/v1/health
 ---
 
 ## 5. coturn TURN Server Configuration (`/etc/turnserver.conf`)
-Enable `use-auth-secret` matching `TURN_SECRET` so DevSync issues time-limited (`1h`) HMAC-SHA1 ephemeral TURN credentials via `GET /api/v1/projects/:projectId/voice/ice-servers`:
+DevSync checks `TURN_URL` and `TURN_SECRET` on the server:
+- If `TURN_URL` or `TURN_SECRET` is missing, empty, or uses a placeholder (`turn.example.com` or the sample secret), `GET /api/v1/projects/:projectId/voice/ice-servers` omits the placeholder TURN entry, returns `turnConfigured: false` (`natTraversalMode: "stun-only"`), and surfaces a **STUN-only (No TURN)** diagnostic in the Voice popover.
+- Cross-network calls behind symmetric NATs or strict corporate firewalls **require** a reachable `coturn` relay (`TURN_URL` + `TURN_SECRET` or comma-separated `turn:` / `turns:` URLs).
+
+Enable `use-auth-secret` matching `TURN_SECRET` so DevSync issues time-limited (`1h`) HMAC-SHA1 ephemeral TURN credentials:
 ```conf
 listening-port=3478
 tls-listening-port=5349
 fingerprint
 use-auth-secret
 static-auth-secret=<same-as-TURN_SECRET>
-realm=turn.example.com
+realm=turn.yourdomain.com
 total-quota=200
 bps-capacity=0
 no-multicast-peers
 no-cli
 ```
 Open firewall ports `3478/udp`, `3478/tcp`, `5349/tcp`, and UDP relay port range `49152-65535/udp`.
+
+### Manual Cross-Network Browser Verification Checklist (Live Cursors & Voice)
+1. **Different networks**: Open the workspace in Browser A (desktop Wi-Fi) and Browser B (mobile hotspot / cellular or separate network) as two project collaborators (`Owner` + `Editor`).
+2. **Live cursor & selection**: Both users open the same file -> type concurrently, select multi-line text, rapidly switch between two files, disconnect/reconnect Wi-Fi on one browser, and revoke/re-grant access -> verify named colored cursors, selection highlights, zero ghost cursors after file switch/disconnect/revocation, and automatic cursor restoration after reconnect.
+3. **Cross-network voice**: Both users click **Voice**:
+   - Confirm microphone permission prompt & Voice diagnostics popover shows `Microphone: Live`, `NAT relay: TURN ready` (or `STUN-only (No TURN)` when unconfigured), `Remote audio: Playing`, and status `Live`.
+   - If autoplay blocks audio in either browser, verify the **Enable audio** button appears and resumes remote speech on click.
+   - Verify bidirectional speech, **Mute**/**Unmute** synchronization, and clean departure on **Leave** or role revocation.
 
 ---
 

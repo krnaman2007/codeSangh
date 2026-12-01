@@ -1,12 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, PhoneOff, Volume2 } from 'lucide-react';
+import { AlertTriangle, Mic, MicOff, PhoneOff, Volume2 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import { ApiClientError } from '../../api/errors';
 import { voiceApi } from '../../api/voice.api';
-import { PeerManager, type VoiceConnectionStatus } from '../../realtime/peerManager';
+import {
+  PeerManager,
+  hasTurnServer,
+  type RemotePlaybackState,
+  type VoiceConnectionStatus,
+} from '../../realtime/peerManager';
 import { useAuth } from '../../state/authStore';
 import { useUiStore } from '../../state/uiStore';
 import { GlassButton, GlassPanel, StatusChip, Tooltip } from '../ui';
+
+type MicPermissionState = 'granted' | 'denied' | 'prompt' | 'unknown';
+
+function hasLiveMicTrack(stream: MediaStream | null): boolean {
+  if (!stream) return false;
+  const tracks = stream.getAudioTracks();
+  return tracks.length > 0 && tracks.some((track) => track.readyState !== 'ended');
+}
 
 interface VoiceParticipant {
   userId: string;
@@ -41,16 +54,24 @@ export function VoiceControl({
   const [listenOnly, setListenOnly] = useState(false);
   const [muted, setMuted] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<VoiceConnectionStatus>('disconnected');
+  const [remotePlaybackState, setRemotePlaybackState] = useState<RemotePlaybackState>('idle');
+  const [micTrackLive, setMicTrackLive] = useState(false);
+  const [micPermission, setMicPermission] = useState<MicPermissionState>('unknown');
+  const [turnConfigured, setTurnConfigured] = useState<boolean | null>(null);
+  const [relayDiagnostic, setRelayDiagnostic] = useState<string | null>(null);
   const [speakingUsers, setSpeakingUsers] = useState<Record<string, boolean>>({});
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [remoteParticipants, setRemoteParticipants] = useState<VoiceParticipant[]>([]);
 
   const peerManagerRef = useRef<PeerManager | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const trackCleanupRef = useRef<(() => void) | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
   const joinButtonRef = useRef<HTMLButtonElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const joinAttemptSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
   const joinedRef = useRef(false);
   joinedRef.current = joined;
   const mutedRef = useRef(false);
@@ -59,6 +80,13 @@ export function VoiceControl({
   listenOnlyRef.current = listenOnly;
   const socketRef = useRef<Socket | null>(socket);
   socketRef.current = socket;
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
 
   const stopSpeakingDetector = useCallback(() => {
     if (rafRef.current !== null) {
@@ -74,7 +102,10 @@ export function VoiceControl({
   const tearDownVoice = useCallback(
     (emitLeave = false) => {
       const wasJoined = joinedRef.current;
+      joinAttemptSeqRef.current += 1;
       joinedRef.current = false;
+      trackCleanupRef.current?.();
+      trackCleanupRef.current = null;
       stopSpeakingDetector();
       if (peerManagerRef.current) {
         peerManagerRef.current.destroy();
@@ -93,10 +124,56 @@ export function VoiceControl({
       setJoining(false);
       setMuted(false);
       setListenOnly(false);
+      setMicTrackLive(false);
+      setRemotePlaybackState('idle');
+      setTurnConfigured(null);
+      setRelayDiagnostic(null);
       setPopoverOpen(false);
       setConnectionStatus('disconnected');
     },
     [projectId, stopSpeakingDetector]
+  );
+
+  const attachMicHealthListeners = useCallback(
+    (stream: MediaStream) => {
+      trackCleanupRef.current?.();
+      const tracks = stream.getAudioTracks();
+      const liveNow = tracks.length > 0 && tracks.some((t) => t.readyState !== 'ended');
+      setMicTrackLive(liveNow);
+
+      const handleEnded = () => {
+        const stillLive = hasLiveMicTrack(streamRef.current);
+        setMicTrackLive(stillLive);
+        if (!stillLive && joinedRef.current) {
+          stopSpeakingDetector();
+          setMuted(true);
+          peerManagerRef.current?.setMuted(true);
+          if (socketRef.current?.connected) {
+            socketRef.current.emit('voice:mute', { projectId, muted: true });
+          }
+          setRelayDiagnostic(
+            'Microphone track ended unexpectedly. Rejoin voice or reconnect your microphone to speak.'
+          );
+          pushToast(
+            'Microphone disconnected',
+            'info',
+            'Your microphone track ended. Peers will hear silence until you rejoin.'
+          );
+        }
+      };
+
+      const cleanups: Array<() => void> = [];
+      for (const track of tracks) {
+        if (typeof track.addEventListener === 'function') {
+          track.addEventListener('ended', handleEnded);
+          cleanups.push(() => track.removeEventListener('ended', handleEnded));
+        }
+      }
+      trackCleanupRef.current = () => {
+        for (const fn of cleanups) fn();
+      };
+    },
+    [projectId, pushToast, stopSpeakingDetector]
   );
 
   const startSpeakingDetector = useCallback(
@@ -247,15 +324,20 @@ export function VoiceControl({
       if (!joinedRef.current) return;
       peerManagerRef.current?.updateSocket(socket);
       setConnectionStatus('reconnecting');
+      const liveMic = hasLiveMicTrack(streamRef.current);
+      setMicTrackLive(liveMic);
+      const effectiveListenOnly = listenOnlyRef.current || !liveMic;
+      const effectiveMuted = mutedRef.current || effectiveListenOnly;
       socket.emit(
         'voice:join',
-        { projectId, muted: mutedRef.current, listenOnly: listenOnlyRef.current },
+        { projectId, muted: effectiveMuted, listenOnly: effectiveListenOnly },
         (ack?: {
           ok: boolean;
           message?: string;
           peers?: Array<{ socketId: string }>;
           participants?: VoiceParticipant[];
         }) => {
+          if (!joinedRef.current || socket !== socketRef.current || !socket.connected) return;
           if (!ack?.ok) {
             tearDownVoice(false);
             pushToast('Could not rejoin voice', 'error', ack?.message || 'Session expired.');
@@ -318,12 +400,40 @@ export function VoiceControl({
       return;
     }
 
+    const attemptSeq = ++joinAttemptSeqRef.current;
+    const isStaleAttempt = () =>
+      unmountedRef.current ||
+      joinAttemptSeqRef.current !== attemptSeq ||
+      socket !== socketRef.current ||
+      !socket.connected;
+
     setJoining(true);
     setConnectionStatus('connecting');
+    setRelayDiagnostic(null);
+
     try {
+      if (navigator.permissions?.query) {
+        try {
+          const permStatus = await navigator.permissions.query({
+            name: 'microphone' as PermissionName,
+          });
+          if (!isStaleAttempt() && permStatus?.state) {
+            setMicPermission(permStatus.state as MicPermissionState);
+          }
+        } catch {
+          // Permissions API for microphone is not supported in all browsers
+        }
+      }
+
       const iceConfig = await voiceApi.getIceServers(projectId);
+      if (isStaleAttempt()) return;
+
+      const iceServers = iceConfig.iceServers as RTCIceServer[];
+      const hasTurn = iceConfig.turnConfigured ?? hasTurnServer(iceServers);
+      setTurnConfigured(hasTurn);
 
       let isListenOnly = false;
+      let acquiredStream: MediaStream | null = null;
       if (navigator.mediaDevices?.getUserMedia) {
         try {
           const stream = await navigator.mediaDevices.getUserMedia({
@@ -333,18 +443,51 @@ export function VoiceControl({
               autoGainControl: true,
             },
           });
-          streamRef.current = stream;
-          startSpeakingDetector(stream);
-        } catch {
+          if (isStaleAttempt()) {
+            for (const track of stream.getTracks()) track.stop();
+            return;
+          }
+          if (!hasLiveMicTrack(stream)) {
+            for (const track of stream.getTracks()) track.stop();
+            isListenOnly = true;
+            setMicTrackLive(false);
+            pushToast(
+              'Microphone track ended — joined listen-only',
+              'info',
+              'No live audio input track was returned by your device.'
+            );
+          } else {
+            acquiredStream = stream;
+            streamRef.current = stream;
+            setMicPermission('granted');
+            attachMicHealthListeners(stream);
+            startSpeakingDetector(stream);
+          }
+        } catch (mediaErr) {
+          if (isStaleAttempt()) return;
           isListenOnly = true;
+          setMicTrackLive(false);
+          const errName = (mediaErr as { name?: string } | null)?.name || '';
+          const denied = errName === 'NotAllowedError' || errName === 'PermissionDeniedError';
+          if (denied) setMicPermission('denied');
           pushToast(
-            'Microphone blocked — joined listen-only',
+            denied ? 'Microphone blocked — joined listen-only' : 'Microphone unavailable — joined listen-only',
             'info',
-            'Allow microphone permission in browser settings to speak.'
+            denied
+              ? 'Allow microphone permission in browser settings to speak.'
+              : 'No usable microphone was found; you can still listen.'
           );
         }
       } else {
         isListenOnly = true;
+        setMicTrackLive(false);
+      }
+
+      if (isStaleAttempt()) {
+        if (acquiredStream) {
+          for (const track of acquiredStream.getTracks()) track.stop();
+        }
+        return;
       }
 
       socket.emit(
@@ -357,6 +500,17 @@ export function VoiceControl({
           peers?: Array<{ socketId: string }>;
           participants?: VoiceParticipant[];
         }) => {
+          if (isStaleAttempt()) {
+            if (ack?.ok && socket.connected) {
+              socket.emit('voice:leave', { projectId });
+            }
+            if (acquiredStream) {
+              for (const track of acquiredStream.getTracks()) track.stop();
+            }
+            streamRef.current = null;
+            return;
+          }
+
           setJoining(false);
           if (!ack?.ok) {
             tearDownVoice(false);
@@ -367,11 +521,22 @@ export function VoiceControl({
           const pm = new PeerManager({
             projectId,
             socket,
-            iceServers: iceConfig.iceServers as RTCIceServer[],
+            iceServers,
             localStream: streamRef.current,
             maxParticipants: iceConfig.maxParticipants ?? 8,
-            onStatusChange: setConnectionStatus,
-            onWarning: (msg) => pushToast('Voice notice', 'info', msg),
+            onStatusChange: (nextStatus) => {
+              setConnectionStatus(nextStatus);
+              if (nextStatus === 'failed' && !hasTurn) {
+                setRelayDiagnostic(
+                  'Direct P2P connection failed and no TURN relay server is configured. Configure TURN_URL and TURN_SECRET for cross-network voice.'
+                );
+              }
+            },
+            onPlaybackStateChange: setRemotePlaybackState,
+            onWarning: (msg) => {
+              setRelayDiagnostic(msg);
+              pushToast('Voice notice', 'info', msg);
+            },
           });
           peerManagerRef.current = pm;
           joinedRef.current = true;
@@ -390,6 +555,7 @@ export function VoiceControl({
         }
       );
     } catch (err) {
+      if (isStaleAttempt()) return;
       tearDownVoice(false);
       const msg =
         err instanceof ApiClientError ? err.userMessage : 'Could not fetch ICE server configuration.';
@@ -401,9 +567,30 @@ export function VoiceControl({
     tearDownVoice(true);
   };
 
+  const handleEnableAudio = async () => {
+    if (audioCtxRef.current?.state === 'suspended') {
+      await audioCtxRef.current.resume().catch(() => {});
+    }
+    const ok = await peerManagerRef.current?.resumeRemoteAudio();
+    if (ok) {
+      setRelayDiagnostic(null);
+    } else {
+      pushToast(
+        'Audio still blocked',
+        'error',
+        'Allow audio playback in your browser and click Enable audio again.'
+      );
+    }
+  };
+
   const toggleMute = () => {
     if (listenOnly) {
       pushToast('Microphone unavailable', 'info', 'Enable microphone permission and rejoin to speak.');
+      return;
+    }
+    if (!micTrackLive || !hasLiveMicTrack(streamRef.current)) {
+      setMicTrackLive(false);
+      pushToast('Microphone ended', 'info', 'Your microphone track is no longer live. Rejoin voice to reacquire audio.');
       return;
     }
     const nextMuted = !muted;
@@ -419,8 +606,8 @@ export function VoiceControl({
         {
           userId: user?.id ?? 'self',
           name: `${user?.name ?? 'You'} (You)`,
-          muted,
-          speaking: !muted && Boolean(user?.id && speakingUsers[user.id]),
+          muted: muted || listenOnly || !micTrackLive,
+          speaking: !muted && !listenOnly && micTrackLive && Boolean(user?.id && speakingUsers[user.id]),
         },
         ...remoteParticipants
           .filter((p) => p.userId !== user?.id)
@@ -429,10 +616,16 @@ export function VoiceControl({
     : remoteParticipants;
 
   const isPeerConnected = connectionStatus === 'connected';
+  const playbackBlocked = remotePlaybackState === 'blocked';
+  const isVerifiedLive = isPeerConnected && !listenOnly && micTrackLive && !muted && !playbackBlocked;
   const statusLabel =
     connectionStatus === 'connected'
-      ? listenOnly
+      ? playbackBlocked
+        ? 'Audio blocked'
+        : listenOnly
         ? 'Listen'
+        : !micTrackLive
+        ? 'Mic ended'
         : muted
         ? 'Muted'
         : 'Live'
@@ -515,19 +708,42 @@ export function VoiceControl({
     );
   }
 
+  const hasVoiceWarning =
+    playbackBlocked ||
+    connectionStatus === 'failed' ||
+    turnConfigured === false ||
+    (!listenOnly && !micTrackLive);
+
   return (
     <div className="relative flex items-center gap-1">
       <GlassButton
         size="sm"
-        variant={isPeerConnected && !muted ? 'primary' : 'glass'}
+        variant={isVerifiedLive ? 'primary' : 'glass'}
         onClick={toggleMute}
-        aria-pressed={muted}
+        aria-pressed={muted || !micTrackLive}
         aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
         title={`Voice status: ${statusLabel}`}
       >
-        {muted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+        {muted || listenOnly || !micTrackLive ? (
+          <MicOff className="w-3.5 h-3.5" />
+        ) : (
+          <Mic className="w-3.5 h-3.5" />
+        )}
         <span className="hidden lg:inline">{statusLabel}</span>
       </GlassButton>
+
+      {playbackBlocked && (
+        <GlassButton
+          size="sm"
+          variant="primary"
+          onClick={() => void handleEnableAudio()}
+          aria-label="Enable audio"
+          title="Browser autoplay policy paused remote audio — click to play"
+        >
+          <Volume2 className="w-3.5 h-3.5" />
+          <span>Enable audio</span>
+        </GlassButton>
+      )}
 
       <button
         type="button"
@@ -538,14 +754,20 @@ export function VoiceControl({
       >
         <Volume2
           className={`w-3 h-3 ${
-            isPeerConnected
+            isVerifiedLive
               ? 'text-[var(--state-success)]'
-              : connectionStatus === 'failed'
+              : connectionStatus === 'failed' || playbackBlocked
               ? 'text-[var(--state-danger-text)]'
               : 'text-[var(--state-warning)]'
           }`}
         />
         <span>{allParticipants.length}</span>
+        {hasVoiceWarning && (
+          <AlertTriangle
+            className="w-3 h-3 text-[var(--state-warning)]"
+            aria-label="Voice diagnostic warning"
+          />
+        )}
       </button>
 
       <button
@@ -561,7 +783,7 @@ export function VoiceControl({
       {popoverOpen && (
         <GlassPanel
           variant="elevated"
-          className="absolute right-0 top-full mt-2 w-64 p-3 z-50 space-y-2 text-[12px]"
+          className="absolute right-0 top-full mt-2 w-72 p-3 z-50 space-y-2.5 text-[12px]"
         >
           <div className="flex items-center justify-between gap-2">
             <p className="text-[11px] font-mono uppercase text-[var(--text-muted)]">
@@ -569,9 +791,9 @@ export function VoiceControl({
             </p>
             <StatusChip
               tone={
-                isPeerConnected
+                isVerifiedLive
                   ? 'success'
-                  : connectionStatus === 'failed'
+                  : connectionStatus === 'failed' || playbackBlocked
                   ? 'danger'
                   : 'warning'
               }
@@ -595,6 +817,69 @@ export function VoiceControl({
               </li>
             ))}
           </ul>
+
+          <div className="pt-2 border-t border-[var(--border-hairline)] space-y-1 text-[11px]">
+            <div className="flex items-center justify-between text-[var(--text-secondary)]">
+              <span>Microphone</span>
+              <span className="font-mono text-[10px]">
+                {listenOnly
+                  ? micPermission === 'denied'
+                    ? 'Blocked (Listen-only)'
+                    : 'Listen-only'
+                  : !micTrackLive
+                  ? 'Track ended'
+                  : muted
+                  ? 'Live (Muted)'
+                  : 'Live'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between text-[var(--text-secondary)]">
+              <span>Remote audio</span>
+              <span className="font-mono text-[10px]">
+                {playbackBlocked
+                  ? 'Blocked (Autoplay)'
+                  : remotePlaybackState === 'playing'
+                  ? 'Playing'
+                  : 'Waiting for audio'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between text-[var(--text-secondary)]">
+              <span>NAT relay</span>
+              <span className="font-mono text-[10px]">
+                {turnConfigured === true
+                  ? 'TURN ready'
+                  : turnConfigured === false
+                  ? 'STUN-only (No TURN)'
+                  : 'Checking…'}
+              </span>
+            </div>
+            {playbackBlocked && (
+              <GlassButton
+                size="sm"
+                variant="primary"
+                onClick={() => void handleEnableAudio()}
+                className="w-full mt-1"
+              >
+                Resume remote audio
+              </GlassButton>
+            )}
+            {turnConfigured === false && (
+              <p
+                role="status"
+                className="mt-1 rounded bg-[var(--state-warning-bg)] border border-[var(--state-warning-border)] px-2 py-1.5 text-[10px] leading-relaxed text-[#fde047]"
+              >
+                STUN-only mode: no TURN relay configured. Cross-network calls require TURN_URL and TURN_SECRET.
+              </p>
+            )}
+            {relayDiagnostic && (
+              <p
+                role="status"
+                className="mt-1 rounded bg-[var(--state-warning-bg)] border border-[var(--state-warning-border)] px-2 py-1.5 text-[10px] leading-relaxed text-[#fde047]"
+              >
+                {relayDiagnostic}
+              </p>
+            )}
+          </div>
         </GlassPanel>
       )}
     </div>

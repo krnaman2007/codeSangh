@@ -6,8 +6,8 @@ import { getRole } from '../repositories/project.repo.js';
 import { findUserById } from '../repositories/user.repo.js';
 import {
   yjsManager,
-  extractAwarenessClientIds,
   createAwarenessRemovalUpdate,
+  validateAndSanitizeAwarenessUpdate,
 } from './yjsManager.js';
 import {
   registerVoiceHandlers,
@@ -48,7 +48,12 @@ function listProjectParticipants(projectId) {
 
   const deduped = new Map();
   for (const entry of roomMap.values()) {
-    deduped.set(entry.userId, entry);
+    const existing = deduped.get(entry.userId);
+    if (!existing) {
+      deduped.set(entry.userId, entry);
+    } else if (!existing.activeFileId && entry.activeFileId) {
+      deduped.set(entry.userId, entry);
+    }
   }
   return Array.from(deduped.values());
 }
@@ -75,14 +80,32 @@ async function resolveSocketRole(socket, projectId) {
 }
 
 function broadcastAwarenessRemoval(io, socket, fileId) {
+  const ownersMap = io?._fileAwarenessOwners;
+  const fileOwners = ownersMap?.get(fileId);
+  const ownedIds = new Set();
+
   const map = socket.data?.awarenessClients;
   const clientSet = map?.get(fileId);
-  if (!clientSet || clientSet.size === 0) return;
+  if (clientSet) {
+    for (const id of clientSet) ownedIds.add(id);
+    clientSet.clear();
+    map.delete(fileId);
+  }
+  if (fileOwners) {
+    for (const [cid, owner] of fileOwners.entries()) {
+      if (owner.socketId === socket.id) {
+        ownedIds.add(cid);
+        fileOwners.delete(cid);
+      }
+    }
+    if (fileOwners.size === 0) {
+      ownersMap.delete(fileId);
+    }
+  }
 
-  const removal = createAwarenessRemovalUpdate(Array.from(clientSet));
-  clientSet.clear();
-  map.delete(fileId);
+  if (ownedIds.size === 0) return;
 
+  const removal = createAwarenessRemovalUpdate(Array.from(ownedIds));
   io.to(`file:${fileId}`).emit(SOCKET_EVENTS.AWARENESS_UPDATE, {
     fileId,
     update: Array.from(removal),
@@ -98,6 +121,7 @@ export function initSocketServer(httpServer) {
     maxHttpBufferSize: 2 * 1024 * 1024,
   });
 
+  io._fileAwarenessOwners = new Map();
   global.io = io;
   const isFileRoomOccupied = (fid) => (io.sockets.adapter.rooms.get(`file:${fid}`)?.size || 0) > 0;
 
@@ -135,6 +159,10 @@ export function initSocketServer(httpServer) {
       socket.data.joinedFiles = new Set();
       socket.data.joinedDebugSessions = new Set();
       socket.data.awarenessClients = new Map();
+      socket.data.socketEpoch = 0;
+      socket.data.projectLifecycleSeq = 0;
+      socket.data.fileLifecycleSeq = 0;
+      socket.data.fileDesiredAction = new Map();
       next();
     } catch (err) {
       const code = err?.name === 'TokenExpiredError' ? 'TOKEN_EXPIRED' : 'AUTH_REQUIRED';
@@ -151,16 +179,44 @@ export function initSocketServer(httpServer) {
     socket.on(SOCKET_EVENTS.PROJECT_JOIN, async (payload = {}, ack) => {
       const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.PROJECT_JOIN], payload);
       if (!validated.ok) return ack?.(validated);
+      if (!socket.connected) {
+        return ack?.({ ok: false, code: 'DISCONNECTED', message: 'Socket disconnected' });
+      }
 
       const { projectId } = validated.data;
+      const projSeq = ++socket.data.projectLifecycleSeq;
       const role = await resolveSocketRole(socket, projectId);
+      if (!socket.connected || socket.data.projectLifecycleSeq !== projSeq) {
+        return ack?.({ ok: false, code: 'JOIN_CANCELLED', message: 'Project join superseded or disconnected' });
+      }
       if (!role) return ack?.({ ok: false, code: 'NOT_FOUND', message: 'Project not found' });
 
       if (socket.data.projectId && socket.data.projectId !== projectId) {
         const prevPid = socket.data.projectId;
+        socket.data.socketEpoch += 1;
+        socket.data.fileDesiredAction.clear();
         socket.leave(`project:${prevPid}`);
         projectPresence.get(prevPid)?.delete(socket.id);
-        broadcastPresence(io, prevPid);
+        if (projectPresence.get(prevPid)?.size === 0) {
+          projectPresence.delete(prevPid);
+        } else {
+          broadcastPresence(io, prevPid);
+        }
+        for (const fid of Array.from(socket.data.joinedFiles)) {
+          socket.leave(`file:${fid}`);
+          socket.data.joinedFiles.delete(fid);
+          broadcastAwarenessRemoval(io, socket, fid);
+          if (!isFileRoomOccupied(fid)) {
+            await yjsManager.handleRoomEmpty(fid, isFileRoomOccupied);
+          }
+        }
+        leaveDebugRoomsForSocket(io, socket, prevPid);
+        leaveAllVoiceRoomsForSocket(io, socket, prevPid);
+        closeTerminalSessionForSocket(socket.id, prevPid);
+      }
+
+      if (!socket.connected || socket.data.projectLifecycleSeq !== projSeq) {
+        return ack?.({ ok: false, code: 'JOIN_CANCELLED', message: 'Project join superseded or disconnected' });
       }
 
       socket.data.projectId = projectId;
@@ -191,6 +247,10 @@ export function initSocketServer(httpServer) {
     socket.on(SOCKET_EVENTS.PROJECT_LEAVE, async (payload = {}, ack) => {
       const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.PROJECT_LEAVE], payload);
       if (!validated.ok) return ack?.(validated);
+
+      socket.data.socketEpoch += 1;
+      socket.data.projectLifecycleSeq += 1;
+      socket.data.fileDesiredAction.clear();
 
       const pid = validated.data.projectId || socket.data.projectId;
       if (!pid) return ack?.({ ok: true });
@@ -225,11 +285,34 @@ export function initSocketServer(httpServer) {
       const validated = validateSocketPayload(SOCKET_SCHEMAS[SOCKET_EVENTS.FILE_JOIN], payload);
       if (!validated.ok) return ack?.(validated);
 
+      if (!socket.connected) {
+        return ack?.({ ok: false, code: 'DISCONNECTED', message: 'Socket disconnected' });
+      }
+
       const pid = validated.data.projectId || socket.data.projectId;
       const { fileId } = validated.data;
       if (!pid) return ack?.({ ok: false, code: 'VALIDATION_ERROR', message: 'projectId is required' });
 
+      const joinEpoch = socket.data.socketEpoch;
+      const joinSeq = ++socket.data.fileLifecycleSeq;
+      socket.data.fileDesiredAction.set(fileId, { seq: joinSeq, action: 'join', projectId: pid });
+
+      const isJoinCurrent = () => {
+        const desired = socket.data.fileDesiredAction.get(fileId);
+        return Boolean(
+          socket.connected &&
+            socket.data.socketEpoch === joinEpoch &&
+            (!socket.data.projectId || socket.data.projectId === pid) &&
+            desired &&
+            desired.seq === joinSeq &&
+            desired.action === 'join'
+        );
+      };
+
       const role = await resolveSocketRole(socket, pid);
+      if (!isJoinCurrent()) {
+        return ack?.({ ok: false, code: 'JOIN_CANCELLED', message: 'File join cancelled or superseded' });
+      }
       if (!role) return ack?.({ ok: false, code: 'NOT_FOUND', message: 'Project not found' });
 
       if (!isUuid(fileId)) {
@@ -237,11 +320,19 @@ export function initSocketServer(httpServer) {
       }
 
       const entry = await yjsManager.getOrLoadDoc(fileId);
+      if (!isJoinCurrent()) {
+        return ack?.({ ok: false, code: 'JOIN_CANCELLED', message: 'File join cancelled or superseded' });
+      }
       if (!entry || entry.projectId !== pid) {
         return ack?.({ ok: false, code: 'NOT_FOUND', message: 'File not found' });
       }
 
       await socket.join(`file:${fileId}`);
+      if (!isJoinCurrent()) {
+        socket.leave(`file:${fileId}`);
+        return ack?.({ ok: false, code: 'JOIN_CANCELLED', message: 'File join cancelled or superseded' });
+      }
+
       socket.data.joinedFiles.add(fileId);
       socket.to(`file:${fileId}`).emit(SOCKET_EVENTS.FILE_AWARENESS_REQUEST, { fileId });
 
@@ -265,6 +356,9 @@ export function initSocketServer(httpServer) {
       if (!validated.ok) return ack?.(validated);
 
       const { fileId } = validated.data;
+      const leaveSeq = ++socket.data.fileLifecycleSeq;
+      socket.data.fileDesiredAction.set(fileId, { seq: leaveSeq, action: 'leave' });
+
       socket.leave(`file:${fileId}`);
       socket.data.joinedFiles.delete(fileId);
       broadcastAwarenessRemoval(io, socket, fileId);
@@ -377,19 +471,37 @@ export function initSocketServer(httpServer) {
       if (!entry || entry.projectId !== pid) {
         return ack?.({ ok: false, code: 'NOT_FOUND', message: 'File not found' });
       }
+      if (!socket.data.joinedFiles.has(fileId)) {
+        return ack?.({ ok: false, code: 'FORBIDDEN', message: 'Join this file before sharing cursor awareness' });
+      }
 
-      const ids = extractAwarenessClientIds(update);
-      if (ids.length > 0) {
+      const awarenessResult = validateAndSanitizeAwarenessUpdate(update, {
+        fileId,
+        socketId: socket.id,
+        user,
+        ownersMap: io._fileAwarenessOwners,
+      });
+      if (!awarenessResult.ok) {
+        return ack?.({
+          ok: false,
+          code: awarenessResult.code,
+          message: awarenessResult.message,
+        });
+      }
+
+      if (awarenessResult.clientIds.length > 0 || awarenessResult.removedClientIds.length > 0) {
         if (!socket.data.awarenessClients.has(fileId)) {
           socket.data.awarenessClients.set(fileId, new Set());
         }
         const tracked = socket.data.awarenessClients.get(fileId);
-        for (const id of ids) tracked.add(id);
+        for (const id of awarenessResult.clientIds) tracked.add(id);
+        for (const id of awarenessResult.removedClientIds) tracked.delete(id);
+        if (tracked.size === 0) socket.data.awarenessClients.delete(fileId);
       }
 
       socket.to(`file:${fileId}`).emit(SOCKET_EVENTS.AWARENESS_UPDATE, {
         fileId,
-        update: Array.isArray(update) ? update : Array.from(new Uint8Array(update)),
+        update: Array.from(awarenessResult.sanitizedUpdate),
       });
       return ack?.({ ok: true });
     }
@@ -402,6 +514,10 @@ export function initSocketServer(httpServer) {
     registerDebugHandlers(io, socket, resolveSocketRole);
 
     socket.on('disconnect', async () => {
+      socket.data.socketEpoch += 1;
+      socket.data.projectLifecycleSeq += 1;
+      socket.data.fileDesiredAction.clear();
+
       const pid = socket.data.projectId;
       if (pid && projectPresence.has(pid)) {
         projectPresence.get(pid).delete(socket.id);
@@ -548,6 +664,11 @@ export async function emitProjectAccessRevoked(projectId, userId, projectName = 
   const sockets = await global.io.in(`user:${userId}`).fetchSockets();
   for (const s of sockets) {
     if (s.data.roles) delete s.data.roles[projectId];
+    if (s.data.projectId === projectId) {
+      s.data.socketEpoch = (s.data.socketEpoch || 0) + 1;
+      s.data.projectLifecycleSeq = (s.data.projectLifecycleSeq || 0) + 1;
+      s.data.fileDesiredAction?.clear();
+    }
 
     // Leave project room & remove presence
     if (s.data.projectId === projectId) {

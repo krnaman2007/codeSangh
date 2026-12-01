@@ -8,6 +8,8 @@ export type VoiceConnectionStatus =
   | 'reconnecting'
   | 'failed';
 
+export type RemotePlaybackState = 'idle' | 'playing' | 'blocked';
+
 interface PeerEntry {
   pc: RTCPeerConnection;
   polite: boolean;
@@ -19,6 +21,7 @@ interface PeerEntry {
   iceRetryCount: number;
   relayFallback: boolean;
   connected: boolean;
+  audioPlaybackState: RemotePlaybackState;
   audioEl?: HTMLAudioElement;
 }
 
@@ -29,13 +32,18 @@ export interface PeerManagerOptions {
   localStream: MediaStream | null;
   maxParticipants?: number;
   onStatusChange: (status: VoiceConnectionStatus) => void;
+  onPlaybackStateChange?: (state: RemotePlaybackState) => void;
   onWarning?: (message: string) => void;
 }
 
-function hasTurnServer(iceServers: RTCIceServer[]): boolean {
+const PLACEHOLDER_TURN_HOST_RE = /(?:^|[:/@.])(?:turn\.)?example\.(?:com|org|net)(?:[:/?]|$)/i;
+
+export function hasTurnServer(iceServers: RTCIceServer[]): boolean {
   return iceServers.some((srv) => {
     const urls = Array.isArray(srv.urls) ? srv.urls : [srv.urls];
-    return urls.some((u) => typeof u === 'string' && /^turns?:/i.test(u));
+    return urls.some(
+      (u) => typeof u === 'string' && /^turns?:/i.test(u) && !PLACEHOLDER_TURN_HOST_RE.test(u)
+    );
   });
 }
 
@@ -46,6 +54,7 @@ export class PeerManager {
   private localStream: MediaStream | null;
   private maxParticipants: number;
   private onStatusChange: (status: VoiceConnectionStatus) => void;
+  private onPlaybackStateChange?: (state: RemotePlaybackState) => void;
   private onWarning?: (message: string) => void;
   private peers = new Map<string, PeerEntry>();
   private destroyed = false;
@@ -57,11 +66,29 @@ export class PeerManager {
     this.localStream = options.localStream;
     this.maxParticipants = options.maxParticipants ?? 8;
     this.onStatusChange = options.onStatusChange;
+    this.onPlaybackStateChange = options.onPlaybackStateChange;
     this.onWarning = options.onWarning;
   }
 
   get peerCount(): number {
     return this.peers.size;
+  }
+
+  get turnConfigured(): boolean {
+    return hasTurnServer(this.iceServers);
+  }
+
+  getPlaybackState(): RemotePlaybackState {
+    let anyPlaying = false;
+    for (const entry of this.peers.values()) {
+      if (entry.audioPlaybackState === 'blocked') return 'blocked';
+      if (entry.audioPlaybackState === 'playing') anyPlaying = true;
+    }
+    return anyPlaying ? 'playing' : 'idle';
+  }
+
+  private notifyPlaybackState(): void {
+    this.onPlaybackStateChange?.(this.destroyed ? 'idle' : this.getPlaybackState());
   }
 
   updateSocket(socket: Socket): void {
@@ -129,6 +156,7 @@ export class PeerManager {
       iceRetryCount: forceRelay ? 1 : 0,
       relayFallback: forceRelay,
       connected: false,
+      audioPlaybackState: 'idle',
     };
 
     if (this.localStream) {
@@ -140,7 +168,7 @@ export class PeerManager {
     }
 
     pc.ontrack = (event) => {
-      if (typeof document === 'undefined') return;
+      if (this.destroyed || typeof document === 'undefined') return;
       const remoteStream =
         event.streams?.[0] ??
         (typeof MediaStream !== 'undefined' && event.track ? new MediaStream([event.track]) : null);
@@ -150,14 +178,47 @@ export class PeerManager {
         audioEl.autoplay = true;
         audioEl.setAttribute('playsinline', 'true');
         audioEl.style.display = 'none';
+        audioEl.onplaying = () => {
+          if (this.destroyed) return;
+          entry.audioPlaybackState = 'playing';
+          this.notifyPlaybackState();
+        };
         document.body.appendChild(audioEl);
         entry.audioEl = audioEl;
       }
       entry.audioEl.srcObject = remoteStream;
       if (typeof entry.audioEl.play === 'function') {
-        void entry.audioEl.play().catch(() => {
-          this.onWarning?.('Audio playback paused by browser autoplay policy.');
-        });
+        try {
+          const playResult = entry.audioEl.play();
+          if (playResult && typeof playResult.then === 'function') {
+            void playResult
+              .then(() => {
+                if (this.destroyed) return;
+                entry.audioPlaybackState = 'playing';
+                this.notifyPlaybackState();
+              })
+              .catch(() => {
+                if (this.destroyed) return;
+                entry.audioPlaybackState = 'blocked';
+                this.notifyPlaybackState();
+                this.onWarning?.(
+                  'Audio playback paused by browser autoplay policy. Click Enable audio to hear peers.'
+                );
+              });
+          } else {
+            entry.audioPlaybackState = 'playing';
+            this.notifyPlaybackState();
+          }
+        } catch {
+          entry.audioPlaybackState = 'blocked';
+          this.notifyPlaybackState();
+          this.onWarning?.(
+            'Audio playback paused by browser autoplay policy. Click Enable audio to hear peers.'
+          );
+        }
+      } else {
+        entry.audioPlaybackState = 'playing';
+        this.notifyPlaybackState();
       }
     };
 
@@ -176,7 +237,7 @@ export class PeerManager {
     };
 
     pc.onnegotiationneeded = async () => {
-      if (this.destroyed || !this.socket?.connected) return;
+      if (this.destroyed || !this.socket?.connected || pc.signalingState !== 'stable') return;
       try {
         entry.makingOffer = true;
         await pc.setLocalDescription();
@@ -219,6 +280,11 @@ export class PeerManager {
             this.evaluateStatus();
             return;
           }
+        } else if (!hasTurnServer(this.iceServers) && entry.iceRetryCount < 2) {
+          entry.iceRetryCount = 2;
+          this.onWarning?.(
+            'Direct peer connection failed and no TURN relay server is configured. Configure TURN_URL and TURN_SECRET for cross-network voice.'
+          );
         }
       } else if (conn === 'disconnected' || ice === 'disconnected') {
         entry.connected = false;
@@ -251,20 +317,47 @@ export class PeerManager {
       await entry.pc.setRemoteDescription(sdp);
       entry.remoteDescSet = true;
       await this.flushCandidates(entry);
+    } catch {
+      return;
     } finally {
       entry.isSettingRemoteAnswerPending = false;
     }
 
     if (sdp.type === 'offer') {
-      await entry.pc.setLocalDescription();
-      if (entry.pc.localDescription && this.socket?.connected) {
-        this.socket.emit('voice:answer', {
-          projectId: this.projectId,
-          to: from,
-          sdp: entry.pc.localDescription,
-        });
+      try {
+        await entry.pc.setLocalDescription();
+        if (entry.pc.localDescription && this.socket?.connected) {
+          this.socket.emit('voice:answer', {
+            projectId: this.projectId,
+            to: from,
+            sdp: entry.pc.localDescription,
+          });
+        }
+      } catch {
+        // Ignore transient signaling race
       }
     }
+  }
+
+  async resumeRemoteAudio(): Promise<boolean> {
+    if (this.destroyed) return false;
+    let allResumed = true;
+    for (const entry of this.peers.values()) {
+      if (!entry.audioEl || !entry.audioEl.srcObject) continue;
+      if (typeof entry.audioEl.play !== 'function') {
+        entry.audioPlaybackState = 'playing';
+        continue;
+      }
+      try {
+        await entry.audioEl.play();
+        entry.audioPlaybackState = 'playing';
+      } catch {
+        entry.audioPlaybackState = 'blocked';
+        allResumed = false;
+      }
+    }
+    this.notifyPlaybackState();
+    return allResumed;
   }
 
   async handleAnswer(from: string, sdp: RTCSessionDescriptionInit): Promise<void> {
@@ -324,6 +417,7 @@ export class PeerManager {
       // Ignore
     }
     if (entry.audioEl) {
+      entry.audioEl.onplaying = null;
       try {
         entry.audioEl.pause?.();
       } catch {
@@ -333,13 +427,17 @@ export class PeerManager {
       entry.audioEl.remove();
     }
     this.peers.delete(peerSocketId);
-    if (reevaluate) this.evaluateStatus();
+    if (reevaluate) {
+      this.evaluateStatus();
+      this.notifyPlaybackState();
+    }
   }
 
   closeAllPeers(): void {
     for (const id of Array.from(this.peers.keys())) {
       this.removePeer(id, false);
     }
+    this.notifyPlaybackState();
   }
 
   destroy(): void {
@@ -351,6 +449,7 @@ export class PeerManager {
       }
       this.localStream = null;
     }
+    this.onPlaybackStateChange?.('idle');
     this.onStatusChange('disconnected');
   }
 }

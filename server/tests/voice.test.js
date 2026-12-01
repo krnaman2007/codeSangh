@@ -39,41 +39,69 @@ test('Real-Time Voice WebRTC Module (Endpoints #61, #62 - Mastermind M4)', async
     assert.ok(invalid.error.issues.some((i) => i.path.includes('projectId')));
   });
 
-  await t.test('Endpoint #61: getIceServersConfig generates valid coturn ephemeral credentials', () => {
-    const config = getIceServersConfig({ userId: testUserId });
+  await t.test('Endpoint #61: getIceServersConfig treats missing/placeholder TURN as STUN-only and issues HMAC-SHA1 TURN when configured', () => {
+    const prevTurnUrl = process.env.TURN_URL;
+    const prevTurnSecret = process.env.TURN_SECRET;
+    try {
+      // 1. Missing or placeholder TURN must return STUN-only without turn.example.com
+      process.env.TURN_URL = 'turn:turn.example.com:3478';
+      process.env.TURN_SECRET = 'devsync-coturn-super-secret-key-change-me';
+      const placeholderCfg = getIceServersConfig({ userId: testUserId });
+      assert.equal(placeholderCfg.turnConfigured, false);
+      assert.equal(placeholderCfg.relayAvailable, false);
+      assert.equal(placeholderCfg.natTraversalMode, 'stun-only');
+      assert.equal(placeholderCfg.iceServers.length, 1);
+      assert.ok(placeholderCfg.iceServers[0].urls.some((u) => u.startsWith('stun:')));
+      assert.match(placeholderCfg.warning, /STUN-only/i);
 
-    // Verify response structure (Blueprint Section 7.11 & Page 34)
-    assert.ok(Array.isArray(config.iceServers));
-    assert.equal(config.iceServers.length, 2);
-    assert.equal(config.ttl, 3600);
-    assert.equal(config.maxParticipants, 8);
+      delete process.env.TURN_URL;
+      delete process.env.TURN_SECRET;
+      const unsetCfg = getIceServersConfig({ userId: testUserId });
+      assert.equal(unsetCfg.turnConfigured, false);
+      assert.equal(unsetCfg.iceServers.length, 1);
 
-    // STUN config check
-    const stunEntry = config.iceServers[0];
-    assert.ok(Array.isArray(stunEntry.urls));
-    assert.ok(stunEntry.urls.some((u) => u.startsWith('stun:')));
+      // 2. Real TURN_URL + TURN_SECRET produces STUN + TURN with valid coturn HMAC-SHA1 credentials
+      process.env.TURN_URL = 'turn:turn.devsync.test:3478';
+      process.env.TURN_SECRET = 'real-coturn-test-secret';
+      const config = getIceServersConfig({ userId: testUserId });
 
-    // TURN config check
-    const turnEntry = config.iceServers[1];
-    assert.ok(Array.isArray(turnEntry.urls));
-    assert.ok(turnEntry.urls.some((u) => u.includes('transport=udp')));
-    assert.ok(turnEntry.urls.some((u) => u.includes('transport=tcp')));
+      assert.ok(Array.isArray(config.iceServers));
+      assert.equal(config.iceServers.length, 2);
+      assert.equal(config.ttl, 3600);
+      assert.equal(config.maxParticipants, 8);
+      assert.equal(config.turnConfigured, true);
+      assert.equal(config.relayAvailable, true);
+      assert.equal(config.natTraversalMode, 'stun+turn');
+      assert.equal(config.warning, null);
 
-    // Verify username format: <expiry-unix>:<userId>
-    assert.ok(typeof turnEntry.username === 'string');
-    const [expiryStr, uid] = turnEntry.username.split(':');
-    assert.equal(uid, testUserId);
-    const expiryUnix = parseInt(expiryStr, 10);
-    const nowUnix = Math.floor(Date.now() / 1000);
-    assert.ok(expiryUnix > nowUnix);
-    assert.ok(expiryUnix <= nowUnix + 3605);
+      const stunEntry = config.iceServers[0];
+      assert.ok(Array.isArray(stunEntry.urls));
+      assert.ok(stunEntry.urls.some((u) => u.startsWith('stun:')));
 
-    // Verify HMAC-SHA1 credential calculation: base64(HMAC-SHA1(TURN_SECRET, username))
-    const expectedCredential = crypto
-      .createHmac('sha1', env.TURN_SECRET)
-      .update(turnEntry.username)
-      .digest('base64');
-    assert.equal(turnEntry.credential, expectedCredential);
+      const turnEntry = config.iceServers[1];
+      assert.ok(Array.isArray(turnEntry.urls));
+      assert.ok(turnEntry.urls.some((u) => u.includes('turn.devsync.test:3478?transport=udp')));
+      assert.ok(turnEntry.urls.some((u) => u.includes('turn.devsync.test:3478?transport=tcp')));
+
+      assert.ok(typeof turnEntry.username === 'string');
+      const [expiryStr, uid] = turnEntry.username.split(':');
+      assert.equal(uid, testUserId);
+      const expiryUnix = parseInt(expiryStr, 10);
+      const nowUnix = Math.floor(Date.now() / 1000);
+      assert.ok(expiryUnix > nowUnix);
+      assert.ok(expiryUnix <= nowUnix + 3605);
+
+      const expectedCredential = crypto
+        .createHmac('sha1', 'real-coturn-test-secret')
+        .update(turnEntry.username)
+        .digest('base64');
+      assert.equal(turnEntry.credential, expectedCredential);
+    } finally {
+      if (prevTurnUrl === undefined) delete process.env.TURN_URL;
+      else process.env.TURN_URL = prevTurnUrl;
+      if (prevTurnSecret === undefined) delete process.env.TURN_SECRET;
+      else process.env.TURN_SECRET = prevTurnSecret;
+    }
   });
 
   await t.test('Endpoint #62: In-Memory Voice Session lifecycle (Blueprint Section 9.7 & Page 43)', () => {

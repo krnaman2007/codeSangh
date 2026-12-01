@@ -3,7 +3,7 @@ setupDomEnvironment();
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { EventEmitter } from 'node:events';
 import { VoiceControl } from '../components/workspace/VoiceControl';
@@ -272,4 +272,253 @@ test('Module 10 VoiceControl: preserves acquired mic stream on join, tracks real
   listenPc.iceConnectionState = 'connected';
   listenPc.onconnectionstatechange?.();
   assert.ok(await screen.findByText('Listen'));
+});
+
+test('VoiceControl: verifies mic track readyState, STUN-only diagnostics, autoplay "Enable audio" recovery, and two-user signaling', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalRTC = globalThis.RTCPeerConnection;
+  const originalMedia = navigator.mediaDevices;
+  const originalCreateElement = document.createElement.bind(document);
+
+  let rejectPlay = true;
+  let playCalls = 0;
+
+  // Intercept <audio> creation to simulate browser autoplay blocking & recovery on user click
+  document.createElement = ((tagName: string, options?: ElementCreationOptions) => {
+    const el = originalCreateElement(tagName, options);
+    if (tagName.toLowerCase() === 'audio') {
+      const audio = el as HTMLAudioElement;
+      audio.play = () => {
+        playCalls += 1;
+        if (rejectPlay) {
+          return Promise.reject(new DOMException('Autoplay blocked', 'NotAllowedError'));
+        }
+        return Promise.resolve();
+      };
+    }
+    return el;
+  }) as typeof document.createElement;
+
+  FakeRTCPeerConnection.instances = [];
+  (globalThis as unknown as { RTCPeerConnection: typeof FakeRTCPeerConnection }).RTCPeerConnection =
+    FakeRTCPeerConnection;
+
+  // Return STUN-only ICE config (no placeholder TURN)
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.endsWith('/auth/refresh')) {
+      return new Response(JSON.stringify({ success: false }), { status: 401 });
+    }
+    if (url.endsWith('/voice/ice-servers')) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            iceServers: [{ urls: ['stun:stun.l.google.com:19302'] }],
+            ttl: 3600,
+            maxParticipants: 8,
+            turnConfigured: false,
+            relayAvailable: false,
+            natTraversalMode: 'stun-only',
+            warning: 'STUN-only mode: no TURN relay server is configured.',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/voice')) {
+      return new Response(
+        JSON.stringify({ success: true, data: { active: false, participants: [] } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ success: false }), { status: 404 });
+  }) as typeof fetch;
+
+  const trackListeners = new Map<string, Array<() => void>>();
+  const liveTrack = {
+    kind: 'audio',
+    enabled: true,
+    readyState: 'live' as 'live' | 'ended',
+    addEventListener(ev: string, fn: () => void) {
+      const list = trackListeners.get(ev) ?? [];
+      list.push(fn);
+      trackListeners.set(ev, list);
+    },
+    removeEventListener(ev: string, fn: () => void) {
+      trackListeners.set(ev, (trackListeners.get(ev) ?? []).filter((f) => f !== fn));
+    },
+    stop() {
+      this.readyState = 'ended';
+    },
+  };
+  const liveStream = {
+    getTracks: () => [liveTrack],
+    getAudioTracks: () => [liveTrack],
+  } as unknown as MediaStream;
+
+  Object.defineProperty(navigator, 'mediaDevices', {
+    configurable: true,
+    value: {
+      getUserMedia: async () => liveStream,
+    },
+  });
+
+  t.after(() => {
+    cleanup();
+    document.createElement = originalCreateElement;
+    globalThis.fetch = originalFetch;
+    (globalThis as unknown as { RTCPeerConnection: typeof RTCPeerConnection }).RTCPeerConnection =
+      originalRTC;
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: originalMedia,
+    });
+  });
+
+  // Two sockets connected through a local signaling hub
+  const sockA = new FakeSocket();
+  sockA.id = 'sock-a';
+  const sockB = new FakeSocket();
+  sockB.id = 'sock-b';
+
+  const relayMap = new Map<string, FakeSocket>([
+    ['sock-a', sockA],
+    ['sock-b', sockB],
+  ]);
+
+  for (const sock of [sockA, sockB]) {
+    const origEmit = sock.emit.bind(sock);
+    sock.emit = ((event: string, payload?: any, ack?: (res: any) => void) => {
+      if (event === 'voice:offer' || event === 'voice:answer' || event === 'voice:ice-candidate') {
+        sock.emitted.push({ event, payload });
+        const target = relayMap.get(payload?.to);
+        if (target) {
+          queueMicrotask(() => {
+            EventEmitter.prototype.emit.call(target, event, {
+              from: sock.id,
+              sdp: payload.sdp,
+              candidate: payload.candidate,
+            });
+          });
+        }
+        ack?.({ ok: true });
+        return true;
+      }
+      return origEmit(event, payload, ack);
+    }) as typeof sock.emit;
+  }
+
+  sockA.joinHandler = (_payload, ack) => {
+    ack?.({
+      ok: true,
+      selfSocketId: 'sock-a',
+      peers: [{ socketId: 'sock-b' }],
+      participants: [
+        { userId: 'u1', name: 'Alice', muted: false },
+        { userId: 'u2', name: 'Bob', muted: false },
+      ],
+    });
+  };
+  sockB.joinHandler = (_payload, ack) => {
+    ack?.({
+      ok: true,
+      selfSocketId: 'sock-b',
+      peers: [{ socketId: 'sock-a' }],
+      participants: [
+        { userId: 'u1', name: 'Alice', muted: false },
+        { userId: 'u2', name: 'Bob', muted: false },
+      ],
+    });
+  };
+
+  // Wire Peer B's real PeerManager so offer -> answer -> ICE candidates flow symmetrically
+  const { PeerManager } = await import('../realtime/peerManager');
+  let peerBStatus = 'disconnected';
+  const pmB = new PeerManager({
+    projectId: 'p1',
+    socket: sockB as never,
+    iceServers: [{ urls: ['stun:stun.l.google.com:19302'] }],
+    localStream: null,
+    onStatusChange: (s) => {
+      peerBStatus = s;
+    },
+  });
+  sockB.on('voice:offer', ({ from, sdp }) => {
+    void pmB.handleOffer(from, sdp);
+  });
+  sockB.on('voice:answer', ({ from, sdp }) => {
+    void pmB.handleAnswer(from, sdp);
+  });
+  sockB.on('voice:ice-candidate', ({ from, candidate }) => {
+    void pmB.handleCandidate(from, candidate);
+  });
+  t.after(() => pmB.destroy());
+
+  render(wrap(<VoiceControl projectId="p1" socket={sockA as never} socketConnected={true} />));
+  fireEvent.click(screen.getByRole('button', { name: /Voice/i }));
+
+  assert.ok(await screen.findByText('Connecting'));
+  const pcA = FakeRTCPeerConnection.instances[0];
+
+  // Two-user offer -> Peer B handleOffer -> answer relay -> Peer A handleAnswer + ICE candidate relay
+  await pcA.onnegotiationneeded?.();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(
+    sockA.emitted.some(
+      (e) => e.event === 'voice:offer' && (e.payload as { to?: string } | undefined)?.to === 'sock-b'
+    )
+  );
+  assert.ok(
+    sockB.emitted.some(
+      (e) => e.event === 'voice:answer' && (e.payload as { to?: string } | undefined)?.to === 'sock-a'
+    )
+  );
+  assert.ok(pcA.remoteDescription?.sdp);
+  assert.notEqual(peerBStatus, 'failed');
+
+  pcA.onicecandidate?.({
+    candidate: { candidate: 'candidate:host-a', sdpMid: '0', toJSON: () => ({ candidate: 'candidate:host-a', sdpMid: '0' }) } as unknown as RTCIceCandidate,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const pcB = FakeRTCPeerConnection.instances[1];
+  assert.equal(pcB.addedCandidates.length, 1);
+
+  pcA.connectionState = 'connected';
+  pcA.iceConnectionState = 'connected';
+  pcA.onconnectionstatechange?.();
+
+  // Remote audio track arrives while autoplay rejects -> UI shows "Audio blocked" + "Enable audio" action (NOT "Live")
+  pcA.ontrack?.({ streams: [{} as MediaStream] });
+  assert.ok(await screen.findByText('Audio blocked'));
+  assert.equal(screen.queryByText('Live'), null);
+  const enableAudioBtn = screen.getByRole('button', { name: /Enable audio/i });
+  assert.equal(playCalls, 1);
+
+  // Open popover and verify STUN-only diagnostic is shown
+  fireEvent.click(screen.getByRole('button', { name: /Voice channel participants/i }));
+  assert.ok(screen.getByText('STUN-only (No TURN)'));
+  assert.ok(screen.getByText(/STUN-only mode/i));
+
+  // User clicks "Enable audio" -> play() now succeeds -> UI transitions to "Live"
+  rejectPlay = false;
+  fireEvent.click(enableAudioBtn);
+  await waitFor(() => {
+    const muteBtn = screen.getByRole('button', { name: /Mute microphone/i });
+    assert.match(muteBtn.getAttribute('title') || '', /Voice status: Live/);
+  });
+  assert.equal(playCalls, 2);
+
+  // If mic track ends unexpectedly mid-call -> UI stops claiming "Live" and switches to "Mic ended"
+  liveTrack.readyState = 'ended';
+  for (const fn of trackListeners.get('ended') ?? []) fn();
+  await waitFor(() => {
+    const muteBtn = screen.getByRole('button', { name: /Mute microphone/i });
+    assert.match(muteBtn.getAttribute('title') || '', /Voice status: Mic ended/);
+  });
+  assert.ok(
+    sockA.emitted.some(
+      (e) => e.event === 'voice:mute' && (e.payload as { muted?: boolean } | undefined)?.muted === true
+    )
+  );
 });
