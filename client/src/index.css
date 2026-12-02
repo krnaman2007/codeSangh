@@ -253,6 +253,35 @@ html:has(.marketing-scroll) {
   margin-top: 6px;
 }
 
+.devsync-breakpoint-disabled-glyph {
+  background: #6b7280;
+  border-radius: 50%;
+  width: 9px !important;
+  height: 9px !important;
+  margin-left: 5px;
+  margin-top: 6px;
+  opacity: 0.7;
+}
+
+.devsync-breakpoint-conditional-glyph {
+  background: #f59e0b;
+  border: 1.5px solid #fef08a;
+  border-radius: 50%;
+  width: 10px !important;
+  height: 10px !important;
+  margin-left: 5px;
+  margin-top: 6px;
+}
+
+.devsync-breakpoint-logpoint-glyph {
+  background: #38bdf8;
+  transform: rotate(45deg);
+  width: 8px !important;
+  height: 8px !important;
+  margin-left: 6px;
+  margin-top: 7px;
+}
+
 .devsync-debug-active-line {
   background: rgba(234, 179, 8, 0.14);
 }

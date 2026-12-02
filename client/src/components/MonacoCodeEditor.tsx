@@ -111,10 +111,13 @@ interface MonacoCodeEditorProps {
       insertAtCursor: (fileId: string, text: string) => boolean;
       undo: (fileId: string) => boolean;
       getCurrentLine: () => number | null;
+      revealLine: (fileId: string, lineNumber: number) => boolean;
     } | null
   ) => void;
   previewAssetFiles?: Record<string, string | undefined>;
-  breakpoints?: number[];
+  breakpoints?: Array<
+    number | { line: number; condition?: string | null; logMessage?: string | null; enabled?: boolean }
+  >;
   activeDebugLine?: number | null;
   yjsManagedFileIds?: Set<string>;
   inlineSuggestionsEnabled?: boolean;
@@ -286,6 +289,15 @@ export function MonacoCodeEditor({
         return true;
       },
       getCurrentLine: () => editor.getPosition()?.lineNumber ?? null,
+      revealLine: (fileId, lineNumber) => {
+        const model = modelsRef.current.get(fileId);
+        if (!model || editor.getModel() !== model) return false;
+        const safeLine = Math.max(1, lineNumber);
+        editor.revealLineInCenter(safeLine);
+        editor.setPosition({ lineNumber: safeLine, column: 1 });
+        editor.focus();
+        return true;
+      },
     });
 
     const contentDisposable = editor.onDidChangeModelContent(() => {
@@ -517,14 +529,42 @@ export function MonacoCodeEditor({
   // Sync breakpoint & debug line decorations
   useEffect(() => {
     if (!decorationsRef.current || !activeFile) return;
-    const nextDecorations: monaco.editor.IModelDeltaDecoration[] = breakpoints.map((line) => ({
-      range: new monaco.Range(line, 1, line, 1),
-      options: {
-        isWholeLine: false,
-        glyphMarginClassName: 'devsync-breakpoint-glyph',
-        glyphMarginHoverMessage: { value: `Breakpoint at line ${line}` },
-      },
-    }));
+    const nextDecorations: monaco.editor.IModelDeltaDecoration[] = breakpoints.map((bp) => {
+      const item =
+        typeof bp === 'number'
+          ? { line: bp, condition: null, logMessage: null, enabled: true }
+          : {
+              line: bp.line,
+              condition: bp.condition ?? null,
+              logMessage: bp.logMessage ?? null,
+              enabled: bp.enabled !== false,
+            };
+
+      const glyphClass = !item.enabled
+        ? 'devsync-breakpoint-disabled-glyph'
+        : item.logMessage
+          ? 'devsync-breakpoint-logpoint-glyph'
+          : item.condition
+            ? 'devsync-breakpoint-conditional-glyph'
+            : 'devsync-breakpoint-glyph';
+
+      const hoverText = !item.enabled
+        ? `Disabled breakpoint at line ${item.line}`
+        : item.logMessage
+          ? `Logpoint at line ${item.line}: ${item.logMessage}`
+          : item.condition
+            ? `Conditional breakpoint at line ${item.line}: ${item.condition}`
+            : `Breakpoint at line ${item.line}`;
+
+      return {
+        range: new monaco.Range(item.line, 1, item.line, 1),
+        options: {
+          isWholeLine: false,
+          glyphMarginClassName: glyphClass,
+          glyphMarginHoverMessage: { value: hoverText },
+        },
+      };
+    });
 
     if (activeDebugLine && activeDebugLine > 0) {
       nextDecorations.push({

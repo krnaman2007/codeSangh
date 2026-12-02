@@ -11,11 +11,11 @@ const WINDOWS_PIPE_RE = /^(?:\/\/|\\\\)\.[\\/]pipe[\\/]/i;
 
 export function getCandidateUnixSockets(homeDir = os.homedir()) {
   return [
-    path.join(homeDir, '.docker/run/docker.sock'),
+    path.posix.join(homeDir, '.docker/run/docker.sock'),
     '/var/run/docker.sock',
-    path.join(homeDir, '.orbstack/run/docker.sock'),
-    path.join(homeDir, '.colima/default/docker.sock'),
-    path.join(homeDir, '.rd/docker.sock'),
+    path.posix.join(homeDir, '.orbstack/run/docker.sock'),
+    path.posix.join(homeDir, '.colima/default/docker.sock'),
+    path.posix.join(homeDir, '.rd/docker.sock'),
   ];
 }
 

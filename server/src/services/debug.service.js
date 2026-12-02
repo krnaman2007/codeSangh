@@ -322,11 +322,33 @@ function createSingleDockerfileTar(content) {
 }
 
 const DEFAULT_DAP_DOCKERFILES = {
+  javascript: {
+    tag: 'devsync-dap-node:20',
+    dockerfile: [
+      'FROM node:20-bookworm-slim',
+      'RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*',
+      'RUN mkdir -p /opt/devsync/dap/js-debug && curl -fsSL https://github.com/microsoft/vscode-js-debug/releases/download/v1.96.0/js-debug-dap-v1.96.0.tar.gz | tar -xz -C /opt/devsync/dap/js-debug --strip-components=1',
+      'RUN id -u dev >/dev/null 2>&1 || useradd -m -u 1000 dev',
+      'WORKDIR /workspace',
+      'USER dev',
+    ].join('\n'),
+  },
   python: {
     tag: 'devsync-dap-python:3.12',
     dockerfile: [
       'FROM python:3.12-slim',
       'RUN useradd -m -u 1000 dev && pip install --no-cache-dir debugpy',
+      'WORKDIR /workspace',
+      'USER dev',
+    ].join('\n'),
+  },
+  java: {
+    tag: 'devsync-dap-java:21',
+    dockerfile: [
+      'FROM eclipse-temurin:21-jdk',
+      'RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*',
+      'RUN mkdir -p /opt/devsync/dap && curl -fsSL -o /opt/devsync/dap/java-debug.jar https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.core/0.53.1/com.microsoft.java.debug.core-0.53.1.jar',
+      'RUN useradd -m -u 1000 dev',
       'WORKDIR /workspace',
       'USER dev',
     ].join('\n'),
@@ -341,6 +363,53 @@ const DEFAULT_DAP_DOCKERFILES = {
     ].join('\n'),
   },
 };
+
+async function imageHasDapAdapter(projectId, imageTag, language) {
+  if (
+    activeDeps.ensureIsolatedProjectContainer !== defaultDeps.ensureIsolatedProjectContainer ||
+    typeof activeDeps.docker?.getContainer !== 'function'
+  ) {
+    return true;
+  }
+
+  const checkCmd =
+    language === 'python'
+      ? ['python3', '-c', 'import debugpy']
+      : language === 'cpp'
+        ? ['sh', '-c', 'command -v gdb >/dev/null 2>&1']
+        : language === 'javascript'
+          ? ['test', '-f', '/opt/devsync/dap/js-debug/src/dapDebugServer.js']
+          : language === 'java'
+            ? ['test', '-f', '/opt/devsync/dap/java-debug.jar']
+            : null;
+  if (!checkCmd) return true;
+
+  try {
+    const container = activeDeps.docker.getContainer(`devsync-${projectId}`);
+    const info = await container.inspect();
+    if (info?.State?.Running && info?.Config?.Image === imageTag) {
+      const exec = await container.exec({
+        Cmd: checkCmd,
+        AttachStdout: false,
+        AttachStderr: false,
+        Tty: false,
+        User: 'dev',
+      });
+      const stream = await exec.start({ hijack: false });
+      await new Promise((resolve) => {
+        stream.on('end', resolve);
+        stream.on('close', resolve);
+        stream.on('error', resolve);
+        stream.resume?.();
+      });
+      const inspectExec = await exec.inspect();
+      return (inspectExec?.ExitCode ?? 1) === 0;
+    }
+  } catch {
+    // Fall through to default debug image if check cannot confirm adapter presence
+  }
+  return false;
+}
 
 async function ensureDefaultDebugImageReady(language, fallbackImage) {
   const spec = DEFAULT_DAP_DOCKERFILES[language];
@@ -493,6 +562,7 @@ async function refreshStoppedInspection(runtime, threadId = 1) {
   runtime.state.callStack = callStack;
 
   const variables = {};
+  const variableItems = [];
   const scopesList = [];
   const topFrameId = callStack[0]?.id;
 
@@ -528,7 +598,15 @@ async function refreshStoppedInspection(runtime, threadId = 1) {
                 ? `<${v.type}>`
                 : '(object)'
               : '';
-          variables[v.name] = truncateString(displayVal);
+          const truncated = truncateString(displayVal);
+          variables[v.name] = truncated;
+          variableItems.push({
+            name: v.name,
+            value: truncated,
+            type: v.type || null,
+            variablesReference: v.variablesReference || 0,
+            evaluateName: v.evaluateName || null,
+          });
         }
       }
     }
@@ -551,6 +629,7 @@ async function refreshStoppedInspection(runtime, threadId = 1) {
 
   runtime.state.scopes = scopesList;
   runtime.state.variables = variables;
+  runtime.state.variableItems = variableItems;
   runtime.state.watchResults = watchResults;
   runtime.state.status = 'paused';
 
@@ -604,7 +683,7 @@ function handleInboundDapMessage(runtime, msg) {
   if (event === 'stopped') {
     const threadId = body?.threadId || 1;
     runtime.state.activeThreadId = threadId;
-    runtime.commandQueue = runtime.commandQueue.then(async () => {
+    const stopTask = runtime.commandQueue.then(async () => {
       if (runtime.ended) return;
       await refreshStoppedInspection(runtime, threadId);
       emitToDebugRoom(null, runtime.sessionId, runtime.projectId, 'debug:event', {
@@ -617,11 +696,13 @@ function handleInboundDapMessage(runtime, msg) {
           callStack: runtime.state.callStack,
           scopes: runtime.state.scopes,
           variables: runtime.state.variables,
+          variableItems: runtime.state.variableItems,
           watchResults: runtime.state.watchResults,
         },
         by: runtime.lastActorName || null,
       });
     });
+    runtime.commandQueue = stopTask.catch(() => {});
     return;
   }
 
@@ -631,6 +712,7 @@ function handleInboundDapMessage(runtime, msg) {
     runtime.state.callStack = [];
     runtime.state.scopes = [];
     runtime.state.variables = {};
+    runtime.state.variableItems = [];
     updateDebugSessionState(runtime.sessionId, runtime.projectId, {
       status: 'running',
       currentLine: null,
@@ -831,10 +913,13 @@ export async function startDapSession({
     stopOnEntry,
   });
 
-  const imageTag =
-    projectEnv?.configured && projectEnv.status === 'ready' && projectEnv.imageTag
-      ? projectEnv.imageTag
-      : await ensureDefaultDebugImageReady(file.language, getDefaultDebugImage(file.language));
+  const hasCustomImage =
+    Boolean(projectEnv?.configured && projectEnv.status === 'ready' && projectEnv.imageTag) &&
+    (await imageHasDapAdapter(projectId, projectEnv.imageTag, file.language));
+
+  const imageTag = hasCustomImage
+    ? projectEnv.imageTag
+    : await ensureDefaultDebugImageReady(file.language, getDefaultDebugImage(file.language));
   const envVars = projectEnv?.configured ? projectEnv.envVars || {} : {};
   const envList = Object.entries(envVars).map(([k, v]) => `${k}=${String(v)}`);
 
@@ -886,6 +971,7 @@ export async function startDapSession({
       callStack: [],
       scopes: [],
       variables: {},
+      variableItems: [],
       watchExpressions: [],
       watchResults: {},
       outputTail: '',
@@ -1037,7 +1123,7 @@ export async function sendSerializedDapCommand(sessionId, { command, arguments: 
   resetDebugIdleTimer(runtime);
 
   let resultPayload = null;
-  runtime.commandQueue = runtime.commandQueue.then(async () => {
+  const commandTask = runtime.commandQueue.then(async () => {
     if (runtime.ended) {
       throw new ApiError(404, 'NOT_FOUND', 'Debug session has ended.');
     }
@@ -1192,8 +1278,9 @@ export async function sendSerializedDapCommand(sessionId, { command, arguments: 
       };
     }
   });
+  runtime.commandQueue = commandTask.catch(() => {});
 
-  await runtime.commandQueue;
+  await commandTask;
   return resultPayload;
 }
 
@@ -1332,7 +1419,7 @@ export async function recoverInterruptedRuntimeState() {
 }
 
 export async function shutdownAllDebugRuntimes() {
-  const entries = Array.from(activeRuntimes.entries());
+  const entries = Array.from(dapRuntimes.entries());
   await Promise.all(
     entries.map(([sid, runtime]) =>
       stopDapSession(sid, runtime.projectId, { reason: 'server_shutdown' }).catch(() => {})

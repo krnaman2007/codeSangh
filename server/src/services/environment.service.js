@@ -200,6 +200,23 @@ export function dockerfileFor(spec) {
     lines.push(`RUN ${spec.setupCommand}`);
   }
 
+  // Install language DAP debugger support so M1 Collaborative Debugging works in custom M3 images
+  if (spec.runtime === 'python') {
+    lines.push('RUN pip install --no-cache-dir debugpy');
+  } else if (spec.runtime === 'cpp') {
+    lines.push(
+      'RUN apt-get update && apt-get install -y --no-install-recommends gdb && rm -rf /var/lib/apt/lists/*'
+    );
+  } else if (spec.runtime === 'node') {
+    lines.push(
+      'RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/* && mkdir -p /opt/devsync/dap/js-debug && curl -fsSL https://github.com/microsoft/vscode-js-debug/releases/download/v1.96.0/js-debug-dap-v1.96.0.tar.gz | tar -xz -C /opt/devsync/dap/js-debug --strip-components=1'
+    );
+  } else if (spec.runtime === 'java') {
+    lines.push(
+      'RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/* && mkdir -p /opt/devsync/dap && curl -fsSL -o /opt/devsync/dap/java-debug.jar https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.core/0.53.1/com.microsoft.java.debug.core-0.53.1.jar'
+    );
+  }
+
   lines.push('USER dev');
   return lines.join('\n');
 }

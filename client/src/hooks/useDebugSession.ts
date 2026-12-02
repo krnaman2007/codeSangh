@@ -47,7 +47,18 @@ export type DapCommandName =
   | 'stepOut'
   | 'pause'
   | 'restart'
-  | 'evaluate';
+  | 'evaluate'
+  | 'variables'
+  | 'scopes'
+  | 'stackTrace';
+
+export interface DebugVariableItem {
+  name: string;
+  value: string;
+  type?: string | null;
+  variablesReference: number;
+  evaluateName?: string | null;
+}
 
 export interface UseDebugSessionOptions {
   projectId: string;
@@ -74,6 +85,7 @@ export interface UseDebugSessionResult {
   displayedLine: number | null;
   displayedStack: DebugStackFrame[];
   displayedVariables: Record<string, unknown>;
+  variableItems: DebugVariableItem[];
   liveScopes: DebugScopeInfo[];
   watchExprs: string[];
   watchResults: Record<string, string>;
@@ -139,6 +151,7 @@ export function useDebugSession({
   const [isJoining, setIsJoining] = useState(false);
   const [participants, setParticipants] = useState<DebugParticipant[]>([]);
   const [liveVariables, setLiveVariables] = useState<Record<string, unknown>>({});
+  const [variableItems, setVariableItems] = useState<DebugVariableItem[]>([]);
   const [liveScopes, setLiveScopes] = useState<DebugScopeInfo[]>([]);
   const [liveStack, setLiveStack] = useState<DebugStackFrame[]>([]);
   const [liveLine, setLiveLine] = useState<number | null>(null);
@@ -225,6 +238,7 @@ export function useDebugSession({
     setIsJoining(false);
     setParticipants([]);
     setLiveVariables({});
+    setVariableItems([]);
     setLiveScopes([]);
     setLiveStack([]);
     setLiveLine(null);
@@ -249,6 +263,7 @@ export function useDebugSession({
       setIsJoining(false);
       setParticipants([]);
       setLiveVariables({});
+      setVariableItems([]);
       setLiveScopes([]);
       setLiveStack([]);
       setLiveLine(null);
@@ -307,6 +322,7 @@ export function useDebugSession({
             status?: string;
             currentLine?: number | null;
             variables?: Record<string, unknown>;
+            variableItems?: DebugVariableItem[];
             scopes?: DebugScopeInfo[];
             callStack?: DebugStackFrame[];
             watchExpressions?: string[];
@@ -332,6 +348,7 @@ export function useDebugSession({
             if (ack.state.status) setLiveStatus(ack.state.status);
             if (ack.state.currentLine !== undefined) setLiveLine(ack.state.currentLine);
             if (ack.state.variables) setLiveVariables(ack.state.variables);
+            if (Array.isArray(ack.state.variableItems)) setVariableItems(ack.state.variableItems);
             if (ack.state.scopes) setLiveScopes(ack.state.scopes);
             if (ack.state.callStack) setLiveStack(ack.state.callStack);
             if (ack.state.watchExpressions) setWatchExprs(ack.state.watchExpressions);
@@ -387,6 +404,11 @@ export function useDebugSession({
         if (body.variables && typeof body.variables === 'object') {
           setLiveVariables(body.variables as Record<string, unknown>);
         }
+        if (Array.isArray(body.variableItems)) {
+          setVariableItems(body.variableItems as DebugVariableItem[]);
+        } else {
+          setVariableItems([]);
+        }
         if (body.watchResults && typeof body.watchResults === 'object') {
           setWatchResults(body.watchResults as Record<string, string>);
         }
@@ -401,6 +423,7 @@ export function useDebugSession({
         setLiveStack([]);
         setLiveScopes([]);
         setLiveVariables({});
+        setVariableItems([]);
         const actor = payload.by ? ` by ${payload.by}` : '';
         appendEntry('event', `[Running] Continued${actor}`);
       } else if (payload.event === 'output') {
@@ -443,6 +466,7 @@ export function useDebugSession({
       setLiveStack([]);
       setLiveScopes([]);
       setLiveVariables({});
+      setVariableItems([]);
       setLastEndedSummary({
         reason: payload?.reason,
         exitCode: payload?.exitCode,
@@ -694,6 +718,7 @@ export function useDebugSession({
     displayedLine,
     displayedStack,
     displayedVariables,
+    variableItems,
     liveScopes,
     watchExprs,
     watchResults,
