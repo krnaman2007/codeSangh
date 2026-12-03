@@ -327,8 +327,13 @@ export function MonacoCodeEditor({
     editorCleanupRef.current = () => {
       onRegisterEditorActionsRef.current?.(null);
       for (const d of disposables) d?.dispose();
+      if (editor.getModel()) {
+        editor.setModel(null);
+      }
       for (const model of modelsRef.current.values()) {
-        model.dispose();
+        if (!model.isDisposed()) {
+          model.dispose();
+        }
       }
       modelsRef.current.clear();
       editor.dispose();
@@ -466,7 +471,9 @@ export function MonacoCodeEditor({
         if (editorRef.current?.getModel() === model) {
           editorRef.current.setModel(null);
         }
-        model.dispose();
+        if (!model.isDisposed()) {
+          model.dispose();
+        }
         modelsRef.current.delete(id);
       }
     }

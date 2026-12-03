@@ -17,6 +17,7 @@ export interface YjsDocumentEntry {
   undoManager: Y.UndoManager;
   awareness: Awareness;
   binding: MonacoBinding | null;
+  destroyed?: boolean;
 }
 
 export interface YjsUserAwarenessState {
@@ -116,7 +117,20 @@ export class YjsWorkspaceManager {
       color,
     });
 
+    const entry: YjsDocumentEntry = {
+      fileId,
+      doc,
+      yText,
+      undoManager,
+      awareness,
+      binding: null,
+      destroyed: false,
+    };
+
+    this.entries.set(fileId, entry);
+
     doc.on('update', (update: Uint8Array, origin: unknown) => {
+      if (entry.destroyed) return;
       const normalizedOrigin: YjsChangeOrigin =
         origin === 'sync' ? 'sync' : origin === 'remote' ? 'remote' : 'local';
       this.emitContentChange(fileId, yText, normalizedOrigin);
@@ -136,7 +150,7 @@ export class YjsWorkspaceManager {
         }: { added: number[]; updated: number[]; removed: number[] },
         origin: unknown
       ) => {
-        if (origin === 'remote') return;
+        if (entry.destroyed || origin === 'remote') return;
         const changed = added.concat(updated, removed);
         if (changed.length > 0) {
           this.callbacks
@@ -145,17 +159,6 @@ export class YjsWorkspaceManager {
         }
       }
     );
-
-    const entry: YjsDocumentEntry = {
-      fileId,
-      doc,
-      yText,
-      undoManager,
-      awareness,
-      binding: null,
-    };
-
-    this.entries.set(fileId, entry);
 
     // Flush any remote updates or awareness states received before local doc creation
     const bufferedUpdates = this.pendingRemoteUpdates.get(fileId);
@@ -394,21 +397,31 @@ export class YjsWorkspaceManager {
         d?.dispose();
       }
       extraDisposables.length = 0;
-      entry.awareness.off('change', refreshCursorStyles);
       cursorStyles.remove();
-      if (entry.awareness) {
-        entry.awareness.setLocalStateField('selection', null);
+      if (!entry.destroyed) {
+        try {
+          entry.awareness.off('change', refreshCursorStyles);
+          entry.awareness.setLocalStateField('selection', null);
+        } catch {
+          // Ignore if awareness already destroyed
+        }
       }
       if (activeBinding && entry.binding === activeBinding) {
-        const prevDecorations = (
-          activeBinding as unknown as {
-            _decorations?: Map<monaco.editor.IStandaloneCodeEditor, string[]>;
+        try {
+          const prevDecorations = (
+            activeBinding as unknown as {
+              _decorations?: Map<monaco.editor.IStandaloneCodeEditor, string[]>;
+            }
+          )._decorations?.get(editor);
+          if (prevDecorations?.length && !model.isDisposed()) {
+            editor.deltaDecorations(prevDecorations, []);
           }
-        )._decorations?.get(editor);
-        if (prevDecorations?.length && !model.isDisposed()) {
-          editor.deltaDecorations(prevDecorations, []);
+          if (!entry.destroyed) {
+            activeBinding.destroy();
+          }
+        } catch {
+          // Ignore binding teardown errors on disposed models/docs
         }
-        activeBinding.destroy();
         entry.binding = null;
       }
     };
@@ -420,10 +433,15 @@ export class YjsWorkspaceManager {
     this.callbacks.delete(fileId);
     const entry = this.entries.get(fileId);
     if (!entry) return;
-    entry.binding?.destroy();
+    entry.destroyed = true;
+    this.entries.delete(fileId);
+    try {
+      entry.binding?.destroy();
+    } catch {
+      // Ignore if model already disposed
+    }
     entry.awareness.destroy();
     entry.doc.destroy();
-    this.entries.delete(fileId);
   }
 
   destroyAll(): void {
