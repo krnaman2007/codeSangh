@@ -298,6 +298,187 @@ export function getTerminalSessionState(socketId) {
   };
 }
 
+const CONTAINER_RUN_SCRIPT = `#!/bin/sh
+set -e
+target=""
+stdin_val=""
+has_stdin=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --stdin)
+      stdin_val="$2"
+      has_stdin=1
+      shift 2
+      ;;
+    --stdin=*)
+      stdin_val="\${1#--stdin=}"
+      has_stdin=1
+      shift
+      ;;
+    *)
+      if [ -z "$target" ]; then
+        target="$1"
+      fi
+      shift
+      ;;
+  esac
+done
+if [ -z "$target" ]; then
+  echo "Usage: run <file> [--stdin \\"input\\"]" >&2
+  exit 1
+fi
+if [ ! -f "$target" ]; then
+  echo "run: $target: File not found" >&2
+  exit 1
+fi
+exec_with_stdin() {
+  if [ "$has_stdin" -eq 1 ]; then
+    printf '%s' "$stdin_val" | "$@"
+  else
+    "$@"
+  fi
+}
+case "$target" in
+  *.py)
+    if command -v python3 >/dev/null 2>&1; then exec_with_stdin python3 "$target"; else exec_with_stdin python "$target"; fi
+    ;;
+  *.js)
+    exec_with_stdin node "$target"
+    ;;
+  *.cpp|*.cc|*.cxx)
+    out="/tmp/.devsync-run-$$"
+    g++ "$target" -o "$out" && exec_with_stdin "$out"
+    rc=$?
+    rm -f "$out"
+    exit $rc
+    ;;
+  *.java)
+    dir=$(dirname "$target")
+    cls=$(basename "$target" .java)
+    javac -d /tmp "$target" && exec_with_stdin java -cp "/tmp:$dir" "$cls"
+    ;;
+  *)
+    echo "run: unsupported file type: $target" >&2
+    exit 1
+    ;;
+esac
+`;
+
+async function ensureContainerRunHelper(container, user = 'dev') {
+  try {
+    const encoded = Buffer.from(CONTAINER_RUN_SCRIPT, 'utf8').toString('base64');
+    const setupExec = await container.exec({
+      Cmd: [
+        '/bin/sh',
+        '-c',
+        `mkdir -p /tmp/.devsync-bin && printf '%s' '${encoded}' | base64 -d > /tmp/.devsync-bin/run && chmod 755 /tmp/.devsync-bin/run`,
+      ],
+      AttachStdout: false,
+      AttachStderr: false,
+      Tty: false,
+      User: user,
+    });
+    await setupExec.start({});
+  } catch {
+    // Non-fatal: container shell still works with native commands
+  }
+}
+
+async function runVirtualFile(session, targetArg, stdin, promptBefore, cmdLabel = 'run') {
+  if (!targetArg) {
+    return {
+      text: `Usage: ${cmdLabel} <file> [--stdin "input"]`,
+      isError: true,
+      clear: false,
+      prompt: promptBefore,
+    };
+  }
+
+  const targetPath = normalizeVirtualPath(session.cwd, targetArg);
+  const tree = await buildProjectTreeIndex(session.projectId);
+  const node = tree.nodeByPath.get(targetPath);
+  if (!node || node.type !== 'file') {
+    return {
+      text: `${cmdLabel}: ${targetArg}: File not found`,
+      isError: true,
+      clear: false,
+      prompt: promptBefore,
+    };
+  }
+
+  try {
+    const { execution, langConfig } = await activeDeps.executeFilePipeline({
+      projectId: session.projectId,
+      fileId: node.id,
+      userId: session.userId,
+      userName: session.userName,
+      stdin,
+      fileNode: node,
+    });
+
+    const parts = [
+      `[${langConfig.label} · ${execution.backend}] Running ${targetPath}...`,
+    ];
+    if (execution.stdout) parts.push(execution.stdout.replace(/\r?\n/g, '\r\n').replace(/\r\n$/, ''));
+    if (execution.compileOutput) {
+      parts.push(`\x1b[33m${execution.compileOutput.replace(/\r?\n/g, '\r\n').replace(/\r\n$/, '')}\x1b[0m`);
+    }
+    if (execution.stderr) {
+      parts.push(`\x1b[31m${execution.stderr.replace(/\r?\n/g, '\r\n').replace(/\r\n$/, '')}\x1b[0m`);
+    }
+    const timeSec =
+      execution.time !== null && execution.time !== undefined
+        ? ` (${Number(execution.time).toFixed(2)}s)`
+        : '';
+    const exitCode = execution.exitCode ?? (execution.status === 'success' ? 0 : 1);
+    if (execution.status === 'success') {
+      parts.push(`\x1b[32m✓ exited with code ${exitCode}${timeSec}\x1b[0m`);
+    } else {
+      parts.push(
+        `\x1b[31m✗ ${execution.statusDescription || execution.status} (code ${exitCode})${timeSec}\x1b[0m`
+      );
+    }
+
+    return {
+      text: parts.join('\r\n'),
+      isError: execution.status !== 'success',
+      clear: false,
+      prompt: promptBefore,
+      execution,
+    };
+  } catch (err) {
+    const code = err?.code || 'EXECUTION_FAILED';
+    const msg = err?.message || 'Execution failed';
+    return {
+      text: `\x1b[31m[${code}] ${msg}\x1b[0m`,
+      isError: true,
+      clear: false,
+      prompt: promptBefore,
+    };
+  }
+}
+
+function parseRunArgs(args) {
+  let targetArg = null;
+  let stdin = '';
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === '--stdin' && i + 1 < args.length) {
+      stdin = args[i + 1];
+      i += 1;
+    } else if (a.startsWith('--stdin=')) {
+      stdin = a.slice('--stdin='.length);
+    } else if ((a === '-o' || a === '--output') && i + 1 < args.length) {
+      i += 1;
+    } else if (a.startsWith('-')) {
+      continue;
+    } else if (!targetArg) {
+      targetArg = a;
+    }
+  }
+  return { targetArg, stdin };
+}
+
 async function executeVirtualCommand(session, rawLine, role) {
   const trimmed = rawLine.trim();
   const promptBefore = formatPrompt(session.projectSlug, session.cwd);
@@ -329,7 +510,11 @@ async function executeVirtualCommand(session, rawLine, role) {
           '  pwd                          Print current working directory',
           '  cat <file>                   Print live file contents',
           '  tree [path]                  Display folder tree',
-          '  run <file> [--stdin "text"]  Execute a file via Execution Pipeline',
+          '  run <file> [--stdin "text"]  Execute a file (.py, .js, .java, .cpp)',
+          '  python / python3 <file>      Execute a Python file',
+          '  node <file>                  Execute a JavaScript file',
+          '  java <file>                  Execute a Java file',
+          '  g++ <file>                   Compile and run a C++ file',
           '  echo <text...>               Print arguments to output',
           '  history                      Show session command history',
           '  whoami                       Show current user & role',
@@ -507,91 +692,21 @@ async function executeVirtualCommand(session, rawLine, role) {
     }
 
     case 'run': {
-      let targetArg = null;
-      let stdin = '';
-      for (let i = 0; i < args.length; i += 1) {
-        const a = args[i];
-        if (a === '--stdin' && i + 1 < args.length) {
-          stdin = args[i + 1];
-          i += 1;
-        } else if (a.startsWith('--stdin=')) {
-          stdin = a.slice('--stdin='.length);
-        } else if (!targetArg) {
-          targetArg = a;
-        }
-      }
+      const { targetArg, stdin } = parseRunArgs(args);
+      return runVirtualFile(session, targetArg, stdin, promptBefore, 'run');
+    }
 
-      if (!targetArg) {
-        return {
-          text: 'Usage: run <file> [--stdin "input"]',
-          isError: true,
-          clear: false,
-          prompt: promptBefore,
-        };
-      }
-
-      const targetPath = normalizeVirtualPath(session.cwd, targetArg);
-      const tree = await buildProjectTreeIndex(session.projectId);
-      const node = tree.nodeByPath.get(targetPath);
-      if (!node || node.type !== 'file') {
-        return {
-          text: `run: ${targetArg}: File not found`,
-          isError: true,
-          clear: false,
-          prompt: promptBefore,
-        };
-      }
-
-      try {
-        const { execution, langConfig } = await activeDeps.executeFilePipeline({
-          projectId: session.projectId,
-          fileId: node.id,
-          userId: session.userId,
-          userName: session.userName,
-          stdin,
-          fileNode: node,
-        });
-
-        const parts = [
-          `[${langConfig.label} · ${execution.backend}] Running ${targetPath}...`,
-        ];
-        if (execution.stdout) parts.push(execution.stdout.replace(/\r?\n/g, '\r\n').replace(/\r\n$/, ''));
-        if (execution.compileOutput) {
-          parts.push(`\x1b[33m${execution.compileOutput.replace(/\r?\n/g, '\r\n').replace(/\r\n$/, '')}\x1b[0m`);
-        }
-        if (execution.stderr) {
-          parts.push(`\x1b[31m${execution.stderr.replace(/\r?\n/g, '\r\n').replace(/\r\n$/, '')}\x1b[0m`);
-        }
-        const timeSec =
-          execution.time !== null && execution.time !== undefined
-            ? ` (${Number(execution.time).toFixed(2)}s)`
-            : '';
-        const exitCode = execution.exitCode ?? (execution.status === 'success' ? 0 : 1);
-        if (execution.status === 'success') {
-          parts.push(`\x1b[32m✓ exited with code ${exitCode}${timeSec}\x1b[0m`);
-        } else {
-          parts.push(
-            `\x1b[31m✗ ${execution.statusDescription || execution.status} (code ${exitCode})${timeSec}\x1b[0m`
-          );
-        }
-
-        return {
-          text: parts.join('\r\n'),
-          isError: execution.status !== 'success',
-          clear: false,
-          prompt: promptBefore,
-          execution,
-        };
-      } catch (err) {
-        const code = err?.code || 'EXECUTION_FAILED';
-        const msg = err?.message || 'Execution failed';
-        return {
-          text: `\x1b[31m[${code}] ${msg}\x1b[0m`,
-          isError: true,
-          clear: false,
-          prompt: promptBefore,
-        };
-      }
+    case 'python':
+    case 'python3':
+    case 'node':
+    case 'java':
+    case 'g++': {
+      const { targetArg, stdin } = parseRunArgs(args);
+      const resolvedArg =
+        cmd === 'java' && targetArg && !targetArg.includes('.')
+          ? `${targetArg}.java`
+          : targetArg;
+      return runVirtualFile(session, resolvedArg, stdin, promptBefore, cmd);
     }
 
     default:
@@ -678,6 +793,14 @@ export function registerTerminalHandlers(socket, resolveSocketRole) {
               projectEnv,
               workspaceDir
             );
+            await ensureContainerRunHelper(container, projectEnv.containerUser || 'dev');
+
+            const containerEnvEntries = Object.entries(projectEnv.envVars || {}).map(
+              ([k, v]) => `${k}=${v}`
+            );
+            containerEnvEntries.push(
+              'PATH=/tmp/.devsync-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+            );
 
             const exec = await container.exec({
               Cmd: ['/bin/sh'],
@@ -685,9 +808,9 @@ export function registerTerminalHandlers(socket, resolveSocketRole) {
               AttachStdout: true,
               AttachStderr: true,
               Tty: true,
-              User: 'dev',
+              User: projectEnv.containerUser || 'dev',
               WorkingDir: '/workspace',
-              Env: Object.entries(projectEnv.envVars || {}).map(([k, v]) => `${k}=${v}`),
+              Env: containerEnvEntries,
             });
 
             const stream = await exec.start({ hijack: true, stdin: true, Tty: true });
