@@ -19,11 +19,11 @@ const DemoWorkspaceShell = lazy(() =>
 );
 
 const ROUTE_TITLES: Record<string, string> = {
-  '/': 'DevSync — Collaborative Browser IDE',
-  '/login': 'Sign In | DevSync',
-  '/register': 'Create Account | DevSync',
-  '/dashboard': 'Dashboard | DevSync',
-  '/demo': 'Live Demo Workspace | DevSync',
+  '/': 'CodeSangh — Collaborative Browser IDE',
+  '/login': 'Sign In | CodeSangh',
+  '/register': 'Create Account | CodeSangh',
+  '/dashboard': 'Dashboard | CodeSangh',
+  '/demo': 'Live Demo Workspace | CodeSangh',
 };
 
 function RouteFallback() {
@@ -48,10 +48,10 @@ function DocumentTitleManager() {
 
   useEffect(() => {
     if (pathname.startsWith('/project/')) {
-      document.title = 'Workspace | DevSync';
+      document.title = 'Workspace | CodeSangh';
       return;
     }
-    document.title = ROUTE_TITLES[pathname] ?? 'Page Not Found | DevSync';
+    document.title = ROUTE_TITLES[pathname] ?? 'Page Not Found | CodeSangh';
   }, [pathname]);
 
   return null;

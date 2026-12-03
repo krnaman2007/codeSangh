@@ -410,7 +410,7 @@ export function processTerminalCommand(
     case 'help':
       return {
         outputLines: [
-          'Available DevSync terminal commands:',
+          'Available CodeSangh terminal commands:',
           '  ls               List files and folders in this project',
           '  pwd              Print current project workspace path',
           '  cat <file>       Display file source contents',
@@ -509,7 +509,7 @@ export function processTerminalCommand(
 
     default:
       return {
-        outputLines: [`devsync: command not found: ${cmd}. Type "help" for available commands.`],
+        outputLines: [`codesangh: command not found: ${cmd}. Type "help" for available commands.`],
         isError: true,
       };
   }

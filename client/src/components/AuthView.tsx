@@ -150,7 +150,7 @@ export function AuthView({ initialMode }: AuthViewProps) {
       pushToast(
         mode === 'login'
           ? `Signed in as ${authenticatedUser.name}`
-          : `Welcome to DevSync, ${authenticatedUser.name}`,
+          : `Welcome to CodeSangh, ${authenticatedUser.name}`,
         'success'
       );
       navigate(returnTo, { replace: true });
@@ -186,7 +186,7 @@ export function AuthView({ initialMode }: AuthViewProps) {
           className="inline-flex items-center gap-2 text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-mechanical"
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.5} />
-          <span>Back to DevSync</span>
+          <span>Back to CodeSangh</span>
         </Link>
         <Link
           to="/demo"
@@ -201,7 +201,7 @@ export function AuthView({ initialMode }: AuthViewProps) {
           <div className="flex items-center gap-2.5 mb-6">
             <BrandLogo size={22} />
             <span className="text-[16px] font-semibold tracking-tight text-[var(--text-primary)]">
-              DevSync
+              CodeSangh
             </span>
           </div>
 

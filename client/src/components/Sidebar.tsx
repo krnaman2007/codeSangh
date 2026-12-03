@@ -91,7 +91,7 @@ export function Sidebar({
             <BrandLogo size={20} />
             {!collapsed && (
               <span className="text-[15px] font-semibold tracking-tight text-[var(--text-primary)] truncate">
-                DevSync
+                CodeSangh
               </span>
             )}
           </div>

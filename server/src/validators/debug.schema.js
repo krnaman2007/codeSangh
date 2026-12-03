@@ -28,7 +28,7 @@ export const startDebugSchema = z.object({
       .default([]),
     args: z.union([z.string(), z.array(z.string())]).optional(),
     stdin: z.string().max(LIMITS.STDIN_MAX_BYTES).optional().default(''),
-    stopOnEntry: z.boolean().optional().default(true),
+    stopOnEntry: z.boolean().optional(),
   }),
 });
 

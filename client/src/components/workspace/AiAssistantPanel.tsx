@@ -623,7 +623,7 @@ export function AiAssistantPanel({
               </span>
               <div className="min-w-0">
                 <p className="text-[12px] font-semibold text-[var(--text-primary)]">
-                  DevSync AI Ready
+                  CodeSangh AI Ready
                 </p>
                 <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
                   {activeFile
@@ -671,7 +671,7 @@ export function AiAssistantPanel({
             >
               <div className="flex items-center justify-between mb-1.5 gap-2">
                 <StatusChip tone={isUser ? 'accent' : 'neutral'}>
-                  {isUser ? 'You' : 'DevSync AI'}
+                  {isUser ? 'You' : 'CodeSangh AI'}
                 </StatusChip>
                 <div className="flex items-center gap-1.5 text-[10px] font-mono text-[var(--text-muted)]">
                   {typeof msg.inputTokens === 'number' && typeof msg.outputTokens === 'number' && (

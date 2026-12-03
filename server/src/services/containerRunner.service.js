@@ -138,6 +138,30 @@ export async function syncProjectWorkspace(projectId, overrideFileRelPath, overr
     await recordDiskState(target, overrideContent);
   }
 
+  async function pruneStale(dir, relPrefix) {
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (SYNC_IGNORE_NAMES.has(entry.name)) continue;
+      if (SYNC_IGNORE_SUFFIXES.some((s) => entry.name.endsWith(s))) continue;
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await pruneStale(fullPath, relPath);
+        if (!expectedPaths.has(relPath)) {
+          const remaining = await fs.promises.readdir(fullPath).catch(() => []);
+          if (remaining.length === 0) {
+            await fs.promises.rmdir(fullPath).catch(() => {});
+          }
+        }
+      } else if (entry.isFile() && !expectedPaths.has(relPath)) {
+        await fs.promises.rm(fullPath, { force: true }).catch(() => {});
+        syncedDiskState.delete(fullPath);
+      }
+    }
+  }
+
+  await pruneStale(workspaceDir, '');
+
   return workspaceDir;
 }
 
@@ -386,6 +410,13 @@ export async function syncWorkspaceToDb(projectId, userId = null, emitTreeFn = n
             syncedDiskState.set(fullPath, { hash: diskHash, mtimeMs: stat.mtimeMs });
           }
         } else {
+          if (syncedDiskState.has(fullPath)) {
+            // File was previously synced from DB and is now missing from DB (renamed or deleted).
+            // Remove the stale disk copy instead of resurrecting it into PostgreSQL.
+            await fs.promises.rm(fullPath, { force: true }).catch(() => {});
+            syncedDiskState.delete(fullPath);
+            continue;
+          }
           if (totalCount >= LIMITS.NODES_PER_PROJECT) {
             skipped.push({ path: relPath, reason: 'node_limit' });
             continue;

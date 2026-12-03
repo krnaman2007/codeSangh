@@ -47,7 +47,7 @@ export function XtermTerminalPanel({
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '') || 'workspace';
-  const promptRef = useRef<string>(`devsync:${slug}:~ $ `);
+  const promptRef = useRef<string>(`codesangh:${slug}:~ $ `);
   const projectIdRef = useRef(projectId);
   projectIdRef.current = projectId;
   const socketRef = useRef<Socket | null>(socket);
@@ -105,7 +105,7 @@ export function XtermTerminalPanel({
 
     if (initializedBannerRef.current !== projectId) {
       initializedBannerRef.current = projectId;
-      term.writeln(`\x1b[1mDevSync Integrated Terminal\x1b[0m — ${projectName}`);
+      term.writeln(`\x1b[1mCodeSangh Integrated Terminal\x1b[0m — ${projectName}`);
       if (!permissions.canUseTerminal) {
         term.writeln('\x1b[33mViewer Mode: terminal input is disabled.\x1b[0m');
       } else {

@@ -83,7 +83,7 @@ export function DashboardPage() {
     id: user?.id ?? '',
     name: user?.name ?? 'Developer',
     email: user?.email ?? '',
-    initials: getInitials(user?.name ?? 'DevSync'),
+    initials: getInitials(user?.name ?? 'CodeSangh'),
     avatarColor: user?.avatarColor,
   };
 

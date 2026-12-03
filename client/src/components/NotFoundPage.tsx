@@ -16,7 +16,7 @@ export function NotFoundPage() {
           className="inline-flex items-center gap-2.5 text-[15px] font-semibold tracking-tight text-[var(--text-primary)]"
         >
           <BrandLogo size={20} />
-          <span>DevSync</span>
+          <span>CodeSangh</span>
         </Link>
       </header>
 
@@ -53,7 +53,7 @@ export function NotFoundPage() {
       </main>
 
       <footer className="text-center text-[12px] text-[var(--text-muted)]">
-        DevSync Collaborative IDE
+        CodeSangh Collaborative IDE
       </footer>
     </div>
   );

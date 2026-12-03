@@ -57,7 +57,7 @@ export function LandingPage({ onGetStarted, onOpenDemo }: LandingPageProps) {
             className="flex items-center gap-2.5 text-[15px] font-semibold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
           >
             <BrandLogo size={20} />
-            <span>DevSync</span>
+            <span>CodeSangh</span>
           </a>
 
           <nav
@@ -391,7 +391,7 @@ export function LandingPage({ onGetStarted, onOpenDemo }: LandingPageProps) {
           <GlassPanel className="p-7 flex flex-col md:flex-row md:items-center md:justify-between gap-6">
             <div>
               <h2 className="text-xl font-semibold tracking-tight text-[var(--text-primary)]">
-                Ready to start coding in DevSync?
+                Ready to start coding in CodeSangh?
               </h2>
               <p className="mt-1 text-[14px] text-[var(--text-secondary)]">
                 Create an account for persistent cloud workspaces, or try the interactive demo
@@ -422,7 +422,7 @@ export function LandingPage({ onGetStarted, onOpenDemo }: LandingPageProps) {
         <div className="max-w-[1200px] mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-[12px] text-[var(--text-muted)]">
           <div className="flex items-center gap-2">
             <BrandLogo size={16} />
-            <span className="text-[var(--text-secondary)] font-medium">DevSync</span>
+            <span className="text-[var(--text-secondary)] font-medium">CodeSangh</span>
             <span aria-hidden="true">·</span>
             <span>Collaborative Browser Development Platform</span>
           </div>

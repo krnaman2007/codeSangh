@@ -43,7 +43,7 @@ export function ProjectErrorState({
           className="inline-flex items-center gap-2 text-[13px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-mechanical"
         >
           <BrandLogo size={20} />
-          <span>DevSync</span>
+          <span>CodeSangh</span>
         </Link>
       </header>
 
@@ -79,7 +79,7 @@ export function ProjectErrorState({
       </main>
 
       <footer className="text-center text-[12px] text-[var(--text-muted)]">
-        DevSync Collaborative IDE
+        CodeSangh Collaborative IDE
       </footer>
     </div>
   );

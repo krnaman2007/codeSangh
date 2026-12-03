@@ -794,7 +794,7 @@ export function GitPanel({ projectId, permissions }: GitPanelProps) {
         open={cloneDialogOpen}
         onClose={() => setCloneDialogOpen(false)}
         title="Clone Git Repository"
-        description="Import an existing repository into this DevSync workspace."
+        description="Import an existing repository into this CodeSangh workspace."
         maxWidthClass="max-w-[420px]"
       >
         <form onSubmit={handleClone} className="space-y-4">
