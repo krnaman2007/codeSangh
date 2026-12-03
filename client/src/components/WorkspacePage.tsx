@@ -771,6 +771,7 @@ export function WorkspacePage() {
       }
       savedRevRef.current[fid] = docRevRef.current[fid] ?? 0;
       setSaveStates((prev) => ({ ...prev, [fid]: 'saved' }));
+      void qc.invalidateQueries({ queryKey: queryKeys.file(projectId, fid) });
       realtime.clearOfflineEdits();
       if (gitInitializedRef.current) {
         void qc.invalidateQueries({ queryKey: queryKeys.gitStatus(projectId) });
@@ -955,10 +956,19 @@ export function WorkspacePage() {
       realtime.yjsManager.destroyFile(fileId);
       setYjsManagedDocIds((prev) => prev.filter((id) => id !== fileId));
 
-      if (options?.discard) {
+      const shouldClearCachedFile =
+        Boolean(options?.discard) || saveStatesRef.current[fileId] !== 'dirty';
+
+      if (shouldClearCachedFile) {
         delete docRevRef.current[fileId];
         delete savedRevRef.current[fileId];
         setDrafts((prev) => {
+          if (!(fileId in prev)) return prev;
+          const next = { ...prev };
+          delete next[fileId];
+          return next;
+        });
+        setLoadedContents((prev) => {
           if (!(fileId in prev)) return prev;
           const next = { ...prev };
           delete next[fileId];
@@ -970,6 +980,7 @@ export function WorkspacePage() {
           delete next[fileId];
           return next;
         });
+        void qc.invalidateQueries({ queryKey: queryKeys.file(projectId, fileId) });
       }
 
       setOpenTabIds((prev) => {

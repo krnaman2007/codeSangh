@@ -24,7 +24,7 @@ export function useFileDetailQuery(projectId: string | undefined, fileId: string
     queryKey: queryKeys.file(projectId ?? '', fileId ?? ''),
     queryFn: ({ signal }) => nodesApi.getFile(projectId!, fileId!, signal),
     enabled: Boolean(projectId && fileId),
-    staleTime: 15_000,
+    staleTime: 0,
   });
 }
 
