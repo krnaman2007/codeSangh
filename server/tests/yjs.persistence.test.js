@@ -1,8 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as Y from 'yjs';
 import prisma from '../src/db/prisma.js';
 import { yjsManager } from '../src/sockets/yjsManager.js';
+import {
+  syncProjectWorkspace,
+  syncWorkspaceToDb,
+} from '../src/services/containerRunner.service.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 test('ServerYjsManager: survives transient DB failures, refuses to evict dirty docs, and restores saved state after collaborator disconnect', async (t) => {
   const origFindUnique = prisma.fileNode.findUnique;
@@ -98,4 +108,86 @@ test('ServerYjsManager: survives transient DB failures, refuses to evict dirty d
   const reloaded = await manager.getOrLoadDoc(dbRow.id);
   assert.equal(reloaded.doc.getText('monaco').toString(), 'initial\nedited by user A\n');
   manager.destroyAll();
+});
+
+test('syncWorkspaceToDb: does not revert newer Yjs/DB edits when disk snapshot is stale, but still syncs genuine container edits', async (t) => {
+  const origFindUnique = prisma.fileNode.findUnique;
+  const origFindMany = prisma.fileNode.findMany;
+  const origUpdate = prisma.fileNode.update;
+  const origProjectUpdate = prisma.project.update;
+  const origTransaction = prisma.$transaction;
+
+  const projectId = '33333333-3333-4333-8333-333333333333';
+  const fileId = '44444444-4444-4444-8444-444444444444';
+  const workspaceDir = path.resolve(__dirname, '../storage/workspaces', projectId);
+
+  const dbRow = {
+    id: fileId,
+    projectId,
+    parentId: null,
+    type: 'file',
+    name: 'main.py',
+    nameLower: 'main.py',
+    content: 'print("v1")\n',
+    yjsState: null,
+    size: 12,
+    updatedAt: new Date(Date.now() - 5000),
+  };
+
+  prisma.fileNode.findUnique = async ({ where }) => (where.id === fileId ? { ...dbRow } : null);
+  prisma.fileNode.findMany = async ({ where }) =>
+    where.projectId === projectId ? [{ ...dbRow }] : [];
+  prisma.fileNode.update = async ({ where, data }) => {
+    assert.equal(where.id, fileId);
+    if (data.content !== undefined) dbRow.content = data.content;
+    if (data.yjsState !== undefined) dbRow.yjsState = data.yjsState;
+    if (data.size !== undefined) dbRow.size = data.size;
+    dbRow.updatedAt = new Date();
+    return { ...dbRow };
+  };
+  prisma.project.update = async () => ({ id: projectId });
+  prisma.$transaction = async (ops) => {
+    const resolved = await Promise.all(ops);
+    return resolved;
+  };
+
+  t.after(async () => {
+    prisma.fileNode.findUnique = origFindUnique;
+    prisma.fileNode.findMany = origFindMany;
+    prisma.fileNode.update = origUpdate;
+    prisma.project.update = origProjectUpdate;
+    prisma.$transaction = origTransaction;
+    yjsManager.destroyAll();
+    await fs.promises.rm(workspaceDir, { recursive: true, force: true });
+  });
+
+  // 1. Container/terminal opens -> syncProjectWorkspace writes v1 to disk
+  await syncProjectWorkspace(projectId);
+  const diskFile = path.join(workspaceDir, 'main.py');
+  assert.equal(await fs.promises.readFile(diskFile, 'utf8'), 'print("v1")\n');
+
+  // 2. Collaborator edits via Yjs to v2 (disk still holds stale v1)
+  await yjsManager.getOrLoadDoc(fileId);
+  const clientDoc = new Y.Doc();
+  Y.applyUpdate(clientDoc, yjsManager.encodeState(fileId));
+  clientDoc.getText('monaco').delete(0, clientDoc.getText('monaco').length);
+  clientDoc.getText('monaco').insert(0, 'print("v2 from collab")\n');
+  await yjsManager.applyUpdate(fileId, Y.encodeStateAsUpdate(clientDoc), 'socket-a');
+  await yjsManager.persistNow(fileId, 'user-a', { force: true });
+  assert.equal(dbRow.content, 'print("v2 from collab")\n');
+
+  // 3. Another user closes terminal/workspace -> syncWorkspaceToDb runs against stale disk v1
+  const syncRes1 = await syncWorkspaceToDb(projectId, 'user-b');
+  assert.equal(syncRes1.updatedCount, 0);
+  assert.equal(yjsManager.getLiveContent(fileId), 'print("v2 from collab")\n');
+  assert.equal(dbRow.content, 'print("v2 from collab")\n');
+  // Disk should be refreshed to v2, not revert Yjs/DB to v1
+  assert.equal(await fs.promises.readFile(diskFile, 'utf8'), 'print("v2 from collab")\n');
+
+  // 4. Genuine edit inside container modifies disk file to v3 -> syncWorkspaceToDb DOES sync v3 back
+  await fs.promises.writeFile(diskFile, 'print("v3 from container")\n', 'utf8');
+  const syncRes2 = await syncWorkspaceToDb(projectId, 'user-b');
+  assert.equal(syncRes2.updatedCount, 1);
+  assert.equal(yjsManager.getLiveContent(fileId), 'print("v3 from container")\n');
+  assert.equal(dbRow.content, 'print("v3 from container")\n');
 });

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import prisma from '../db/prisma.js';
@@ -17,6 +18,20 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const WORKSPACE_BASE_DIR = path.resolve(__dirname, '../../', env.WORKSPACE_DIR || 'storage/workspaces');
 const MAX_OUTPUT_BYTES = 100 * 1024;
+const syncedDiskState = new Map();
+
+function sha256(content) {
+  return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
+async function recordDiskState(absPath, content) {
+  try {
+    const st = await fs.promises.stat(absPath);
+    syncedDiskState.set(absPath, { hash: sha256(content), mtimeMs: st.mtimeMs });
+  } catch {
+    syncedDiskState.set(absPath, { hash: sha256(content), mtimeMs: Date.now() });
+  }
+}
 const SYNC_IGNORE_NAMES = new Set([
   'node_modules',
   '.git',
@@ -108,6 +123,7 @@ export async function syncProjectWorkspace(projectId, overrideFileRelPath, overr
       const live = activeDeps.yjsManager.getLiveContent(node.id);
       const effectiveContent = live !== null ? live : node.content || '';
       await fs.promises.writeFile(absPath, effectiveContent, 'utf8');
+      await recordDiskState(absPath, effectiveContent);
     }
   }
 
@@ -117,6 +133,7 @@ export async function syncProjectWorkspace(projectId, overrideFileRelPath, overr
     const target = path.join(workspaceDir, cleanOverride);
     await fs.promises.mkdir(path.dirname(target), { recursive: true });
     await fs.promises.writeFile(target, overrideContent, 'utf8');
+    await recordDiskState(target, overrideContent);
   }
 
   return workspaceDir;
@@ -219,7 +236,15 @@ export async function syncWorkspaceToDb(projectId, userId = null, emitTreeFn = n
 
   const existingNodes = await prisma.fileNode.findMany({
     where: { projectId },
-    select: { id: true, name: true, nameLower: true, type: true, content: true, parentId: true },
+    select: {
+      id: true,
+      name: true,
+      nameLower: true,
+      type: true,
+      content: true,
+      parentId: true,
+      updatedAt: true,
+    },
   });
 
   const byParentAndLower = new Map();
@@ -301,8 +326,24 @@ export async function syncWorkspaceToDb(projectId, userId = null, emitTreeFn = n
           if (node.type !== 'file') continue;
           const live = activeDeps.yjsManager.getLiveContent(node.id);
           const cur = live !== null ? live : node.content || '';
+          const diskHash = sha256(nextContent);
+          const lastSynced = syncedDiskState.get(fullPath);
+          const loaded = activeDeps.yjsManager.docs?.get(node.id);
+
           if (cur !== nextContent) {
-            const loaded = activeDeps.yjsManager.docs?.get(node.id);
+            const dbUpdatedMs = node.updatedAt ? new Date(node.updatedAt).getTime() : 0;
+            const diskUnchangedSinceSync = lastSynced && lastSynced.hash === diskHash;
+            const diskOlderThanDbOrDirty =
+              !lastSynced && (Boolean(loaded?.dirty) || (dbUpdatedMs > 0 && stat.mtimeMs < dbUpdatedMs));
+
+            if (diskUnchangedSinceSync || diskOlderThanDbOrDirty) {
+              // Disk copy is stale relative to Yjs/DB (e.g., collaborator edited via Yjs while
+              // container/terminal held an older snapshot). Refresh disk from live/DB instead of reverting.
+              await fs.promises.writeFile(fullPath, cur, 'utf8');
+              await recordDiskState(fullPath, cur);
+              continue;
+            }
+
             if (loaded) {
               const yText = loaded.doc.getText('monaco');
               let syncUpdate = null;
@@ -337,7 +378,10 @@ export async function syncWorkspaceToDb(projectId, userId = null, emitTreeFn = n
                 },
               });
             }
+            await recordDiskState(fullPath, nextContent);
             updatedCount += 1;
+          } else {
+            syncedDiskState.set(fullPath, { hash: diskHash, mtimeMs: stat.mtimeMs });
           }
         } else {
           if (totalCount >= LIMITS.NODES_PER_PROJECT) {
