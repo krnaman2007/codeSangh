@@ -444,6 +444,8 @@ export function initSocketServer(httpServer) {
       }
 
       if (result.changed) {
+        const nextLen = result.entry?.doc?.getText('monaco')?.length ?? -1;
+        console.info(`[yjs:update] file=${fileId} by=${user.name} (${user.id}) newLen=${nextLen}`);
         socket.to(`file:${fileId}`).emit(SOCKET_EVENTS.YJS_UPDATE, {
           fileId,
           update: Array.isArray(update) ? update : Array.from(new Uint8Array(update)),
