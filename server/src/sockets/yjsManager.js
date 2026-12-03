@@ -440,6 +440,7 @@ class ServerYjsManager {
             data: { updatedAt: new Date() },
           }),
         ]);
+        console.info(`[persistNow] saved file=${fileId} len=${content.length} by=${actorId} rev=${targetRevision}`);
 
         const post = this.docs.get(fileId);
         if (post) {
@@ -566,6 +567,7 @@ class ServerYjsManager {
           }
         }
         if (latest.dirtyTimer) clearTimeout(latest.dirtyTimer);
+        console.info(`[evictDoc] file=${fileId} len=${latest.doc.getText('monaco').length} dirty=${latest.dirty}`);
         latest.doc.destroy();
         this.docs.delete(fileId);
       })();

@@ -172,6 +172,9 @@ export const updateFileContent = asyncHandler(async (req, res) => {
   }
 
   const liveContent = yjsManager.getLiveContent(fileId);
+  console.info(
+    `[PUT /content] file=${fileId} user=${req.user.id} bodyLen=${content.length} liveLen=${liveContent?.length ?? null} hasDoc=${yjsManager.docs.has(fileId)}`
+  );
   let file;
   if (yjsManager.docs.has(fileId) && liveContent === content) {
     await yjsManager.persistNow(fileId, req.user.id, { throwOnError: true, force: true });
