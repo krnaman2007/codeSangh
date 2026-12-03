@@ -768,6 +768,17 @@ export function WorkspacePage() {
       const liveText = realtime.yjsManager.getContent(fid);
       if (liveText !== null) {
         setLoadedContents((prev) => ({ ...prev, [fid]: liveText }));
+        qc.setQueryData(queryKeys.file(projectId, fid), (old: unknown) => {
+          if (!old || typeof old !== 'object' || !('file' in old)) return old;
+          const prev = old as { file: Record<string, unknown> };
+          return {
+            file: {
+              ...prev.file,
+              content: liveText,
+              updatedAt: new Date().toISOString(),
+            },
+          };
+        });
       }
       savedRevRef.current[fid] = docRevRef.current[fid] ?? 0;
       setSaveStates((prev) => ({ ...prev, [fid]: 'saved' }));
@@ -980,7 +991,7 @@ export function WorkspacePage() {
           delete next[fileId];
           return next;
         });
-        void qc.invalidateQueries({ queryKey: queryKeys.file(projectId, fileId) });
+        qc.removeQueries({ queryKey: queryKeys.file(projectId, fileId) });
       }
 
       setOpenTabIds((prev) => {
