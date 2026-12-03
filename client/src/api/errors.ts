@@ -16,7 +16,7 @@ export const ERROR_CODE_MESSAGES: Record<string, string> = {
   LANGUAGE_NOT_DEBUGGABLE: 'Debugging is not supported for this file language.',
   FILE_TOO_LARGE: 'File content exceeds the 1 MB maximum size limit.',
   CANNOT_SHARE_WITH_SELF: 'You are already the owner of this project.',
-  USER_NOT_FOUND: 'No DevSync account was found with that email address.',
+  USER_NOT_FOUND: 'No CodeSangh account was found with that email address.',
   ALREADY_COLLABORATOR: 'This user is already a collaborator on this project.',
   CANNOT_REMOVE_OWNER: 'Project owners cannot leave; delete the project instead.',
   RATE_LIMIT_EXCEEDED: 'Rate limit reached. Please wait a moment before trying again.',
@@ -34,7 +34,7 @@ export const ERROR_CODE_MESSAGES: Record<string, string> = {
   NON_FAST_FORWARD: 'Push rejected: remote has newer changes. Pull first.',
   GIT_REMOTE_ERROR: 'Could not reach the Git remote or credentials were rejected.',
   NOTHING_TO_COMMIT: 'Stage at least one change before committing.',
-  NETWORK_ERROR: 'Unable to reach the DevSync server. Check your connection and try again.',
+  NETWORK_ERROR: 'Unable to reach the CodeSangh server. Check your connection and try again.',
   REQUEST_ABORTED: 'Request was cancelled.',
   SERVER_ERROR: 'Something went wrong on the server. Please try again.',
 };

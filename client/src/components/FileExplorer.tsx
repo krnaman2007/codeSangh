@@ -784,7 +784,7 @@ export function FileExplorer({
         open={showFileModal}
         onClose={() => setShowFileModal(false)}
         title="New File"
-        description="Every file in DevSync carries its own language configuration."
+        description="Every file in CodeSangh carries its own language configuration."
         maxWidthClass="max-w-[420px]"
       >
         <form onSubmit={handleFileSubmit} noValidate className="space-y-4">

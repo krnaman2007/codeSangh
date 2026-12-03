@@ -80,7 +80,7 @@ export function CollaboratorsDialog({
               id="invite-collab-email"
               label="Invite Developer"
               error={inviteError}
-              hint="Type at least 3 characters to search registered DevSync users."
+              hint="Type at least 3 characters to search registered CodeSangh users."
             >
               <div className="flex flex-col sm:flex-row gap-2">
                 <div className="relative flex-1">

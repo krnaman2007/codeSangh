@@ -10,7 +10,7 @@ function AuthBootstrapScreen() {
       <GlassPanel className="w-full max-w-[360px] p-6 space-y-4">
         <div className="flex items-center gap-2.5">
           <BrandLogo size={20} />
-          <span className="text-[14px] font-semibold text-[var(--text-primary)]">DevSync</span>
+          <span className="text-[14px] font-semibold text-[var(--text-primary)]">CodeSangh</span>
           <span className="ml-auto text-[11px] font-mono text-[var(--text-muted)]">
             Restoring session…
           </span>

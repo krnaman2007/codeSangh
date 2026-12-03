@@ -59,7 +59,7 @@ export function BottomPanel({
     {
       id: 'welcome-1',
       kind: 'stdout',
-      text: `DevSync Integrated Terminal — workspace: ${projectName}`,
+      text: `CodeSangh Integrated Terminal — workspace: ${projectName}`,
     },
     {
       id: 'welcome-2',
@@ -77,7 +77,7 @@ export function BottomPanel({
       {
         id: `welcome-${projectId}-1`,
         kind: 'stdout',
-        text: `DevSync Integrated Terminal — workspace: ${projectName}`,
+        text: `CodeSangh Integrated Terminal — workspace: ${projectName}`,
       },
       {
         id: `welcome-${projectId}-2`,
@@ -140,7 +140,7 @@ export function BottomPanel({
       {
         id: `cmd-${now}`,
         kind: 'prompt',
-        text: `devsync:~/${promptSlug} $ ${raw}`,
+        text: `codesangh:~/${promptSlug} $ ${raw}`,
       },
       ...result.outputLines.map((line, i) => ({
         id: `out-${now}-${i}`,
@@ -352,7 +352,7 @@ export function BottomPanel({
                 className="flex items-center gap-2 px-4 py-2 border-t border-white/[0.06] bg-[#08080C]"
               >
                 <span className="text-[#5E5CE6] shrink-0">
-                  devsync:~/{projectName.toLowerCase().replace(/\s+/g, '-')} $
+                  codesangh:~/{projectName.toLowerCase().replace(/\s+/g, '-')} $
                 </span>
                 <input
                   type="text"
