@@ -113,6 +113,7 @@ test('ServerYjsManager: survives transient DB failures, refuses to evict dirty d
 test('syncWorkspaceToDb: does not revert newer Yjs/DB edits when disk snapshot is stale, but still syncs genuine container edits', async (t) => {
   const origFindUnique = prisma.fileNode.findUnique;
   const origFindMany = prisma.fileNode.findMany;
+  const origCreate = prisma.fileNode.create;
   const origUpdate = prisma.fileNode.update;
   const origProjectUpdate = prisma.project.update;
   const origTransaction = prisma.$transaction;
@@ -134,9 +135,14 @@ test('syncWorkspaceToDb: does not revert newer Yjs/DB edits when disk snapshot i
     updatedAt: new Date(Date.now() - 5000),
   };
 
+  let createdFromSyncCount = 0;
   prisma.fileNode.findUnique = async ({ where }) => (where.id === fileId ? { ...dbRow } : null);
   prisma.fileNode.findMany = async ({ where }) =>
     where.projectId === projectId ? [{ ...dbRow }] : [];
+  prisma.fileNode.create = async () => {
+    createdFromSyncCount += 1;
+    throw new Error('Should not resurrect renamed/deleted file');
+  };
   prisma.fileNode.update = async ({ where, data }) => {
     assert.equal(where.id, fileId);
     if (data.content !== undefined) dbRow.content = data.content;
@@ -154,6 +160,7 @@ test('syncWorkspaceToDb: does not revert newer Yjs/DB edits when disk snapshot i
   t.after(async () => {
     prisma.fileNode.findUnique = origFindUnique;
     prisma.fileNode.findMany = origFindMany;
+    prisma.fileNode.create = origCreate;
     prisma.fileNode.update = origUpdate;
     prisma.project.update = origProjectUpdate;
     prisma.$transaction = origTransaction;
@@ -190,4 +197,12 @@ test('syncWorkspaceToDb: does not revert newer Yjs/DB edits when disk snapshot i
   assert.equal(syncRes2.updatedCount, 1);
   assert.equal(yjsManager.getLiveContent(fileId), 'print("v3 from container")\n');
   assert.equal(dbRow.content, 'print("v3 from container")\n');
+
+  // 5. File is renamed in DB (main.py -> renamed.py): syncWorkspaceToDb must NOT resurrect main.py
+  dbRow.name = 'renamed.py';
+  dbRow.nameLower = 'renamed.py';
+  const syncRes3 = await syncWorkspaceToDb(projectId, 'user-b');
+  assert.equal(syncRes3.createdCount, 0);
+  assert.equal(createdFromSyncCount, 0);
+  await assert.rejects(() => fs.promises.access(diskFile));
 });
