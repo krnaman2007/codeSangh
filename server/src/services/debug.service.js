@@ -337,7 +337,7 @@ const DEFAULT_DAP_DOCKERFILES = {
     tag: 'devsync-dap-python:3.12',
     dockerfile: [
       'FROM python:3.12-slim',
-      'RUN useradd -m -u 1000 dev && pip install --no-cache-dir debugpy',
+      'RUN (id -u dev >/dev/null 2>&1 || useradd -m -u 1000 dev || useradd -m dev) && pip install --no-cache-dir debugpy',
       'WORKDIR /workspace',
       'USER dev',
     ].join('\n'),
@@ -348,7 +348,7 @@ const DEFAULT_DAP_DOCKERFILES = {
       'FROM eclipse-temurin:21-jdk',
       'RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*',
       'RUN mkdir -p /opt/devsync/dap && curl -fsSL -o /opt/devsync/dap/java-debug.jar https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.core/0.53.1/com.microsoft.java.debug.core-0.53.1.jar',
-      'RUN useradd -m -u 1000 dev',
+      'RUN id -u dev >/dev/null 2>&1 || useradd -m -u 1000 dev || useradd -m dev',
       'WORKDIR /workspace',
       'USER dev',
     ].join('\n'),
@@ -357,7 +357,7 @@ const DEFAULT_DAP_DOCKERFILES = {
     tag: 'devsync-dap-cpp:13',
     dockerfile: [
       'FROM gcc:13',
-      'RUN useradd -m -u 1000 dev && apt-get update && apt-get install -y --no-install-recommends gdb && rm -rf /var/lib/apt/lists/*',
+      'RUN (id -u dev >/dev/null 2>&1 || useradd -m -u 1000 dev || useradd -m dev) && apt-get update && apt-get install -y --no-install-recommends gdb && rm -rf /var/lib/apt/lists/*',
       'WORKDIR /workspace',
       'USER dev',
     ].join('\n'),
@@ -432,9 +432,18 @@ async function ensureDefaultDebugImageReady(language, fallbackImage) {
     });
     if (activeDeps.docker.modem?.followProgress) {
       await new Promise((resolve, reject) => {
-        activeDeps.docker.modem.followProgress(buildStream, (err, res) =>
-          err ? reject(err) : resolve(res)
-        );
+        activeDeps.docker.modem.followProgress(buildStream, (err, res) => {
+          if (err) return reject(err);
+          const buildErr = Array.isArray(res)
+            ? res.find((item) => item?.error || item?.errorDetail?.message)
+            : null;
+          if (buildErr) {
+            return reject(
+              new Error(buildErr.errorDetail?.message || buildErr.error || 'Docker debug image build failed')
+            );
+          }
+          return resolve(res);
+        });
       });
     }
     return spec.tag;
