@@ -390,7 +390,7 @@ class ServerYjsManager {
     entry.dirtyTimer.unref?.();
   }
 
-  async persistNow(fileId, userId = null) {
+  async persistNow(fileId, userId = null, { throwOnError = false, force = false } = {}) {
     const entry = this.docs.get(fileId);
     if (!entry) return;
 
@@ -406,7 +406,7 @@ class ServerYjsManager {
     if (entry.persistingPromise) {
       await entry.persistingPromise;
       const refreshed = this.docs.get(fileId);
-      if (!refreshed || !refreshed.dirty) return;
+      if (!refreshed || (!force && !refreshed.dirty)) return;
     }
 
     const runPersist = async () => {
@@ -456,8 +456,21 @@ class ServerYjsManager {
             this.schedulePersist(fileId, post.lastUserId);
           }
         }
-      } catch {
-        // File may have been deleted concurrently
+      } catch (err) {
+        if (err?.code === 'P2025') {
+          // File was deleted concurrently; stop retrying
+          const post = this.docs.get(fileId);
+          if (post) post.dirty = false;
+          return;
+        }
+        console.error(`[yjsManager] persistNow failed for file ${fileId}:`, err?.message || err);
+        if (throwOnError) {
+          throw err;
+        }
+        const post = this.docs.get(fileId);
+        if (post && post.dirty) {
+          this.schedulePersist(fileId, post.lastUserId);
+        }
       }
     };
 
@@ -539,14 +552,23 @@ class ServerYjsManager {
 
     if (current.destroyTimer) clearTimeout(current.destroyTimer);
     current.destroyTimer = setTimeout(() => {
-      const latest = this.docs.get(fileId);
-      if (!latest) return;
-      if (latest.touchSeq !== touchAtStart || isRoomOccupiedFn?.(fileId)) {
-        return;
-      }
-      if (latest.dirtyTimer) clearTimeout(latest.dirtyTimer);
-      latest.doc.destroy();
-      this.docs.delete(fileId);
+      void (async () => {
+        const latest = this.docs.get(fileId);
+        if (!latest) return;
+        if (latest.touchSeq !== touchAtStart || isRoomOccupiedFn?.(fileId)) {
+          return;
+        }
+        if (latest.dirty || latest.persistingPromise) {
+          await this.persistNow(fileId, latest.lastUserId).catch(() => {});
+          const afterPersist = this.docs.get(fileId);
+          if (!afterPersist || afterPersist.dirty) {
+            return;
+          }
+        }
+        if (latest.dirtyTimer) clearTimeout(latest.dirtyTimer);
+        latest.doc.destroy();
+        this.docs.delete(fileId);
+      })();
     }, getDestroyGraceMs());
     current.destroyTimer.unref?.();
   }
