@@ -572,6 +572,7 @@ async function refreshStoppedInspection(runtime, threadId = 1) {
 
   const variables = {};
   const variableItems = [];
+  const seenVarNames = new Set();
   const scopesList = [];
   const topFrameId = callStack[0]?.id;
 
@@ -600,6 +601,8 @@ async function refreshStoppedInspection(runtime, threadId = 1) {
               v.name === 'function variables' ||
               v.name === 'class variables');
           if (isSyntheticBucket) continue;
+          if (seenVarNames.has(v.name)) continue;
+          seenVarNames.add(v.name);
           const displayVal = rawVal
             ? rawVal
             : v.variablesReference > 0
@@ -858,7 +861,7 @@ export async function startDapSession({
   breakpoints = [],
   args = [],
   stdin = '',
-  stopOnEntry = true,
+  stopOnEntry = undefined,
 }) {
   const langConfig = getLanguageByKey(file.language);
   if (!langConfig || !langConfig.debug) {
@@ -915,11 +918,15 @@ export async function startDapSession({
       ? normalizeBreakpoints(breakpoints, totalLines)
       : storedBps;
 
+  const hasEnabledBreakpoint = effectiveBps.some((bp) => bp.enabled !== false);
+  const resolvedStopOnEntry =
+    typeof stopOnEntry === 'boolean' ? stopOnEntry : !hasEnabledBreakpoint;
+
   const plan = getDapAdapterPlan({
     language: file.language,
     relPath,
     args,
-    stopOnEntry,
+    stopOnEntry: resolvedStopOnEntry,
   });
 
   const hasCustomImage =
@@ -960,7 +967,7 @@ export async function startDapSession({
     envList,
     plan,
     stdin,
-    stopOnEntry,
+    stopOnEntry: resolvedStopOnEntry,
     seq: 0,
     pendingRequests: new Map(),
     commandQueue: Promise.resolve(),
