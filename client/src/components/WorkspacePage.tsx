@@ -499,7 +499,17 @@ export function WorkspacePage() {
     insertAtCursor: (fileId: string, text: string) => boolean;
     undo: (fileId: string) => boolean;
     getCurrentLine: () => number | null;
+    revealLine: (fileId: string, lineNumber: number) => boolean;
   } | null>(null);
+  const breakpointDebounceRef = useRef<Record<string, number>>({});
+  useEffect(() => {
+    const timers = breakpointDebounceRef.current;
+    return () => {
+      for (const id of Object.values(timers)) {
+        window.clearTimeout(id);
+      }
+    };
+  }, []);
   const [compactViewportNoticeDismissed] = useState(false);
   void compactViewportNoticeDismissed;
 
@@ -761,6 +771,7 @@ export function WorkspacePage() {
       }
       savedRevRef.current[fid] = docRevRef.current[fid] ?? 0;
       setSaveStates((prev) => ({ ...prev, [fid]: 'saved' }));
+      void qc.invalidateQueries({ queryKey: queryKeys.file(projectId, fid) });
       realtime.clearOfflineEdits();
       if (gitInitializedRef.current) {
         void qc.invalidateQueries({ queryKey: queryKeys.gitStatus(projectId) });
@@ -945,10 +956,19 @@ export function WorkspacePage() {
       realtime.yjsManager.destroyFile(fileId);
       setYjsManagedDocIds((prev) => prev.filter((id) => id !== fileId));
 
-      if (options?.discard) {
+      const shouldClearCachedFile =
+        Boolean(options?.discard) || saveStatesRef.current[fileId] !== 'dirty';
+
+      if (shouldClearCachedFile) {
         delete docRevRef.current[fileId];
         delete savedRevRef.current[fileId];
         setDrafts((prev) => {
+          if (!(fileId in prev)) return prev;
+          const next = { ...prev };
+          delete next[fileId];
+          return next;
+        });
+        setLoadedContents((prev) => {
           if (!(fileId in prev)) return prev;
           const next = { ...prev };
           delete next[fileId];
@@ -960,6 +980,7 @@ export function WorkspacePage() {
           delete next[fileId];
           return next;
         });
+        void qc.invalidateQueries({ queryKey: queryKeys.file(projectId, fileId) });
       }
 
       setOpenTabIds((prev) => {
@@ -1210,24 +1231,49 @@ export function WorkspacePage() {
         pushToast('Breakpoint blocked', 'info', perms.denialReason('debug'));
         return;
       }
-      const current = activeBreakpointLines;
-      const exists = current.includes(line);
+      const current = breakpointsQuery.data?.breakpoints ?? [];
+      const exists = current.some((bp) => bp.line === line);
       const next = exists
-        ? current.filter((l) => l !== line)
-        : [...current, line].sort((a, b) => a - b);
+        ? current.filter((bp) => bp.line !== line)
+        : [
+            ...current,
+            { line, condition: null, logMessage: null, enabled: true, verified: true },
+          ].sort((a, b) => a.line - b.line);
 
-      try {
-        await debugMutations.replaceBreakpoints.mutateAsync({
-          fileId,
-          breakpoints: next,
-        });
-      } catch (err) {
-        const msg =
-          err instanceof ApiClientError ? err.userMessage : 'Could not update breakpoints.';
-        pushToast('Breakpoint error', 'error', msg);
+      if (breakpointDebounceRef.current[fileId]) {
+        window.clearTimeout(breakpointDebounceRef.current[fileId]);
       }
+
+      breakpointDebounceRef.current[fileId] = window.setTimeout(() => {
+        delete breakpointDebounceRef.current[fileId];
+        void debugMutations.replaceBreakpoints
+          .mutateAsync({
+            fileId,
+            breakpoints: next,
+          })
+          .catch((err) => {
+            const msg =
+              err instanceof ApiClientError ? err.userMessage : 'Could not update breakpoints.';
+            pushToast('Breakpoint error', 'error', msg);
+          });
+      }, 300);
     },
-    [activeBreakpointLines, debugMutations.replaceBreakpoints, perms, pushToast]
+    [breakpointsQuery.data?.breakpoints, debugMutations.replaceBreakpoints, perms, pushToast]
+  );
+
+  const handleFocusDebugLine = useCallback(
+    (fileName: string, line: number) => {
+      const targetNode = treeNodes.find((n) => n.type === 'file' && n.name === fileName);
+      const targetId = targetNode?.id ?? activeFileId;
+      if (!targetId) return;
+      if (targetId !== activeFileId) {
+        openFile(targetId);
+      }
+      window.setTimeout(() => {
+        editorActionsRef.current?.revealLine(targetId, line);
+      }, 40);
+    },
+    [activeFileId, treeNodes, openFile]
   );
 
   const handleUpdateBreakpoints = useCallback(
@@ -2240,6 +2286,7 @@ export function WorkspacePage() {
                   onUpdateBreakpoints={(next) => {
                     if (activeFileId) return handleUpdateBreakpoints(activeFileId, next);
                   }}
+                  onFocusLine={handleFocusDebugLine}
                   permissions={perms}
                   socket={realtime.socketRef.current}
                   socketConnected={realtime.connectionState === 'connected'}
@@ -2292,7 +2339,7 @@ export function WorkspacePage() {
             }}
             previewAssetFiles={previewAssetFiles}
             onGutterMouseDown={(fileId, line) => void handleToggleBreakpoint(fileId, line)}
-            breakpoints={activeBreakpointLines}
+            breakpoints={breakpointsQuery.data?.breakpoints ?? activeBreakpointLines}
             activeDebugLine={
               debugSession.session?.fileId === activeFileId
                 ? (debugSession.displayedLine ?? debugSession.session?.currentLine ?? null)

@@ -5,6 +5,8 @@ import {
   ArrowRight,
   ArrowUpFromLine,
   Bug,
+  ChevronDown,
+  ChevronRight,
   Eye,
   Pause,
   Play,
@@ -16,7 +18,11 @@ import {
 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import type { DebugBreakpoint } from '../../api/debug.api';
-import { useDebugSession, type UseDebugSessionResult } from '../../hooks/useDebugSession';
+import {
+  useDebugSession,
+  type DebugVariableItem,
+  type UseDebugSessionResult,
+} from '../../hooks/useDebugSession';
 import type { WorkspaceCapabilities } from '../../hooks/usePermissions';
 import type { RealtimeConnectionState } from '../../realtime/socketClient';
 import { EmptyState, GlassButton, StatusChip, Tooltip } from '../ui';
@@ -65,10 +71,14 @@ export function DebugPanel({
   const [editingBpLine, setEditingBpLine] = useState<number | null>(null);
   const [bpConditionDraft, setBpConditionDraft] = useState('');
   const [bpLogDraft, setBpLogDraft] = useState('');
+  const [expandedRefs, setExpandedRefs] = useState<Record<number, boolean>>({});
+  const [childVars, setChildVars] = useState<Record<number, DebugVariableItem[]>>({});
+  const [loadingRefs, setLoadingRefs] = useState<Record<number, boolean>>({});
   const consoleBoxRef = useRef<HTMLDivElement | null>(null);
 
   const {
     session,
+    isDisconnected,
     needsJoin,
     participants,
     normalizedBreakpoints,
@@ -76,6 +86,7 @@ export function DebugPanel({
     displayedLine,
     displayedStack,
     displayedVariables,
+    variableItems,
     liveScopes,
     watchExprs,
     watchResults,
@@ -94,6 +105,84 @@ export function DebugPanel({
     evaluateExpression,
     clearConsole,
   } = dbg;
+
+  useEffect(() => {
+    setExpandedRefs({});
+    setChildVars({});
+    setLoadingRefs({});
+  }, [displayedLine, displayedStatus, session?.id]);
+
+  const toggleVariableExpand = (variablesReference: number) => {
+    if (!variablesReference || variablesReference <= 0) return;
+    const isExpanded = Boolean(expandedRefs[variablesReference]);
+    setExpandedRefs((prev) => ({ ...prev, [variablesReference]: !isExpanded }));
+    if (!isExpanded && !childVars[variablesReference] && !loadingRefs[variablesReference]) {
+      setLoadingRefs((prev) => ({ ...prev, [variablesReference]: true }));
+      handleDapCommand(
+        'Variables',
+        'variables',
+        { variablesReference },
+        (res) => {
+          const obj = typeof res === 'object' && res !== null ? (res as { variables?: DebugVariableItem[] }) : null;
+          const items = Array.isArray(obj?.variables) ? obj.variables : [];
+          setChildVars((prev) => ({ ...prev, [variablesReference]: items }));
+          setLoadingRefs((prev) => ({ ...prev, [variablesReference]: false }));
+        }
+      );
+    }
+  };
+
+  const renderVariableNode = (item: DebugVariableItem, depth = 0) => {
+    const canExpand = item.variablesReference > 0;
+    const isExpanded = Boolean(expandedRefs[item.variablesReference]);
+    const children = childVars[item.variablesReference] || [];
+    const isLoading = Boolean(loadingRefs[item.variablesReference]);
+
+    return (
+      <div key={`${depth}-${item.name}-${item.variablesReference}`} style={{ paddingLeft: `${depth * 12}px` }}>
+        <div className="flex items-center justify-between gap-2 py-0.5">
+          <div className="flex items-center gap-1 min-w-0">
+            {canExpand ? (
+              <button
+                type="button"
+                onClick={() => toggleVariableExpand(item.variablesReference)}
+                aria-label={`Toggle ${item.name}`}
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+              >
+                {isExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+              </button>
+            ) : (
+              <span className="w-3 shrink-0" />
+            )}
+            <span className="text-[#93c5fd] truncate">{item.name}</span>
+            {item.type && (
+              <span className="text-[10px] text-[var(--text-muted)] shrink-0">:{item.type}</span>
+            )}
+          </div>
+          <span className="text-[var(--text-secondary)] truncate">{String(item.value)}</span>
+        </div>
+        {canExpand && isExpanded && (
+          <div className="space-y-0.5">
+            {isLoading ? (
+              <p className="text-[10px] text-[var(--text-muted)] pl-4">Loading…</p>
+            ) : children.length === 0 ? (
+              <p className="text-[10px] text-[var(--text-muted)] pl-4">(empty)</p>
+            ) : (
+              children.map((child) => renderVariableNode(child, depth + 1))
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const controlsUnavailable =
+    isDisconnected ||
+    displayedStatus === 'starting' ||
+    displayedStatus === 'ended' ||
+    displayedStatus === 'failed';
+  const stepDisabled = controlsUnavailable || (displayedStatus !== 'paused' && displayedStatus !== null);
+  const pauseDisabled = controlsUnavailable || displayedStatus === 'paused';
 
   useEffect(() => {
     if (consoleBoxRef.current) {
@@ -208,8 +297,9 @@ export function DebugPanel({
               type="button"
               title="Continue (F5)"
               aria-label="Continue"
+              disabled={stepDisabled}
               onClick={() => handleDapCommand('Continue', 'continue')}
-              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Play className="w-3.5 h-3.5" />
             </button>
@@ -217,8 +307,9 @@ export function DebugPanel({
               type="button"
               title="Pause"
               aria-label="Pause"
+              disabled={pauseDisabled}
               onClick={() => handleDapCommand('Pause', 'pause')}
-              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Pause className="w-3.5 h-3.5" />
             </button>
@@ -226,8 +317,9 @@ export function DebugPanel({
               type="button"
               title="Step Over (F10)"
               aria-label="Step Over"
+              disabled={stepDisabled}
               onClick={() => handleDapCommand('Step Over', 'next')}
-              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
@@ -235,8 +327,9 @@ export function DebugPanel({
               type="button"
               title="Step Into (F11)"
               aria-label="Step Into"
+              disabled={stepDisabled}
               onClick={() => handleDapCommand('Step Into', 'stepIn')}
-              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <ArrowDownToLine className="w-3.5 h-3.5" />
             </button>
@@ -244,8 +337,9 @@ export function DebugPanel({
               type="button"
               title="Step Out (Shift+F11)"
               aria-label="Step Out"
+              disabled={stepDisabled}
               onClick={() => handleDapCommand('Step Out', 'stepOut')}
-              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <ArrowUpFromLine className="w-3.5 h-3.5" />
             </button>
@@ -253,8 +347,9 @@ export function DebugPanel({
               type="button"
               title="Restart Session"
               aria-label="Restart"
+              disabled={controlsUnavailable}
               onClick={() => handleDapCommand('Restart', 'restart')}
-              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+              className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <RotateCcw className="w-3.5 h-3.5" />
             </button>
@@ -330,14 +425,16 @@ export function DebugPanel({
               Variables {liveScopes.length > 0 ? `(${liveScopes.map((s) => s.name).join(', ')})` : ''}
             </h3>
           </div>
-          {session && Object.keys(displayedVariables).length > 0 ? (
+          {session && (variableItems.length > 0 || Object.keys(displayedVariables).length > 0) ? (
             <div className="rounded-lg bg-[#08080C] border border-[var(--border-hairline)] p-2.5 font-mono space-y-1">
-              {Object.entries(displayedVariables).map(([k, v]) => (
-                <div key={k} className="flex items-center justify-between gap-2">
-                  <span className="text-[#93c5fd]">{k}</span>
-                  <span className="text-[var(--text-secondary)] truncate">{String(v)}</span>
-                </div>
-              ))}
+              {variableItems.length > 0
+                ? variableItems.map((item) => renderVariableNode(item, 0))
+                : Object.entries(displayedVariables).map(([k, v]) => (
+                    <div key={k} className="flex items-center justify-between gap-2">
+                      <span className="text-[#93c5fd]">{k}</span>
+                      <span className="text-[var(--text-secondary)] truncate">{String(v)}</span>
+                    </div>
+                  ))}
             </div>
           ) : (
             <p className="text-[var(--text-muted)]">
