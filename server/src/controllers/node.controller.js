@@ -174,7 +174,7 @@ export const updateFileContent = asyncHandler(async (req, res) => {
   const liveContent = yjsManager.getLiveContent(fileId);
   let file;
   if (yjsManager.docs.has(fileId) && liveContent === content) {
-    await yjsManager.persistNow(fileId, req.user.id);
+    await yjsManager.persistNow(fileId, req.user.id, { throwOnError: true, force: true });
     const updated = await findNodeById(fileId);
     file = {
       id: updated.id,
@@ -185,7 +185,7 @@ export const updateFileContent = asyncHandler(async (req, res) => {
     file = await updateFileContentRepo(fileId, projectId, content, req.user.id);
     const diffUpdate = await yjsManager.applyExternalContent(fileId, content, 'rest-save');
     if (diffUpdate) {
-      await yjsManager.persistNow(fileId, req.user.id);
+      await yjsManager.persistNow(fileId, req.user.id, { throwOnError: true, force: true });
       if (global.io) {
         global.io.to(`file:${fileId}`).emit('yjs:update', {
           fileId,

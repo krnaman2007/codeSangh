@@ -751,7 +751,7 @@ export function WorkspacePage() {
         setDrafts((prev) => ({ ...prev, [fid]: content }));
         setSaveStates((prev) => ({
           ...prev,
-          [fid]: prev[fid] === 'error' ? 'saving' : prev[fid] ?? 'saving',
+          [fid]: 'saving',
         }));
         return;
       }
