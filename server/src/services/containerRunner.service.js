@@ -86,9 +86,11 @@ function buildContainerCommand(language, relPath, customRunCommand = null) {
     case 'javascript':
       return `node ${quoted}`;
     case 'python':
-      return `python3 ${quoted} || python ${quoted}`;
-    case 'java':
-      return `mkdir -p /tmp/out && javac -g -d /tmp/out ${quoted} && java -cp /tmp/out Main`;
+      return `if command -v python3 >/dev/null 2>&1; then python3 ${quoted}; else python ${quoted}; fi`;
+    case 'java': {
+      const className = shellQuote(path.basename(relPath, path.extname(relPath)) || 'Main');
+      return `mkdir -p /tmp/out && javac -g -d /tmp/out ${quoted} && java -cp /tmp/out ${className}`;
+    }
     case 'cpp':
       return `g++ -g -O0 ${quoted} -o /tmp/a.out && /tmp/a.out`;
     default:
@@ -452,7 +454,9 @@ export async function runInProjectContainer({
     );
   }
 
-  const cmdString = buildContainerCommand(file.language, cleanRel, projectEnv.runCommand);
+  const hasStdin = Boolean(stdin && String(stdin).length > 0);
+  const rawCmdString = buildContainerCommand(file.language, cleanRel, projectEnv.runCommand);
+  const cmdString = hasStdin ? rawCmdString : `exec </dev/null; ${rawCmdString}`;
   const envList = Object.entries(projectEnv.envVars || {}).map(([k, v]) => `${k}=${String(v)}`);
 
   const startMs = Date.now();
@@ -463,16 +467,18 @@ export async function runInProjectContainer({
   try {
     execInstance = await container.exec({
       Cmd: ['/bin/sh', '-c', cmdString],
-      AttachStdin: true,
+      AttachStdin: hasStdin,
       AttachStdout: true,
       AttachStderr: true,
       Tty: false,
-      User: 'dev',
+      User: projectEnv.containerUser || 'dev',
       WorkingDir: '/workspace',
       Env: envList,
     });
 
-    stream = await execInstance.start({ hijack: true, stdin: true });
+    stream = await execInstance.start(
+      hasStdin ? { hijack: true, stdin: true } : {}
+    );
   } catch (err) {
     throw new ApiError(
       503,
@@ -500,11 +506,11 @@ export async function runInProjectContainer({
     });
   }
 
-  if (stdin) {
+  if (hasStdin) {
     stream.write(stdin);
-  }
-  if (typeof stream.end === 'function') {
-    stream.end();
+    if (typeof stream.end === 'function') {
+      stream.end();
+    }
   }
 
   let timedOut = false;
@@ -556,7 +562,12 @@ export async function runInProjectContainer({
 
   let exitCode = 1;
   try {
-    const inspected = await execInstance.inspect();
+    let inspected = await execInstance.inspect();
+    const pollDeadline = Date.now() + 500;
+    while (inspected?.Running && Date.now() < pollDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+      inspected = await execInstance.inspect();
+    }
     if (typeof inspected?.ExitCode === 'number') {
       exitCode = inspected.ExitCode;
     }
