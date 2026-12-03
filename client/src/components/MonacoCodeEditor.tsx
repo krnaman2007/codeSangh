@@ -191,6 +191,7 @@ export function MonacoCodeEditor({
   const suppressingChangeRef = useRef(false);
   const decorationsRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const editorCleanupRef = useRef<(() => void) | null>(null);
+  const modelAttachedCleanupRef = useRef<{ fileId: string; fn: () => void } | null>(null);
   const aiCompleteBackoffUntilRef = useRef<number>(0);
 
   const [cursorCoords, setCursorCoords] = useState({ line: 1, col: 1 });
@@ -325,6 +326,10 @@ export function MonacoCodeEditor({
 
     const disposables = [cursorDisposable, selectionDisposable, contentDisposable, mouseDisposable];
     editorCleanupRef.current = () => {
+      if (modelAttachedCleanupRef.current) {
+        modelAttachedCleanupRef.current.fn();
+        modelAttachedCleanupRef.current = null;
+      }
       onRegisterEditorActionsRef.current?.(null);
       for (const d of disposables) d?.dispose();
       if (editor.getModel()) {
@@ -468,6 +473,10 @@ export function MonacoCodeEditor({
     const openIds = new Set(openFiles.map((f) => f.id));
     for (const [id, model] of modelsRef.current.entries()) {
       if (!openIds.has(id)) {
+        if (modelAttachedCleanupRef.current?.fileId === id) {
+          modelAttachedCleanupRef.current.fn();
+          modelAttachedCleanupRef.current = null;
+        }
         if (editorRef.current?.getModel() === model) {
           editorRef.current.setModel(null);
         }
@@ -528,8 +537,16 @@ export function MonacoCodeEditor({
     const model = modelsRef.current.get(activeFile.id);
     if (!model || editor.getModel() !== model) return;
     const cleanup = onModelAttached?.({ editor, model, fileId: activeFile.id });
+    if (typeof cleanup === 'function') {
+      modelAttachedCleanupRef.current = { fileId: activeFile.id, fn: cleanup };
+    }
     return () => {
-      if (typeof cleanup === 'function') cleanup();
+      if (modelAttachedCleanupRef.current?.fileId === activeFile.id) {
+        modelAttachedCleanupRef.current.fn();
+        modelAttachedCleanupRef.current = null;
+      } else if (typeof cleanup === 'function') {
+        cleanup();
+      }
     };
   }, [activeFile?.id, activeFile?.isLoading, onModelAttached]);
 
