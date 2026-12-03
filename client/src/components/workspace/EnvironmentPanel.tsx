@@ -92,10 +92,37 @@ export function EnvironmentPanel({ projectId, nodes, permissions }: EnvironmentP
     },
   });
 
+const EXTRA_RUNTIME_APT: Record<string, { label: string; packages: string[]; marker: string }> = {
+  python: { label: 'Python 3', packages: ['python3', 'python3-pip'], marker: 'python3' },
+  node: { label: 'Node.js', packages: ['nodejs', 'npm'], marker: 'nodejs' },
+  java: { label: 'Java (OpenJDK)', packages: ['default-jdk'], marker: 'default-jdk' },
+  cpp: { label: 'C++ (GCC)', packages: ['g++', 'gdb'], marker: 'g++' },
+};
+
+function parseAdditionalRuntimes(cmd: string, primaryRuntime: string): string[] {
+  if (!cmd) return [];
+  return Object.entries(EXTRA_RUNTIME_APT)
+    .filter(([key, meta]) => key !== primaryRuntime && cmd.includes(meta.marker))
+    .map(([key]) => key);
+}
+
+function buildAdditionalRuntimesSetupCommand(selected: string[], primaryRuntime: string): string {
+  const pkgs = Array.from(
+    new Set(
+      selected
+        .filter((key) => key !== primaryRuntime && EXTRA_RUNTIME_APT[key])
+        .flatMap((key) => EXTRA_RUNTIME_APT[key].packages)
+    )
+  );
+  if (pkgs.length === 0) return '';
+  return `apt-get update && apt-get install -y --no-install-recommends ${pkgs.join(' ')} && rm -rf /var/lib/apt/lists/*`;
+}
+
   const [configOpen, setConfigOpen] = useState(false);
   const [runtime, setRuntime] = useState('node');
   const [runtimeVersion, setRuntimeVersion] = useState('20');
   const [executionMode, setExecutionMode] = useState<'environment' | 'judge0'>('environment');
+  const [additionalRuntimes, setAdditionalRuntimes] = useState<string[]>([]);
   const [setupCommand, setSetupCommand] = useState('');
   const [runCommand, setRunCommand] = useState('');
   const [dependencies, setDependencies] = useState<EnvironmentDependency[]>([]);
@@ -115,10 +142,12 @@ export function EnvironmentPanel({ projectId, nodes, permissions }: EnvironmentP
     if (!configOpen) return;
     setFormError(null);
     if (env?.configured) {
-      setRuntime(env.runtime || 'node');
+      const nextRuntime = env.runtime || 'node';
+      setRuntime(nextRuntime);
       setRuntimeVersion(env.runtimeVersion || '20');
       setExecutionMode(env.executionMode || 'environment');
       setSetupCommand(env.setupCommand || '');
+      setAdditionalRuntimes(parseAdditionalRuntimes(env.setupCommand || '', nextRuntime));
       setRunCommand(env.runCommand || '');
       setDependencies(env.dependencies || []);
       setEnvVars(
@@ -130,6 +159,7 @@ export function EnvironmentPanel({ projectId, nodes, permissions }: EnvironmentP
       setRuntimeVersion(def.defaultVersion);
       setDepManager(def.managers[0] ?? 'apt');
       setExecutionMode('environment');
+      setAdditionalRuntimes([]);
       setSetupCommand('');
       setRunCommand('');
       setDependencies([]);
@@ -139,6 +169,9 @@ export function EnvironmentPanel({ projectId, nodes, permissions }: EnvironmentP
 
   const handleRuntimeChange = (nextKey: string) => {
     setRuntime(nextKey);
+    const nextExtra = additionalRuntimes.filter((k) => k !== nextKey);
+    setAdditionalRuntimes(nextExtra);
+    setSetupCommand(buildAdditionalRuntimesSetupCommand(nextExtra, nextKey));
     const meta = runtimes.find((r) => r.key === nextKey);
     if (meta) {
       setRuntimeVersion(meta.defaultVersion);
@@ -147,6 +180,14 @@ export function EnvironmentPanel({ projectId, nodes, permissions }: EnvironmentP
       }
       setDependencies((prev) => prev.filter((d) => meta.managers.includes(d.manager)));
     }
+  };
+
+  const handleToggleAdditionalRuntime = (key: string) => {
+    const nextExtra = additionalRuntimes.includes(key)
+      ? additionalRuntimes.filter((k) => k !== key)
+      : [...additionalRuntimes, key];
+    setAdditionalRuntimes(nextExtra);
+    setSetupCommand(buildAdditionalRuntimesSetupCommand(nextExtra, runtime));
   };
 
   const handleAddDependency = () => {
@@ -453,6 +494,37 @@ export function EnvironmentPanel({ projectId, nodes, permissions }: EnvironmentP
                 ))}
               </select>
             </FormField>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-[12px] font-medium text-[var(--text-secondary)]">
+              Additional Runtimes (optional)
+            </label>
+            <div className="flex flex-wrap gap-2">
+              {Object.entries(EXTRA_RUNTIME_APT)
+                .filter(([key]) => key !== runtime)
+                .map(([key, meta]) => {
+                  const active = additionalRuntimes.includes(key);
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => handleToggleAdditionalRuntime(key)}
+                      className={`px-2.5 py-1.5 rounded-lg border text-[12px] font-mono transition cursor-pointer ${
+                        active
+                          ? 'bg-[var(--accent-primary)]/20 border-[var(--accent-primary)] text-[var(--text-primary)]'
+                          : 'bg-[var(--surface-base)] border-white/[0.09] text-[var(--text-secondary)] hover:border-white/25'
+                      }`}
+                    >
+                      {active ? '✓ ' : '+ '}
+                      {meta.label}
+                    </button>
+                  );
+                })}
+            </div>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              Select extra languages to install inside the same project container.
+            </p>
           </div>
 
           <FormField id="env-exec-mode" label="Execution Mode">

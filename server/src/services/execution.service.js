@@ -63,11 +63,20 @@ export async function executeFilePipeline({
 
   // 5. Select backend (ready project container with executionMode === 'environment', else Judge0)
   const projectEnv = await getProjectEnvironment(projectId);
+  const setupCmd = String(projectEnv?.setupCommand || '');
+  const setupMarkers = {
+    python: 'python3',
+    node: 'nodejs',
+    java: 'default-jdk',
+    cpp: 'g++',
+  };
+  const extraMarker = setupMarkers[langConfig.envRuntime];
   const envSupportsLanguage = Boolean(
     !projectEnv?.runtime ||
       projectEnv.runtime === 'multi' ||
       projectEnv.runtime === 'custom' ||
-      projectEnv.runtime === langConfig.envRuntime
+      projectEnv.runtime === langConfig.envRuntime ||
+      (extraMarker && setupCmd.includes(extraMarker))
   );
   const preferEnvironment = Boolean(
     projectEnv?.configured &&

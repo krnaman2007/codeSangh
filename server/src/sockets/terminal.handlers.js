@@ -799,11 +799,16 @@ export function registerTerminalHandlers(socket, resolveSocketRole) {
               ([k, v]) => `${k}=${v}`
             );
             containerEnvEntries.push(
-              'PATH=/tmp/.devsync-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+              'PATH=/tmp/.devsync-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+              `PS1=${projectSlug}:\\w $ `
             );
 
             const exec = await container.exec({
-              Cmd: ['/bin/sh'],
+              Cmd: [
+                '/bin/sh',
+                '-c',
+                'if command -v bash >/dev/null 2>&1; then exec bash --norc --noprofile; else exec /bin/sh; fi',
+              ],
               AttachStdin: true,
               AttachStdout: true,
               AttachStderr: true,
